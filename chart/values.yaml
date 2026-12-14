@@ -5,6 +5,7 @@ mode: native
 inference: false
 nriIndex: "80"
 admission:
+  # Optional namespace defaulting via native policy. No webhook server is installed.
   enabled: false
 excludedNamespaces: []
 tolerations:

@@ -60,6 +60,10 @@ helm upgrade --install topology chart --namespace gpu-infra --create-namespace \
 
 ## Workload policy
 
+**Admission is off by default.** With `admission.enabled=false` Helm renders
+only the NRI DaemonSet. No webhook, TLS certificate, namespace label or
+admission policy is needed to opt in a Pod directly.
+
 Set annotations on the **Pod template**, not the InferencePool, parent object
 or Service. For LeaderWorkerSet check both leader and worker templates. For a
 DisaggregatedSet check both prefill and decode roles. A CPU-only sidecar does
@@ -71,8 +75,11 @@ metadata:
     gpu-topology.example.com/inject: "true"
 ```
 
-Set `inject: "false"` to opt out. Explicit annotations always win. To default
-new GPU Pods in selected namespaces, enable `admission.enabled=true` on a
+Set `inject: "false"` to opt out. Explicit annotations always win.
+
+### Optional namespace defaults
+
+To default new GPU Pods in selected namespaces, enable `admission.enabled=true` on a
 cluster serving `admissionregistration.k8s.io/v1` MutatingAdmissionPolicy
 (Kubernetes 1.36+), then label the desired namespace
 `gpu-topology.example.com/injection=enabled`. The policy sets a separate

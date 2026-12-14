@@ -1,4 +1,7 @@
-{{- if .Values.admission.enabled }}
+{{- /* A nonempty string (including "false") is truthy in a Helm conditional. */ -}}
+{{- $enabled := toString .Values.admission.enabled -}}
+{{- if not (has $enabled (list "true" "false")) }}{{ fail "admission.enabled must be true or false" }}{{ end -}}
+{{- if eq $enabled "true" }}
 {{- if not (semverCompare ">=1.36.0-0" .Capabilities.KubeVersion.Version) }}{{ fail "native admission requires Kubernetes 1.36+" }}{{ end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicy

@@ -5,6 +5,10 @@ All CUDA and InfiniBand inventory inputs below were synthetic.
 
 ## Repeatable checks
 
+Run `./test/verify-optional-admission.ps1` in PowerShell with Helm installed
+to check agent-only and opt-in rendering without a cluster. This checks the
+resource kinds and version guard, not API server evaluation of the policy.
+
 1. Run `go test -race -shuffle=on -count=10 -cover ./...` and `go vet ./...`
    on Linux. Alternatively use the Docker builder stage:
 
