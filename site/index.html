@@ -34,7 +34,7 @@
     <section class="hero" aria-labelledby="title">
       <div class="wrap intro">
         <div class="lead">
-          <a class="release" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases/tag/v0.1.0-alpha.3"><span>v0.1.0-alpha.3</span>Release notes<svg class="icon"><use href="#external"/></svg></a>
+          <a class="release" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases/tag/v0.1.0-alpha.4"><span>v0.1.0-alpha.4</span>Release notes<svg class="icon"><use href="#external"/></svg></a>
           <h1 id="title">Azure GPU<br>Communication<br><em>Optimizer</em></h1>
           <p>Give NCCL the right GPU and InfiniBand topology on Azure ND nodes. AGCO mounts the XML through containerd NRI without changing your workload image or GPU Operator.</p>
           <div class="actions">
@@ -127,8 +127,8 @@
               <button id="copy-btn" aria-label="Copy command"><svg class="icon"><use href="#copy"/></svg><span aria-live="polite">Copy</span></button>
             </div>
             <pre><code id="command">repo=MartinForReal/azure-gpu-communication-optimizer
-url="https://github.com/$repo/releases/download/v0.1.0-alpha.3"
-sha=15a8d56b461b21710a789710323a3d534f1b1c7a042c54fd1650ff7d769847ce
+url="https://github.com/$repo/releases/download/v0.1.0-alpha.4"
+sha=a62e90a47b0b1e2b9354491c99e9901df5576efa2bc01264818e1e44fdbb38ae
 curl -fsSL "$url/agco-linux-amd64" -o agco &amp;&amp;
 echo "$sha  agco" | sha256sum -c - &amp;&amp;
 chmod +x agco &amp;&amp; ./agco --profile --sku Standard_ND96isr_H100_v5</code></pre>
@@ -143,18 +143,18 @@ chmod +x agco &amp;&amp; ./agco --profile --sku Standard_ND96isr_H100_v5</code><
         <h2>How it works</h2>
         <div class="steps">
           <article><b>01</b><h3>Identify the node</h3><p>The agent reads the Azure VM size from IMDS or an explicit setting. It checks the GPU and adapter PCI addresses against the embedded profile.</p></article>
-          <article><b>02</b><h3>Check each container</h3><p>Opt a Pod in with an annotation. When containerd creates a container, the NRI agent checks for allocated NVIDIA devices and skips CPU sidecars.</p></article>
+          <article><b>02</b><h3>Check each container</h3><p>Opt in by Pod annotation, or enable automatic injection on dedicated nodes. NRI checks for NVIDIA devices at container creation, including those already exposed by CDI. CPU sidecars are skipped.</p></article>
           <article><b>03</b><h3>Mount the topology</h3><p>NCCL gets a read-only XML file. Optional NIXL and vLLM hints require an unambiguous GPU–NIC pair. NDv4 uses shared bridges, so AGCO skips those hints.</p></article>
         </div>
-        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/user-guide.md#workload-settings">Configure Pod opt-in and inference <svg class="icon"><use href="#external"/></svg></a>
+        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/user-guide.md#automatic-injection-and-dra">Configure automatic injection for DRA <svg class="icon"><use href="#external"/></svg></a>
       </div>
     </section>
     <section id="validation" class="section">
       <div class="wrap split">
         <div><h2>Validation</h2><p>AGCO is an experimental community project, not a managed AKS feature. Real GPU and InfiniBand performance is still unverified.</p></div>
         <div class="checks">
-          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49253025111">4 SKU profiles and 10 admission cases <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
-          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49252144001">Go race tests and image checks <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
+          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49287665897">4 SKU profiles and 10 admission cases <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
+          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49287167137">Go race tests and 8 synthetic CDI cases <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
           <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/aks-infiniband-pilot.md">Two-node GPU benchmark <span>Proposed <svg class="icon"><use href="#external"/></svg></span></a>
         </div>
       </div>
