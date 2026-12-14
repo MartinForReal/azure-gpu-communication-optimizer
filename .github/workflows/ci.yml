@@ -39,6 +39,11 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS
           cmp LICENSE "$GITHUB_WORKSPACE/LICENSE"
+          # Check the linked module, not just the indirect requirement in go.mod.
+          grpc=$(go version -m agco-linux-amd64 | awk '$1 == "dep" && $2 == "google.golang.org/grpc" {print $3}')
+          [[ "$grpc" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf '%s\n' v1.83.2 "$grpc" | sort -V -C
+          echo "Linked gRPC: $grpc"
           readelf -l agco-linux-amd64 > headers.txt
           if grep -Eq 'INTERP|DYNAMIC' headers.txt; then exit 1; fi
           test "$(./agco-linux-amd64 --version)" = "agco v0.0.0-ci $GITHUB_SHA"

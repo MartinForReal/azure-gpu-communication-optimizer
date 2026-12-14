@@ -48,7 +48,8 @@ jobs:
           [[ "$TAG" =~ $pattern && ${#TAG} -le 128 ]]
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then [[ "$TAG" =~ ${stable}$ ]]; fi
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg tag "$TAG" \
-            '.tag_name == $tag and .draft == false and .published_at != null'
+            '.tag_name == $tag and .draft == false and .published_at != null and
+             any(.assets[]; .name == "agco-linux-amd64" and .state == "uploaded")'
           revision=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
           if [[ "$GITHUB_EVENT_NAME" == release ]]; then test "$revision" = "$GITHUB_SHA"; fi
           git merge-base --is-ancestor "$revision" origin/main
@@ -110,6 +111,16 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}"
           docker pull "$image"
           docker image inspect "$image" | jq -e --arg ref "$EXPECTED" '.[0].RepoDigests | index($ref) != null'
+      - name: Compare the image executable with the Linux release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern agco-linux-amd64 --dir "$RUNNER_TEMP"
+          container=$(docker create "$EXPECTED")
+          trap 'docker rm "$container"' EXIT
+          docker cp "$container:/agent" "$RUNNER_TEMP/image-agent"
+          cmp "$RUNNER_TEMP/agco-linux-amd64" "$RUNNER_TEMP/image-agent"
+          sha256sum "$RUNNER_TEMP/image-agent"
       - name: Check the published agent on every supported SKU
         run: |
           run=(docker run --rm --read-only --cap-drop ALL --network none "$EXPECTED")

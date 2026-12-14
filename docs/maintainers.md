@@ -66,8 +66,10 @@ open Actions → Release Docker image and Helm chart → Run workflow, select
 Use `vMAJOR.MINOR.PATCH` or a suffix like `-rc.1`. Dispatch publishes real
 packages. Confirm both package versions are unused first. No `latest` tag.
 
-The job checks the tag is on `main` history and has passing `main` push CI
-for that SHA. It uses the job's repository token with package write access.
+The job checks that the Linux binary is already attached, the tag is on `main`
+history and that SHA passed `main` push CI. Build the binary with the same Go
+toolchain as the Dockerfile. The consumer job compares the published binary
+and the image's `/agent` byte for byte. Only the publisher has package write access.
 It strips `v` from package versions. For example, `v0.1.0` produces:
 
 | Artifact | Reference |
