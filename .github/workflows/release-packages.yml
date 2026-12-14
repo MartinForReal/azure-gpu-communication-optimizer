@@ -56,22 +56,6 @@ jobs:
             jq -e --arg sha "$revision" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
           git checkout --detach "$revision"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - name: Refuse to overwrite either GHCR version
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          owner="users/$GITHUB_REPOSITORY_OWNER"
-          packages=$(gh api --paginate "$owner/packages?package_type=container&per_page=100" --jq '.[].name')
-          for package in "${GITHUB_REPOSITORY#*/}" charts/azure-gpu-topology; do
-            if grep -Fxiq "$package" <<< "$packages"; then
-              versions=$(gh api --paginate "$owner/packages/container/${package//\//%2F}/versions?per_page=100" \
-                --jq '.[].metadata.container.tags[]')
-              if grep -Fxq "${TAG#v}" <<< "$versions"; then
-                echo "::error::Already published: $package:${TAG#v}"
-                exit 1
-              fi
-            fi
-          done
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v4.3.2
@@ -81,6 +65,18 @@ jobs:
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Refuse to overwrite either GHCR version
+        run: |
+          # Query only these OCI manifests. A repository token cannot list all user packages.
+          for path in "${GITHUB_REPOSITORY,,}" "${GITHUB_REPOSITORY_OWNER,,}/charts/azure-gpu-topology"; do
+            ref="ghcr.io/$path:${TAG#v}"
+            if docker buildx imagetools inspect --raw "$ref" >/dev/null 2>"$RUNNER_TEMP/lookup.err"; then
+              echo "::error::Already published: $ref"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/lookup.err"
+            grep -Fq "$ref: not found" "$RUNNER_TEMP/lookup.err"
+          done
       - name: Publish and verify image and matching digest-pinned chart
         id: packages
         run: bash scripts/publish-packages.sh ghcr
