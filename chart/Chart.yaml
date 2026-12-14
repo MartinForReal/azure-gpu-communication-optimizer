@@ -4,3 +4,5 @@ description: Optional per-node NCCL topology and GPU/NIC mapping for Azure Linux
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
+annotations:
+  org.opencontainers.image.licenses: MIT

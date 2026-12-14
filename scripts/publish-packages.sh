@@ -26,6 +26,7 @@ digest=$(jq -er '."containerimage.digest"' "$out/image.json")
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
 ref="$image@$digest"
 docker pull "$ref"
+test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.licenses" }}' "$ref")" = MIT
 run=(docker run --rm --read-only --cap-drop ALL --network none "$ref")
 test "$("${run[@]}" --version)" = "agco $TAG $revision"
 "${run[@]}" --profile --sku Standard_ND96asr_v4 | jq -e '.Family == "ndv4" and (.Pairs | length == 0)'
@@ -37,6 +38,7 @@ helm push "$out/$archive" "$charts" "${flags[@]}"
 mkdir "$out/fetched"
 helm pull "$charts/azure-gpu-topology" --version "$version" --destination "$out/fetched" "${flags[@]}"
 cmp "$out/$archive" "$out/fetched/$archive"
+tar -xOzf "$out/fetched/$archive" azure-gpu-topology/LICENSE | cmp LICENSE -
 helm template agco "$out/fetched/$archive" --set-string 'imagePullSecrets[0].name=private-pull' |
   grep -F 'name: private-pull'
 echo "Chart: $charts/azure-gpu-topology --version $version" >> "$GITHUB_STEP_SUMMARY"

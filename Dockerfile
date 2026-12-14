@@ -11,6 +11,8 @@ RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false \
     -ldflags "-s -w -X main.version=${VERSION} -X main.revision=${REVISION}" -o /agent .
 
 FROM scratch
+LABEL org.opencontainers.image.licenses="MIT"
 COPY --from=build /agent /agent
+COPY LICENSE /licenses/agco.txt
 COPY profiles/LICENSE /licenses/azure-hpc.txt
 ENTRYPOINT ["/agent"]

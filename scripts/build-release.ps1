@@ -35,6 +35,7 @@ try {
     go build -mod=readonly -trimpath -buildvcs=false -ldflags "-s -w -X main.version=$Version -X main.revision=$revision" -o $exe .
     [IO.File]::WriteAllText((Join-Path $out 'THIRD_PARTY_NOTICES.txt'), ($notices -join "`n`n") + "`n")
     Copy-Item -LiteralPath packaging/agco.service -Destination $out
+    Copy-Item -LiteralPath LICENSE -Destination $out
     $meta = [ordered]@{version=$Version; commit=$revision; toolchain=(go env GOVERSION); target='linux/amd64'; cgo=$false}
     [IO.File]::WriteAllText((Join-Path $out 'build.json'), ($meta | ConvertTo-Json -Compress) + "`n")
     $sums = Get-ChildItem -LiteralPath $out -File | Sort-Object Name | ForEach-Object {

@@ -23,6 +23,7 @@ if archive.exists():
 args.destination.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory() as tmp:
     chart = shutil.copytree(Path(__file__).resolve().parents[1] / 'chart', Path(tmp) / 'chart')
+    shutil.copyfile(Path(__file__).resolve().parents[1] / 'LICENSE', chart / 'LICENSE')
     values = chart / 'values.yaml'
     updated, count = re.subn(r'^image: ""$', f'image: "{args.image}"',
                              values.read_text(encoding='utf-8'), flags=re.M)

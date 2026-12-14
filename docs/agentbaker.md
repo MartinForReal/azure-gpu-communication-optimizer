@@ -28,7 +28,7 @@ gh release download "$version" -R MartinForReal/azure-gpu-communication-optimize
 )
 ```
 
-Expect four `OK` lines, the exact tag and commit, then `ndv5` with eight
+Expect five `OK` lines, the exact tag and commit, then `ndv5` with eight
 pairs. `--profile` with a SKU needs no IMDS, containerd, devices or root.
 It does **not** qualify the host. NDv4 has no unambiguous pairs.
 
@@ -52,7 +52,7 @@ test -d "$root" && test "$root" != / || exit 1
 (cd "$artifacts" && sha256sum -c SHA256SUMS)
 install -D -o root -g root -m 0755 "$artifacts/agco-linux-amd64" "$root/usr/local/bin/agco"
 install -D -o root -g root -m 0644 "$artifacts/agco.service" "$root/etc/systemd/system/agco.service"
-for f in THIRD_PARTY_NOTICES.txt build.json SHA256SUMS; do
+for f in LICENSE THIRD_PARTY_NOTICES.txt build.json SHA256SUMS; do
   install -D -o root -g root -m 0644 "$artifacts/$f" "$root/usr/share/doc/agco/$f"
 done
 ```

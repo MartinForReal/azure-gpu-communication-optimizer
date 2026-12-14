@@ -38,6 +38,7 @@ jobs:
         working-directory: bin/release/v0.0.0-ci
         run: |
           sha256sum -c SHA256SUMS
+          cmp LICENSE "$GITHUB_WORKSPACE/LICENSE"
           readelf -l agco-linux-amd64 > headers.txt
           if grep -Eq 'INTERP|DYNAMIC' headers.txt; then exit 1; fi
           test "$(./agco-linux-amd64 --version)" = "agco v0.0.0-ci $GITHUB_SHA"

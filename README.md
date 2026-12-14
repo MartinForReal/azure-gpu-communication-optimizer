@@ -151,6 +151,13 @@ uninstall the release and recreate affected Pods. Existing mounts and environmen
 variables persist until container replacement. Remove unused state only on a
 drained node. No runtime restart is required by the design.
 
+## License
+
+AGCO is licensed under the [MIT License](LICENSE). Release binaries include
+`LICENSE` and `THIRD_PARTY_NOTICES.txt`. The OCI chart carries `LICENSE` and
+the container image includes `/licenses/agco.txt`. Third-party materials
+retain their own copyrights and license terms.
+
 ## Upstream material
 
 The two XML files in `profiles/` come unmodified from

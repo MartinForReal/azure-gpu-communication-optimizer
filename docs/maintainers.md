@@ -39,11 +39,11 @@ for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
    Confirm the exact remote commit and account.
 2. Run `pwsh -NoProfile -File scripts/build-release.ps1 -Version v0.1.0-alpha.1`.
    The script does not publish, refuses an existing output directory, and
-   writes five files to `bin/release/v0.1.0-alpha.1/`.
+   writes six files to `bin/release/v0.1.0-alpha.1/`.
 3. On Linux run `sha256sum -c SHA256SUMS` there, inspect `build.json`, check
    `readelf -l agco-linux-amd64` for **no** INTERP or DYNAMIC segments and
    verify `--version` and `--profile` as in [the binary guide](agentbaker.md).
-4. Attach all five files to a GitHub release targeting the exact commit. Mark
+4. Attach all six files to a GitHub release targeting the exact commit. Mark
    experimental builds as prereleases, not latest. Include the commit, binary
    SHA-256, hardware validation limits and install guide. Download into a new
    directory and compare with original checksums. Do not move tags or replace
