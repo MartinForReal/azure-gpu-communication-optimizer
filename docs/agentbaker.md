@@ -16,8 +16,10 @@ execution. A checksum from the same download is not publisher authentication.
 set -eu
 version=v0.1.0-alpha.2
 artifacts=$(mktemp -d)
-gh release download "$version" -R MartinForReal/azure-gpu-communication-optimizer \
-  --dir "$artifacts"
+repo=MartinForReal/azure-gpu-communication-optimizer
+for file in agco-linux-amd64 agco.service LICENSE THIRD_PARTY_NOTICES.txt build.json SHA256SUMS; do
+  curl -fsSL "https://github.com/$repo/releases/download/$version/$file" -o "$artifacts/$file"
+done
 (
   cd "$artifacts"
   sha256sum -c SHA256SUMS

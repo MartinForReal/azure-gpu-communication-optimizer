@@ -67,10 +67,12 @@ select { font: 14px var(--mono); background-color: #fff; width: 100%; max-width:
 .formats button { border-bottom: 2px solid transparent; }
 .formats [aria-pressed=true] { border-color: #679cff; color: white; }
 #copy-btn { gap: 7px; font-weight: normal; }
-pre { padding: 22px 24px; min-height: 168px; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre { padding: 22px 24px; min-height: 195px; white-space: pre-wrap; overflow-wrap: anywhere; }
 code { font: 14px/1.8 var(--mono); }
 code::selection { background: #1859ce; }
 #hint { font-size: 14px; margin-top: 13px; }
+#source { margin-top: 6px; font-size: 14px; }
+#source[hidden] { display: none; }
 #how { background-color: #f6f9ff; }
 .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5%; margin: 42px 0 30px; }
 .steps b { color: var(--blue); font: 600 15px var(--mono); }

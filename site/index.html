@@ -126,13 +126,15 @@
               </div>
               <button id="copy-btn" aria-label="Copy command"><svg class="icon"><use href="#copy"/></svg><span aria-live="polite">Copy</span></button>
             </div>
-            <pre><code id="command">gh release download v0.1.0-alpha.2 \
-  -R MartinForReal/azure-gpu-communication-optimizer &amp;&amp;
-sha256sum -c SHA256SUMS &amp;&amp;
-chmod +x agco-linux-amd64 &amp;&amp;
-./agco-linux-amd64 --profile --sku Standard_ND96isr_H100_v5</code></pre>
+            <pre><code id="command">repo=MartinForReal/azure-gpu-communication-optimizer
+url="https://github.com/$repo/releases/download/v0.1.0-alpha.2"
+sha=cc1bd3e590e9c6a0c57f90bb4e30d84ffba1ef601e29a596cef4e906b9ca765a
+curl -fsSL "$url/agco-linux-amd64" -o agco &amp;&amp;
+echo "$sha  agco" | sha256sum -c - &amp;&amp;
+chmod +x agco &amp;&amp; ./agco --profile --sku Standard_ND96isr_H100_v5</code></pre>
           </div>
-          <p id="hint" aria-live="polite">Run in an empty directory on Linux amd64 with GitHub CLI installed.</p>
+          <p id="hint" aria-live="polite">Run in an empty directory on Linux amd64. No GitHub sign-in required.</p>
+          <a class="text-link" id="source" hidden href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/user-guide.md#2-build-and-stage-the-image">Build from public source instead <svg class="icon"><use href="#external"/></svg></a>
         </div>
       </div>
     </section>

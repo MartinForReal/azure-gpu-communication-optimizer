@@ -3,6 +3,7 @@ const $ = selector => document.querySelector(selector);
 const sku = $('#sku');
 const command = $('#command');
 const binary = command.textContent;
+const binaryHint = $('#hint').textContent;
 const copyLabel = $('#copy-btn span');
 const formats = document.querySelectorAll('.formats button');
 const profiles = document.querySelectorAll('[data-profile]');
@@ -54,16 +55,16 @@ function updateCommand() {
   const chart = 'oci://ghcr.io/martinforreal/charts/azure-gpu-topology';
   const image = 'ghcr.io/martinforreal/azure-gpu-communication-optimizer';
   const samples = {
-    Binary: [binary.replace('Standard_ND96isr_H100_v5', size),
-      'Run in an empty directory on Linux amd64 with GitHub CLI installed.'],
+    Binary: [binary.replace('Standard_ND96isr_H100_v5', size), binaryHint],
     Docker: [['docker run --rm --read-only --network none', '--cap-drop ALL',
       `${image}:${v}`, `--profile --sku ${size}`].join(' \\\n  '),
-      'Runs the embedded profile check on Linux amd64. GHCR read access may be required.'],
+      'Requires GHCR read access. Runs the profile check on Linux amd64.'],
     Helm: [['helm template agco', chart, `--version ${v} --namespace agco-system`,
       `--set-string sku=${size}`].join(' \\\n  '),
-      'Renders the DaemonSet without installing it. GHCR read access may be required.']
+      'Requires GHCR read access. Renders the DaemonSet without installing it.']
   };
   [command.textContent, $('#hint').textContent] = samples[format];
+  $('#source').hidden = format === 'Binary';
   copyLabel.textContent = 'Copy';
 }
 
