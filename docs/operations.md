@@ -13,6 +13,7 @@ containers created while it is absent may start without any adjustment.
 | `imagePullSecrets` | — | `[]`; list of `{name: ...}` references in the agent namespace. |
 | `sku` | `--sku` | Empty uses IMDS. Binary also accepts `AZURE_VM_SKU` when the flag is omitted. A chart override also restricts placement. |
 | `nriIndex` | `--index` | `"80"`; keep as a two-digit string unique on the node. |
+| `injection.policy` | `--injection-policy` | `opt-in` skips unmarked containers. `auto` checks them for GPUs across all non-excluded namespaces on selected nodes. Requires admission off. |
 | `mode` | `--mode` | `native` mounts `/var/run/nvidia-topologyd/virtualTopology.xml`. `explicit` mounts `/run/azure-gpu-topology/topology.xml` and sets `NCCL_TOPO_FILE`. |
 | `inference` | `--inference` | `false`; enabling still requires a per-Pod adapter choice. |
 | `excludedNamespaces` | `--exclude` | List in Helm, comma-separated in CLI. Chart adds its own namespace. Built-in exclusions always apply. |
@@ -55,9 +56,11 @@ on `:9090` by default, and the sample unit binds only `127.0.0.1:9090`.
    creation. Zero desired agents is not success. Check SKU and Linux labels,
    additional taints and image pull events. If not ready, distinguish a socket
    or index conflict from unavailable IMDS, driver inventory or state access.
-2. Check the actual Pod's annotations, labels and namespace. If relying on
-   defaults, verify the namespace label, v1 policy and binding, and the regular
-   container GPU limit. Test a fresh Pod with explicit opt-in to isolate policy.
+2. Check the actual agent's `--injection-policy`, Pod annotations, labels and
+   namespace. In `auto`, a negative or malformed marker still prevents the
+   fallback. In `opt-in` with admission, verify the namespace label, v1 policy
+   and binding, and regular container GPU limit. Test a fresh Pod with explicit
+   opt-in to isolate policy. DRA claims alone do not trigger admission.
 3. Check the runtime's device declarations at CreateContainer. A GPU limit is
    not a device node. A missing or mismatched GPU minor, a visible NCCL setting
    or a conflicting mount prevents adjustment. Inspect target paths inside

@@ -1,4 +1,32 @@
-# Local validation, 2026-12-14
+# Validation
+
+## Containerd CDI ordering
+
+`test/verify-chart.sh` creates a **disposable** kind cluster and checks the
+packaged chart through default installation, admission enablement, a switch to
+`auto` with admission disabled, rollback to `opt-in` and uninstall. On a CPU
+node the DaemonSet must schedule zero agents. To avoid kubelet garbage-collecting
+direct CRI sandboxes, the harness stops kubelet **only on that temporary kind
+node, after the Kubernetes checks**. Its exit trap removes the cluster.
+Never run the fixture against a shared node.
+
+`test/verify-cdi.py` then runs the built agent against containerd on the
+temporary node. It checks default versus auto `--plan`, NRI readiness and
+the final OCI spec from `crictl create` and `inspect`. The fixtures supply
+synthetic PCI inventory and CDI device declarations, not host GPU devices.
+
+| Container | Auto mode expectation |
+| --- | --- |
+| Unmarked GPU + NIC, or GPU alone | One read-only XML mount, no NIC hints |
+| GPU + NIC and explicit NIXL request, inference enabled | XML and `NIXL_UCX_NET_DEVICES=mlx5_7:1` |
+| Explicit opt-out, excluded namespace, CPU only or NIC only | No adjustment |
+| Existing `NCCL_TOPO_FILE` | Preserve user setting, no AGCO mount |
+
+The test containers are never started. This checks that CDI devices are
+visible to NRI on the tested runtime, not a live DRA allocation, actual bind
+mount, NCCL consumption, GPU traffic or AKS compatibility.
+
+## Original local validation, 2026-12-14
 
 No AKS deployment, GPU benchmark, hardware qualification or registry push.
 All CUDA and InfiniBand inventory inputs below were synthetic.

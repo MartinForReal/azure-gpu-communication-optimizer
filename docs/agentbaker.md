@@ -14,7 +14,7 @@ execution. A checksum from the same download is not publisher authentication.
 
 ```sh
 set -eu
-version=v0.1.0-alpha.3
+version=v0.1.0-alpha.4
 artifacts=$(mktemp -d)
 repo=MartinForReal/azure-gpu-communication-optimizer
 for file in agco-linux-amd64 agco.service LICENSE THIRD_PARTY_NOTICES.txt build.json SHA256SUMS; do
@@ -87,7 +87,22 @@ curl -fsS http://127.0.0.1:9090/metrics
 `active` alone is insufficient. Wait for readiness, inspect the unit journal
 if necessary and run the [Pod checks](user-guide.md#4-check-a-single-gpu-pod).
 Repeat after reboot and runtime or driver upgrades. The unit does not block
-the scheduler or install admission policy. Use direct Pod opt-in.
+the scheduler or install admission policy. Use direct Pod opt-in by default.
+
+For an approved, dedicated pool, the node owner can opt into
+[automatic injection](user-guide.md#automatic-injection-and-dra) with a unit
+drop-in at `/etc/systemd/system/agco.service.d/policy.conf`:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/agco --listen=127.0.0.1:9090 --injection-policy=auto
+```
+
+Keep any additional approved flags, especially `--exclude`. Auto is not
+namespace-label scoped. Apply through the image or provisioning process, reload
+systemd, restart only the agent during a maintenance window and repeat the
+readiness and Pod checks. Remove this drop-in to restore the original policy.
 
 For rollback pause new work, run `systemctl disable --now agco.service`,
 remove provisioning opt-in and revert to the previously verified image. Keep

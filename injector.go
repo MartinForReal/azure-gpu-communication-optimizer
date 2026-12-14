@@ -20,6 +20,7 @@ const (
 type injector struct {
 	current                   atomic.Pointer[snapshot]
 	mode                      string
+	autoInject                bool
 	inference                 bool
 	excluded                  map[string]bool
 	ready                     atomic.Bool
@@ -104,11 +105,14 @@ func tune(a *api.ContainerAdjustment, s *snapshot, c *api.Container, mode string
 
 func (p *injector) adjust(pod *api.PodSandbox, c *api.Container) (*api.ContainerAdjustment, string) {
 	ann := pod.GetAnnotations()
-	decision, explicit := ann[domain+"inject"]
-	if !explicit {
-		decision = pod.GetLabels()[domain+"default-inject"]
+	// Auto changes only the fallback. An explicit marker (even malformed)
+	// must never fall through to a broader policy.
+	decision, marked := ann[domain+"inject"]
+	if !marked {
+		decision, marked = pod.GetLabels()[domain+"default-inject"]
 	}
-	if decision != "true" || pod.GetNamespace() == "" || p.excluded[pod.GetNamespace()] {
+	enabled := decision == "true" || (!marked && p.autoInject)
+	if !enabled || pod.GetNamespace() == "" || p.excluded[pod.GetNamespace()] {
 		return nil, "policy"
 	}
 	s := p.current.Load()

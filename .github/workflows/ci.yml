@@ -47,10 +47,12 @@ jobs:
           readelf -l agco-linux-amd64 > headers.txt
           if grep -Eq 'INTERP|DYNAMIC' headers.txt; then exit 1; fi
           test "$(./agco-linux-amd64 --version)" = "agco v0.0.0-ci $GITHUB_SHA"
+          if ./agco-linux-amd64 --injection-policy=invalid --profile --sku Standard_ND96isr_H100_v5 2>error.log; then exit 1; fi
+          grep -F 'injection-policy must be opt-in or auto' error.log
           ./agco-linux-amd64 --profile --sku Standard_ND96isr_H100_v5 | jq -e '.Family == "ndv5" and (.Pairs | length == 8)'
 
   chart:
-    name: Helm and Kubernetes admission
+    name: Helm configuration and policy validation
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -65,11 +67,9 @@ jobs:
           helm lint chart --set image=example.invalid/agent:ci
           helm lint chart --set image=example.invalid/agent:ci --set admission.enabled=true --kube-version 1.36.4
           pwsh -NoProfile -File test/verify-optional-admission.ps1
-      - name: Exercise the policy on a disposable CPU-only API server
-        run: bash test/verify-chart.sh chart example.invalid/agent:ci
 
   packaging:
-    name: Workflow lint, docs and image smoke test
+    name: Packaged chart, admission and containerd CDI
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -87,9 +87,19 @@ jobs:
         with:
           version: v4.3.2
       - name: Exercise image and chart publication on a temporary loopback registry only
+        id: packages
         run: |
           docker run -d --rm --name agco-registry -p 127.0.0.1:5050:5000 \
             registry:3@sha256:478f5cb50b0be69cec368703677c25cfc92f69b47dc35ad0d79f797f461f00d2
           trap 'docker stop agco-registry' EXIT
           bash scripts/publish-packages.sh local
           git diff --exit-code -- chart
+      - name: Exercise the downloaded chart and image executable on disposable kind
+        env:
+          EXPECTED: ${{ steps.packages.outputs.image }}
+          CHART: ${{ steps.packages.outputs.chart }}
+        run: |
+          container=$(docker create "$EXPECTED")
+          trap 'docker rm "$container"' EXIT
+          docker cp "$container:/agent" "$RUNNER_TEMP/image-agent"
+          bash test/verify-chart.sh "$CHART" "$EXPECTED" "$RUNNER_TEMP/image-agent"

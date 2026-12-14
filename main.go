@@ -120,6 +120,7 @@ func main() {
 	flag.StringVar(&o.socket, "socket", "/var/run/nri/nri.sock", "NRI socket")
 	flag.StringVar(&o.index, "index", "80", "NRI plugin index")
 	flag.StringVar(&p.mode, "mode", "native", "native or explicit")
+	policy := flag.String("injection-policy", "opt-in", "unmarked GPU containers: opt-in or auto")
 	flag.BoolVar(&p.inference, "inference", false, "allow experimental inference bindings")
 	exclude := flag.String("exclude", "", "additional comma-separated excluded namespaces")
 	listen := flag.String("listen", ":9090", "readiness and metrics address")
@@ -134,6 +135,10 @@ func main() {
 	if p.mode != "native" && p.mode != "explicit" {
 		log.Fatal("unsupported mode")
 	}
+	if *policy != "opt-in" && *policy != "auto" {
+		log.Fatal("injection-policy must be opt-in or auto")
+	}
+	p.autoInject = *policy == "auto"
 	if !strings.HasPrefix(o.state, "/") {
 		log.Fatal("state must be absolute")
 	}

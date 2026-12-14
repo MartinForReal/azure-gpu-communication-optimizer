@@ -133,5 +133,5 @@ jobs:
             "${run[@]}" --profile --sku "$sku" | jq -e --arg f "$family" --arg d "$digest" \
               '.Family == $f and .Digest == $d and (.GPUs | length == 8) and (.NICs | length == 8)'
           done < "$RUNNER_TEMP/profiles"
-      - name: Install, enable and disable admission, then remove the downloaded chart
-        run: bash test/verify-chart.sh "azure-gpu-topology-${TAG#v}.tgz" "$EXPECTED"
+      - name: Verify released chart, admission and containerd CDI on disposable kind
+        run: bash test/verify-chart.sh "azure-gpu-topology-${TAG#v}.tgz" "$EXPECTED" "$RUNNER_TEMP/image-agent"

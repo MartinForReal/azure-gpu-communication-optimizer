@@ -8,6 +8,48 @@ import (
 	"github.com/containerd/nri/pkg/api"
 )
 
+func TestAutomaticInjection(t *testing.T) {
+	s, err := node(t).prepare(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &injector{autoInject: true, inference: true, excluded: map[string]bool{"excluded": true}}
+	p.current.Store(s)
+	for _, tc := range []struct {
+		name   string
+		change func(*api.PodSandbox, *api.Container)
+		mount  bool
+	}{
+		{"unmarked GPU", func(*api.PodSandbox, *api.Container) {}, true},
+		{"opt out", func(p *api.PodSandbox, _ *api.Container) { p.Annotations[domain+"inject"] = "false" }, false},
+		{"invalid annotation", func(p *api.PodSandbox, _ *api.Container) { p.Annotations[domain+"inject"] = "" }, false},
+		{"negative label", func(p *api.PodSandbox, _ *api.Container) { p.Labels[domain+"default-inject"] = "false" }, false},
+		{"annotation wins", func(p *api.PodSandbox, _ *api.Container) {
+			p.Labels[domain+"default-inject"] = "false"
+			p.Annotations[domain+"inject"] = "true"
+		}, true},
+		{"excluded namespace", func(p *api.PodSandbox, _ *api.Container) { p.Namespace = "excluded" }, false},
+		{"unknown namespace", func(p *api.PodSandbox, _ *api.Container) { p.Namespace = "" }, false},
+		{"CPU sidecar", func(_ *api.PodSandbox, c *api.Container) { c.Linux = nil }, false},
+		{"NIC only", func(_ *api.PodSandbox, c *api.Container) { c.Linux.Devices = c.Linux.Devices[1:] }, false},
+		{"user config", func(_ *api.PodSandbox, c *api.Container) { c.Env = []string{"NCCL_TOPO_FILE=/mine"} }, false},
+		{"existing mount", func(_ *api.PodSandbox, c *api.Container) {
+			c.Mounts = []*api.Mount{{Destination: "/run"}}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod, c := workload()
+			clear(pod.Annotations)
+			clear(pod.Labels)
+			tc.change(pod, c)
+			a, _, err := p.CreateContainer(t.Context(), pod, c)
+			if err != nil || (a != nil) != tc.mount || len(a.GetEnv()) != 0 || (tc.mount && len(a.GetMounts()) != 1) {
+				t.Fatalf("unexpected adjustment: %v, %v", a, err)
+			}
+		})
+	}
+}
+
 func TestAmbiguousDevices(t *testing.T) {
 	s, err := node(t).prepare(t.Context())
 	if err != nil {

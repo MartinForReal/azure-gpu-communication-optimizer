@@ -13,21 +13,30 @@ device allocation or workload controllers. This is an optional optimization.
    PCI wiring from guest NUMA ordinals. Publish immutable digest-addressed files
    on the host. Retry in the background and withdraw invalid snapshots.
    No network, XML parsing or filesystem calls in container callbacks.
-2. **Default at admission.** An optional Kubernetes 1.36+ native mutation policy
+2. **Choose one defaulting mechanism.** In `opt-in` mode (the default),
+   an optional Kubernetes 1.36+ native mutation policy
    sets a `gpu-topology.example.com/default-inject: "true"` label on new Pods requesting a
    positive `nvidia.com/gpu` limit in namespaces labeled
    `gpu-topology.example.com/injection=enabled`. Preserve explicit overrides.
    Explicit `gpu-topology.example.com/inject` Pod annotations override the label.
-   Namespace selection controls
-   defaulting, not authorization. No extra webhook Pod.
-3. **Decide per container.** Only `true` (including admission-defaulted `true`)
-   participates. Skip infrastructure namespaces, unknown devices, CPU sidecars
+   Namespace selection controls defaulting, not authorization. No extra webhook Pod.
+   In `auto` mode the chart rejects admission defaulting. Unmarked containers
+   are candidates on all selected nodes without any Pod mutation. This is
+   independent of `native` versus `explicit` mount mode and NIC tuning.
+3. **Decide per container.** In both modes, consult the `inject` annotation
+   first, then the `default-inject` label. If present, only the exact string
+   `true` opts in. If both are absent, only `auto` opts in. Skip missing and
+   excluded namespaces, unknown devices, CPU sidecars
    and containers without an allocated NVIDIA GPU visible to NRI. Annotations
    cannot choose host paths, arbitrary environment or devices. Native mode mounts
    the XML at `/var/run/nvidia-topologyd/virtualTopology.xml`; explicit mode uses
    a dedicated path and `NCCL_TOPO_FILE`. Preserve existing overrides and
    conflicting mounts. Operators must reserve the target: NRI cannot see files
    baked into the workload image.
+   Device Plugin and DRA/CDI allocations follow the same path: use the actual
+   character devices visible to NRI at CreateContainer, never a claim name,
+   device count or annotation as allocation evidence. Do not watch or patch
+   ResourceSlices, ResourceClaims or Pods. Late device injection is unsupported.
 4. **Optional inference tuning.** Off by default. Allow the annotation
    `gpu-topology.example.com/inference` to request `nixl` or `vllm` only when
    enabled by the operator. Direct NIXL tuning requires a single GPU and a

@@ -3,8 +3,8 @@
 set -euo pipefail
 chart=$1
 expected=$2
-values=()
-if [[ -d "$chart" ]]; then values=(--set-string "image=$expected"); fi
+agent=$3
+test -f "$chart" && test -f "$agent" || exit 1
 work=$(mktemp -d)
 export KUBECONFIG="$work/kubeconfig"
 name="agco-test-$RANDOM-$$"
@@ -15,15 +15,17 @@ trap '"$work/kind" delete cluster --name "$name" --kubeconfig "$KUBECONFIG"' EXI
 "$work/kind" create cluster --name "$name" --kubeconfig "$KUBECONFIG" --wait 120s \
   --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
 test "$(kubectl config current-context)" = "kind-$name"
-check_default() {
-  kubectl -n agco-system get ds agco-gpu-topology -o json | jq -e --arg image "$expected" \
-    '.spec.template.spec.containers[0].image == $image and .status.desiredNumberScheduled == 0'
+check_agent_only() {
+  kubectl -n agco-system get ds agco-gpu-topology -o json | jq -e --arg image "$expected" --arg policy "$1" \
+    '.status.desiredNumberScheduled == 0 and .spec.template.spec.automountServiceAccountToken == false and
+     (.spec.template.spec.containers[0] | .image == $image and
+      ([.args[] | select(startswith("--injection-policy="))] == ["--injection-policy=" + $policy]))'
   kubectl get mutatingadmissionpolicies,mutatingadmissionpolicybindings -o json |
     jq -e 'all(.items[]; .metadata.name != "agco.gpu-topology.example.com")'
 }
-helm install agco "$chart" -n agco-system --create-namespace "${values[@]}" --wait
-check_default
-helm upgrade agco "$chart" -n agco-system "${values[@]}" --set admission.enabled=true
+helm install agco "$chart" -n agco-system --create-namespace --wait
+check_agent_only opt-in
+helm upgrade agco "$chart" -n agco-system --set admission.enabled=true
 kubectl create namespace training
 kubectl label namespace training agco-system gpu-topology.example.com/injection=enabled
 kubectl create --dry-run=server -n training -f examples/check-pod.yaml -o name
@@ -32,6 +34,15 @@ for i in {1..10}; do
   if [[ $i == 10 ]]; then exit 1; fi
   sleep 2
 done
-helm upgrade agco "$chart" -n agco-system --reset-values "${values[@]}" --wait
-check_default
+helm upgrade agco "$chart" -n agco-system --reset-values --set-string injection.policy=auto --wait
+check_agent_only auto
+helm upgrade agco "$chart" -n agco-system --reset-values --wait
+check_agent_only opt-in
 helm uninstall agco -n agco-system --wait
+
+# Direct CRI sandboxes have no Kubernetes Pod. Kubelet would garbage-collect
+# them between runp and create. Only do this on the node we just created,
+# after the Kubernetes checks; the EXIT trap then deletes the whole cluster.
+test "$("$work/kind" get nodes --name "$name")" = "$name-control-plane"
+docker exec "$name-control-plane" systemctl stop kubelet
+python3 test/verify-cdi.py "$name" "$agent"

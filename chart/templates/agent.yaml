@@ -7,6 +7,9 @@
   {{- $skus = list .Values.sku -}}
 {{- end -}}
 {{- if not (has .Values.mode (list "native" "explicit")) }}{{ fail "mode must be native or explicit" }}{{ end -}}
+{{- $policy := .Values.injection.policy -}}
+{{- if not (has $policy (list "opt-in" "auto")) }}{{ fail "injection.policy must be opt-in or auto" }}{{ end -}}
+{{- if and (eq $policy "auto") (eq (toString .Values.admission.enabled) "true") }}{{ fail "auto requires admission.enabled=false" }}{{ end -}}
 {{- if not (regexMatch "^[0-9]{2}$" (toString .Values.nriIndex)) }}{{ fail "nriIndex must have two digits" }}{{ end -}}
 apiVersion: apps/v1
 kind: DaemonSet
@@ -47,6 +50,7 @@ spec:
             - --gpu-proc=/host-gpus
             - --index={{ .Values.nriIndex }}
             - --mode={{ .Values.mode }}
+            - --injection-policy={{ $policy }}
             - --sku={{ .Values.sku }}
             - --inference={{ .Values.inference }}
             - {{ printf "--exclude=%s" (append .Values.excludedNamespaces .Release.Namespace | join ",") | quote }}

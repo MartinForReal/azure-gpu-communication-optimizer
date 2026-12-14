@@ -68,7 +68,7 @@ node. Arrange an authorized mirror or a pre-provisioned image pull Secret
 in `agco-system`. Never put credentials in the chart or commit them.
 
 ```sh
-VERSION=0.1.0-alpha.3
+VERSION=0.1.0-alpha.4
 CHART=oci://ghcr.io/martinforreal/charts/azure-gpu-topology
 docker pull "ghcr.io/martinforreal/azure-gpu-communication-optimizer:$VERSION"
 helm pull "$CHART" --version "$VERSION"
@@ -164,7 +164,8 @@ metadata:
 | `inject: "true"` | Request injection even without namespace defaulting |
 | `inject: "false"` or any other explicit value | Skip even if the default label is present |
 | No annotation, `gpu-topology.example.com/default-inject: "true"` label | Request injection |
-| Neither | Skip |
+| No annotation, default label present but not exactly `"true"` | Skip, including in auto mode |
+| Neither marker | Skip in `opt-in` (default); consider the container in `auto` |
 
 The agent excludes its Helm release namespace, `kube-system`, `kube-public`,
 `kube-node-lease`, `gpu-operator` and configured exclusions. CPU-only sidecars
@@ -172,9 +173,63 @@ are skipped. Labels and annotations express intent, **not authorization**.
 Changes do not retrofit an existing running container. Replace Pods through
 their owning controller when safe.
 
+### Automatic injection and DRA
+
+For a dedicated validation pool whose GPU workloads should receive topology
+without editing their Pod templates, use the following values:
+
+```yaml
+injection:
+  policy: auto
+admission:
+  enabled: false
+inference: false
+```
+
+**Scope:** every non-excluded namespace on every selected node, including
+new containers in existing Pods. `auto` is not limited to DRA, a namespace
+label, one worker controller or a named AKS pool. If you need namespace
+opt-in, use `opt-in` instead. The chart rejects `auto` plus admission so
+an operator cannot accidentally mistake namespace labels for a boundary.
+Reserve the target path in every affected image before enabling this.
+
+With the downloaded chart from [GitHub packages](#github-packages) and the
+H100 example, render and inspect first. Use your full reviewed values,
+including any pull Secret or registry mirror. Do not retain an older image:
+the new chart passes `--injection-policy`, which older agents do not accept.
+
+```sh
+helm template agco "$PKG" -n agco-system -f examples/h100.yaml \
+  --set-string injection.policy=auto --set admission.enabled=false
+helm upgrade agco "$PKG" --kube-context "$CTX" -n agco-system --reset-values \
+  -f examples/h100.yaml --set-string injection.policy=auto --set admission.enabled=false
+kubectl --context "$CTX" -n agco-system rollout status ds/agco-gpu-topology --timeout=3m
+```
+
+For a source install, use `chart` instead of `"$PKG"` and supply the matching
+`--set-string image="$IMAGE"`. For a host installation, use
+[the systemd instructions](agentbaker.md) instead of Helm.
+
+**Verify with a fresh worker.** Repeat the single-Pod check with the `inject`
+annotation removed and no `default-inject` label. Verify the XML checksum in
+the GPU container, not the CPU sidecar. Repeat with `inject: "false"`; expect
+no AGCO mount. To test DRA, use your pool's existing GPU ResourceClaim and
+reference it from the worker container instead of using a GPU resource limit.
+Check that the claim was allocated and that the runtime exposes the assigned
+`/dev/nvidiaN` character devices **before** NRI CreateContainer. A claim by
+itself, or devices added only by a later hook, is insufficient. No additional
+Kubernetes permissions are needed by AGCO. It does not select a GPU or NIC,
+modify ResourceSlices or decide whether a device came from DRA.
+
+The [runtime check](../VALIDATION.md#containerd-cdi-ordering) uses real
+containerd and synthetic CDI definitions. It does not replace a test of your
+NVIDIA DRA driver on actual hardware. To roll back, repeat the upgrade with
+`injection.policy=opt-in`, verify readiness and recreate affected containers.
+Remove any opt-in labels and annotations you no longer want.
+
 ### Optional namespace defaulting
 
-On Kubernetes 1.36+ first confirm that both native resources are served:
+Use `injection.policy=opt-in`. On Kubernetes 1.36+ first confirm that both native resources are served:
 
 ```sh
 kubectl --context "$CTX" api-resources --api-group=admissionregistration.k8s.io
@@ -192,7 +247,7 @@ kubectl --context "$CTX" label namespace training gpu-topology.example.com/injec
 The policy adds a **label**, not a forced annotation, on Pod CREATE if a regular
 container has a positive `nvidia.com/gpu` limit. It preserves an existing marker.
 No webhook server runs. DRA-only claims and init-container-only requests do not
-trigger automatic defaulting. The default label can coexist with an explicit
+trigger this admission policy. The default label can coexist with an explicit
 opt-out; the agent honors the annotation. Removing the namespace label stops
 future defaulting, not explicit Pod requests or existing labels.
 

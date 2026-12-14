@@ -100,6 +100,20 @@ metadata:
 
 Set `inject: "false"` to opt out. Explicit annotations always win.
 
+### Automatic injection without Pod changes
+
+`injection.policy=opt-in` is the default. On a dedicated validation pool, use
+`--set-string injection.policy=auto --set admission.enabled=false` with the
+matching chart and image, or `--injection-policy=auto` on the host. Unmarked
+containers then qualify only when NRI sees matching NVIDIA GPU devices. This
+also works with CDI-backed allocations that expose those devices in time.
+No Kubernetes API access, Pod mutation or ResourceSlice patch is required.
+
+**Auto applies to all non-excluded namespaces on matching nodes.** It does not
+use namespace labels. Explicit Pod opt-outs and user topology settings still
+win. NIC tuning is separate and remains off by default. Read the
+[rollout and DRA limitations](docs/user-guide.md#automatic-injection-and-dra) first.
+
 ### Optional namespace defaults
 
 To default new GPU Pods in selected namespaces, enable `admission.enabled=true` on a
@@ -110,7 +124,7 @@ cluster serving `admissionregistration.k8s.io/v1` MutatingAdmissionPolicy
 requests positive `nvidia.com/gpu` limits. This label is an optimization hint,
 not an identity or authorization credential. No external webhook is required.
 On older clusters leave admission disabled. DRA claim names alone are not
-interpreted; opt in explicitly and verify NRI can see the assigned devices.
+interpreted; use explicit opt-in or auto and verify runtime device visibility.
 
 `mode=native` uses NCCL's [documented fallback](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-topo-file)
 without changing the environment. Do not use it if that location belongs to an

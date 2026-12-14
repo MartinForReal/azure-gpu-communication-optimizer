@@ -17,7 +17,9 @@ actionlint
 
 [CI](../.github/workflows/ci.yml) also checks a static Linux build, runs a
 disposable CPU-only kind API server and rehearses OCI publication on a
-loopback registry. It never pushes to GHCR. The Markdown check validates
+loopback registry. It installs the pulled chart, checks policy transitions and
+uses the image executable in the [containerd test](../VALIDATION.md#containerd-cdi-ordering).
+It never pushes to GHCR. The Markdown check validates
 local file targets, not remote URLs or anchors. See [validation](../VALIDATION.md)
 for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
 
@@ -83,7 +85,8 @@ default, matching chart and app versions, and admission off. It pulls the
 chart back and compares bytes. A separate job with read-only package access
 pulls both artifacts on a fresh runner, compares the image tag to its digest,
 checks every embedded SKU and installs the downloaded chart on a CPU-only
-kind cluster. It verifies placement and admission on/off, not GPU execution.
+kind cluster. It verifies placement, admission, automatic injection and CDI
+ordering at container creation, not GPU execution.
 If only that job fails, rerun the failed job, not the successful publisher.
 Record the digest and workflow URL. Confirm
 visibility and read access for both packages; see [consumer instructions](user-guide.md#github-packages).

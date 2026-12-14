@@ -31,7 +31,7 @@ run=(docker run --rm --read-only --cap-drop ALL --network none "$ref")
 test "$("${run[@]}" --version)" = "agco $TAG $revision"
 "${run[@]}" --profile --sku Standard_ND96asr_v4 | jq -e '.Family == "ndv4" and (.Pairs | length == 0)'
 echo "Image: $ref" >> "$GITHUB_STEP_SUMMARY"
-if [[ $1 == ghcr ]]; then echo "image=$ref" >> "$GITHUB_OUTPUT"; fi
+echo "image=$ref" >> "$GITHUB_OUTPUT"
 
 python3 scripts/package-chart.py "$version" "$ref" "$out"
 archive="azure-gpu-topology-$version.tgz"
@@ -39,6 +39,7 @@ helm push "$out/$archive" "$charts" "${flags[@]}"
 mkdir "$out/fetched"
 helm pull "$charts/azure-gpu-topology" --version "$version" --destination "$out/fetched" "${flags[@]}"
 cmp "$out/$archive" "$out/fetched/$archive"
+echo "chart=$out/fetched/$archive" >> "$GITHUB_OUTPUT"
 tar -xOzf "$out/fetched/$archive" azure-gpu-topology/LICENSE | cmp LICENSE -
 helm template agco "$out/fetched/$archive" --set-string 'imagePullSecrets[0].name=private-pull' |
   grep -F 'name: private-pull'

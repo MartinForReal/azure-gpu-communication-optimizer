@@ -3,6 +3,9 @@ image: ""
 imagePullSecrets: []
 sku: "" # Optional single-SKU pool override. Empty uses Azure IMDS.
 mode: native
+injection:
+  # auto applies to all non-excluded namespaces on matching nodes, not just labeled ones.
+  policy: opt-in
 inference: false
 nriIndex: "80"
 admission:
