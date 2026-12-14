@@ -29,12 +29,16 @@ jobs:
       packages: write
     env:
       TAG: ${{ inputs.tag || github.event.release.tag_name }}
+    outputs:
+      revision: ${{ steps.target.outputs.revision }}
+      image: ${{ steps.packages.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Require a published release and successful main CI for this exact commit
+        id: target
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -51,6 +55,23 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$revision&per_page=1" |
             jq -e --arg sha "$revision" '.workflow_runs[0] | .head_sha == $sha and .conclusion == "success"'
           git checkout --detach "$revision"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Refuse to overwrite either GHCR version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          owner="users/$GITHUB_REPOSITORY_OWNER"
+          packages=$(gh api --paginate "$owner/packages?package_type=container&per_page=100" --jq '.[].name')
+          for package in "${GITHUB_REPOSITORY#*/}" charts/azure-gpu-topology; do
+            if grep -Fxiq "$package" <<< "$packages"; then
+              versions=$(gh api --paginate "$owner/packages/container/${package//\//%2F}/versions?per_page=100" \
+                --jq '.[].metadata.container.tags[]')
+              if grep -Fxq "${TAG#v}" <<< "$versions"; then
+                echo "::error::Already published: $package:${TAG#v}"
+                exit 1
+              fi
+            fi
+          done
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v4.3.2
@@ -61,4 +82,49 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Publish and verify image and matching digest-pinned chart
+        id: packages
         run: bash scripts/publish-packages.sh ghcr
+
+  consumer:
+    name: Test published packages as a read-only consumer
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    env:
+      TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      EXPECTED: ${{ needs.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish.outputs.revision }}
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - name: Fetch both packages on a fresh runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          echo "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm pull "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts/azure-gpu-topology" --version "${TAG#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${TAG#v}"
+          docker pull "$image"
+          docker image inspect "$image" | jq -e --arg ref "$EXPECTED" '.[0].RepoDigests | index($ref) != null'
+      - name: Check the published agent on every supported SKU
+        run: |
+          run=(docker run --rm --read-only --cap-drop ALL --network none "$EXPECTED")
+          test "$("${run[@]}" --version)" = "agco $TAG $(git rev-parse HEAD)"
+          jq -r 'to_entries[] | .key as $family | .value | .sha256 as $digest | .skus[] | [$family, $digest, .] | @tsv' \
+            chart/profiles.json > "$RUNNER_TEMP/profiles"
+          test -s "$RUNNER_TEMP/profiles"
+          while read -r family digest sku; do
+            echo "Checking $sku"
+            "${run[@]}" --profile --sku "$sku" | jq -e --arg f "$family" --arg d "$digest" \
+              '.Family == $f and .Digest == $d and (.GPUs | length == 8) and (.NICs | length == 8)'
+          done < "$RUNNER_TEMP/profiles"
+      - name: Install, enable and disable admission, then remove the downloaded chart
+        run: bash test/verify-chart.sh "azure-gpu-topology-${TAG#v}.tgz" "$EXPECTED"

@@ -61,25 +61,7 @@ jobs:
           helm lint chart --set image=example.invalid/agent:ci --set admission.enabled=true --kube-version 1.36.4
           pwsh -NoProfile -File test/verify-optional-admission.ps1
       - name: Exercise the policy on a disposable CPU-only API server
-        run: |
-          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
-          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  $RUNNER_TEMP/kind" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/kind"
-          export KUBECONFIG="$RUNNER_TEMP/agco-kind.yaml"
-          trap '"$RUNNER_TEMP/kind" delete cluster --name agco-ci --kubeconfig "$KUBECONFIG"' EXIT
-          "$RUNNER_TEMP/kind" create cluster --name agco-ci --kubeconfig "$KUBECONFIG" --wait 120s \
-            --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
-          helm install agco chart -n agco-system --create-namespace --set image=example.invalid/agent:ci --set admission.enabled=true
-          kubectl create namespace training
-          kubectl label namespace training agco-system gpu-topology.example.com/injection=enabled
-          kubectl create --dry-run=server -n training -f examples/check-pod.yaml -o name
-          # Wait for the admission policy and binding to reach the API server cache.
-          for i in {1..10}; do
-            if pwsh -NoProfile -File test/verify-kind.ps1 -Kubeconfig "$KUBECONFIG"; then exit 0; fi
-            echo "Attempt $i failed"
-            sleep 2
-          done
-          exit 1
+        run: bash test/verify-chart.sh chart example.invalid/agent:ci
 
   packaging:
     name: Workflow lint, docs and image smoke test

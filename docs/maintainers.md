@@ -71,7 +71,12 @@ It strips `v` from package versions. For example, `v0.1.0` produces:
 The [shared script](../scripts/publish-packages.sh) tests the pulled image by
 digest, then [packages a copy](../scripts/package-chart.py) with that immutable
 default, matching chart and app versions, and admission off. It pulls the
-chart back and compares bytes. Record the digest and workflow URL. Confirm
+chart back and compares bytes. A separate job with read-only package access
+pulls both artifacts on a fresh runner, compares the image tag to its digest,
+checks every embedded SKU and installs the downloaded chart on a CPU-only
+kind cluster. It verifies placement and admission on/off, not GPU execution.
+If only that job fails, rerun the failed job, not the successful publisher.
+Record the digest and workflow URL. Confirm
 visibility and read access for both packages; see [consumer instructions](user-guide.md#github-packages).
 
 Publication is **not atomic**. If the chart fails after the image push, do not

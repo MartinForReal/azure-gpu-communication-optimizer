@@ -31,6 +31,7 @@ run=(docker run --rm --read-only --cap-drop ALL --network none "$ref")
 test "$("${run[@]}" --version)" = "agco $TAG $revision"
 "${run[@]}" --profile --sku Standard_ND96asr_v4 | jq -e '.Family == "ndv4" and (.Pairs | length == 0)'
 echo "Image: $ref" >> "$GITHUB_STEP_SUMMARY"
+if [[ $1 == ghcr ]]; then echo "image=$ref" >> "$GITHUB_OUTPUT"; fi
 
 python3 scripts/package-chart.py "$version" "$ref" "$out"
 archive="azure-gpu-topology-$version.tgz"
