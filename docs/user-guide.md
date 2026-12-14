@@ -68,7 +68,7 @@ node. Arrange an authorized mirror or a pre-provisioned image pull Secret
 in `agco-system`. Never put credentials in the chart or commit them.
 
 ```sh
-VERSION=0.1.0-alpha.2
+VERSION=0.1.0-alpha.3
 CHART=oci://ghcr.io/martinforreal/charts/azure-gpu-topology
 docker pull "ghcr.io/martinforreal/azure-gpu-communication-optimizer:$VERSION"
 helm pull "$CHART" --version "$VERSION"

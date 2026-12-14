@@ -34,7 +34,7 @@
     <section class="hero" aria-labelledby="title">
       <div class="wrap intro">
         <div class="lead">
-          <a class="release" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases/tag/v0.1.0-alpha.2"><span>v0.1.0-alpha.2</span>Release notes<svg class="icon"><use href="#external"/></svg></a>
+          <a class="release" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases/tag/v0.1.0-alpha.3"><span>v0.1.0-alpha.3</span>Release notes<svg class="icon"><use href="#external"/></svg></a>
           <h1 id="title">Azure GPU<br>Communication<br><em>Optimizer</em></h1>
           <p>Give NCCL the right GPU and InfiniBand topology on Azure ND nodes. AGCO mounts the XML through containerd NRI without changing your workload image or GPU Operator.</p>
           <div class="actions">
@@ -127,8 +127,8 @@
               <button id="copy-btn" aria-label="Copy command"><svg class="icon"><use href="#copy"/></svg><span aria-live="polite">Copy</span></button>
             </div>
             <pre><code id="command">repo=MartinForReal/azure-gpu-communication-optimizer
-url="https://github.com/$repo/releases/download/v0.1.0-alpha.2"
-sha=cc1bd3e590e9c6a0c57f90bb4e30d84ffba1ef601e29a596cef4e906b9ca765a
+url="https://github.com/$repo/releases/download/v0.1.0-alpha.3"
+sha=15a8d56b461b21710a789710323a3d534f1b1c7a042c54fd1650ff7d769847ce
 curl -fsSL "$url/agco-linux-amd64" -o agco &amp;&amp;
 echo "$sha  agco" | sha256sum -c - &amp;&amp;
 chmod +x agco &amp;&amp; ./agco --profile --sku Standard_ND96isr_H100_v5</code></pre>
@@ -153,8 +153,8 @@ chmod +x agco &amp;&amp; ./agco --profile --sku Standard_ND96isr_H100_v5</code><
       <div class="wrap split">
         <div><h2>Validation</h2><p>AGCO is an experimental community project, not a managed AKS feature. Real GPU and InfiniBand performance is still unverified.</p></div>
         <div class="checks">
-          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49244868201">4 SKU profiles and 10 admission cases <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
-          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49244138478">Go race tests and image checks <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
+          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49253025111">4 SKU profiles and 10 admission cases <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
+          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49252144001">Go race tests and image checks <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
           <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/aks-infiniband-pilot.md">Two-node GPU benchmark <span>Proposed <svg class="icon"><use href="#external"/></svg></span></a>
         </div>
       </div>
