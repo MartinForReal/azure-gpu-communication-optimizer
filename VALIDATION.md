@@ -14,6 +14,8 @@ Never run the fixture against a shared node.
 temporary node. It checks default versus auto `--plan`, NRI readiness and
 the final OCI spec from `crictl create` and `inspect`. The fixtures supply
 synthetic PCI inventory and CDI device declarations, not host GPU devices.
+The harness rejects collisions with real paths or kernel device numbers;
+an unrelated adapter such as a runner's `uverbs0` does not invalidate a test.
 
 | Container | Auto mode expectation |
 | --- | --- |

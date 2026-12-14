@@ -31,13 +31,19 @@ def put(path, obj):
     run('tee', path, data=json.dumps(obj))
 
 
+# Hosted runners can expose unrelated RDMA devices (e.g. uverbs0). Never
+# declare a fixture that resolves to a real device by path or device number.
+devices = {'gpu': ('/dev/nvidia0', 195, 0), 'nic': ('/dev/infiniband/uverbs6', 231, 6)}
+for path, major, minor in devices.values():
+    run('sh', '-ec', '''
+        if test -e "$1" || test -L "$1" || test -e "/sys/dev/char/$2"; then
+            echo "CDI fixture collides with host device: $1 ($2)" >&2
+            exit 1
+        fi
+    ''', 'fixture', path, f'{major}:{minor}')
+
 # Refuse reuse: the caller creates this node and deletes it on every exit.
 run('sh', '-ec', '''
-    # An RDMA subsystem directory alone is not an assigned verbs device.
-    if test -d /dev/infiniband; then echo 'RDMA device directory present' >&2; fi
-    for device in /dev/nvidia[0-9]* /dev/infiniband/uverbs* /sys/class/infiniband/*; do
-        if test -e "$device"; then echo "Refusing hardware node: $device" >&2; exit 1; fi
-    done
     test -S /var/run/nri/nri.sock || { echo 'No external NRI socket' >&2; exit 1; }
     state=$(systemctl show -p ActiveState --value kubelet)
     test "$state" = inactive || { echo "Unexpected kubelet state: $state" >&2; exit 1; }
@@ -77,7 +83,6 @@ run('sh', '-ec', '''
     echo 231:6 > infiniband_verbs/uverbs6/dev
 ''', 'fixture', *sorted(profile['GPUs']), *profile['NICs'])
 kind = 'agco.example.com/fixture'
-devices = {'gpu': ('/dev/nvidia0', 195, 0), 'nic': ('/dev/infiniband/uverbs6', 231, 6)}
 put('/etc/cdi/agco-test.json', {
     'cdiVersion': '0.6.0', 'kind': kind,
     'devices': [{'name': name, 'containerEdits': {'deviceNodes': [
