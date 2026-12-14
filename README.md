@@ -1,5 +1,7 @@
 # Azure GPU Communication Optimizer
 
+[Project website](https://martinforreal.github.io/azure-gpu-communication-optimizer/) · [Interactive quickstart](https://martinforreal.github.io/azure-gpu-communication-optimizer/#quickstart) · [Releases](https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases)
+
 An experimental Linux [containerd NRI](https://github.com/containerd/nri) agent
 for Azure NDv4 and NDv5 nodes. It mounts the Azure NCCL topology in selected
 GPU containers. An optional adapter supplies NIC hints to NIXL/UCX or vLLM.

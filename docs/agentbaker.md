@@ -7,14 +7,14 @@ Do not deploy the DaemonSet and host service together.
 
 ## Download and check without a GPU
 
-Use an authorized Linux amd64 build worker. Pin an exact private release, not
+Use an authorized Linux amd64 build worker. Pin an exact release, not
 `latest`. Never bake GitHub credentials or download from GitHub at node boot.
 Independently approve the commit and asset hashes in the consuming build before
 execution. A checksum from the same download is not publisher authentication.
 
 ```sh
 set -eu
-version=v0.1.0-alpha.1
+version=v0.1.0-alpha.2
 artifacts=$(mktemp -d)
 gh release download "$version" -R MartinForReal/azure-gpu-communication-optimizer \
   --dir "$artifacts"
@@ -39,8 +39,8 @@ Review AgentBaker's [component guide](https://github.com/Azure/AgentBaker/blob/d
 and [schema](https://github.com/Azure/AgentBaker/blob/d69a1c6052313bec187caed054224d35c56c73c9/schemas/components.cue)
 at the revision being built. These links are reference snapshots. Agree on
 ownership, approved mirror, licensing, architecture, image variants and update
-policy before proposing integration. A public builder cannot assume read
-access to this private release.
+policy before proposing integration. Check that the build worker can reach
+the approved artifact source.
 
 This illustrates the layout, **not** an AgentBaker installer. Set `IMAGE_ROOT`
 to a trusted offline staging directory without links or mounts to host paths.

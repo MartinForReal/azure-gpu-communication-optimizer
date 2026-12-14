@@ -60,15 +60,15 @@ reference for `IMAGE` below. Do not use a local-only tag on remote nodes.
 ### GitHub packages
 
 For releases with a successful **Release Docker image and Helm chart** run,
-you can skip the local build. Take the version from that run (no leading `v`);
-`0.1.0` below is an example, **not** a claim of availability. For private
+you can skip the local build. Take the version from that run (no leading `v`).
+Package permissions are separate from source visibility. For private
 packages, sign in to GHCR using your approved read-only registry access for
 Helm and Docker. Registry access on your laptop does not grant access to the
 node. Arrange an authorized mirror or a pre-provisioned image pull Secret
 in `agco-system`. Never put credentials in the chart or commit them.
 
 ```sh
-VERSION=0.1.0
+VERSION=0.1.0-alpha.2
 CHART=oci://ghcr.io/martinforreal/charts/azure-gpu-topology
 docker pull "ghcr.io/martinforreal/azure-gpu-communication-optimizer:$VERSION"
 helm pull "$CHART" --version "$VERSION"

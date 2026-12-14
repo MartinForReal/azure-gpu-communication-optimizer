@@ -23,6 +23,13 @@ for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
 
 ## Maintenance
 
+The [project site](https://martinforreal.github.io/azure-gpu-communication-optimizer/)
+is plain HTML, CSS and JavaScript. Preview it from the checkout with
+`python3 -m http.server 8000 --bind 127.0.0.1 --directory site`. When featuring
+a new release, update its tag, commands and validation links in
+[index.html](../site/index.html) together. The [Pages workflow](../.github/workflows/pages.yml)
+publishes only `site/` after changes to that folder or workflow on `main`.
+
 - [Dependabot](../.github/dependabot.yml) checks Go modules, the Dockerfile
   and Actions weekly. Review diffs and tests; there is no auto-merge. Keep
   Docker and CI Go versions aligned. Review CLI downloads and checksums,

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AGCO — Azure GPU Communication Optimizer</title>
+  <meta name="description" content="Compare Azure NDv4 and NDv5 GPU topology and try AGCO, a containerd NRI agent for NCCL topology injection on Linux GPU nodes.">
+  <meta name="theme-color" content="#f8fafc">
+  <link rel="icon" href="mark.svg">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+</head>
+<body id="top">
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="external" viewBox="0 0 20 20"><path d="M5 15 15 5M5 5h10v10"/></symbol>
+    <symbol id="down" viewBox="0 0 20 20"><path d="M10 3v14m-6-6 6 6 6-6"/></symbol>
+    <symbol id="copy" viewBox="0 0 20 20"><rect x="7" y="7" width="10" height="11" rx="1.5"/><path d="M4 13H2V2h10v2"/></symbol>
+  </svg>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="#top"><img src="mark.svg" alt="" width="32" height="32">AGCO</a>
+      <nav aria-label="Main">
+        <a href="#quickstart">Quickstart</a>
+        <a href="#how">How it works</a>
+        <a href="#validation">Validation</a>
+      </nav>
+      <a class="repo" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer">
+        <svg viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path fill="currentColor" d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.3.8-.6v-2.3c-3.2.7-3.9-1.4-3.9-1.4-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.7 1.3 3.4 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.3-1.3-5.3-5.8 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.9 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.8.8 1.2 1.9 1.2 3.2 0 4.5-2.7 5.5-5.3 5.8.4.4.8 1.1.8 2.2v3.3c0 .4.2.7.8.6A11.7 11.7 0 0 0 12 .6Z"/></svg>
+        GitHub<svg class="icon"><use href="#external"/></svg>
+      </a>
+    </div>
+  </header>
+  <main>
+    <section class="hero" aria-labelledby="title">
+      <div class="wrap intro">
+        <div class="lead">
+          <a class="release" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases/tag/v0.1.0-alpha.2"><span>v0.1.0-alpha.2</span>Release notes<svg class="icon"><use href="#external"/></svg></a>
+          <h1 id="title">Azure GPU<br>Communication<br><em>Optimizer</em></h1>
+          <p>Give NCCL the right GPU and InfiniBand topology on Azure ND nodes. AGCO mounts the XML through containerd NRI without changing your workload image or GPU Operator.</p>
+          <div class="actions">
+            <a class="primary" href="#quickstart">Get started <svg class="icon"><use href="#down"/></svg></a>
+            <a class="secondary" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/user-guide.md">Read the docs <svg class="icon"><use href="#external"/></svg></a>
+          </div>
+        </div>
+        <figure aria-label="Azure GPU and network adapter topology">
+          <svg id="board" viewBox="0 0 680 478" role="img" aria-labelledby="board-title">
+            <title id="board-title">NDv5 schematic: eight GPUs, each with a dedicated InfiniBand adapter on its PCIe bridge.</title>
+            <defs>
+              <linearGradient id="pcb" x2="1" y2="1"><stop stop-color="#fcfeff"/><stop offset="1" stop-color="#d3e3ff"/></linearGradient>
+              <linearGradient id="chip" x2="1" y2=".75"><stop stop-color="#649fff"/><stop offset=".45" stop-color="#2668fc"/><stop offset="1" stop-color="#073cc7"/></linearGradient>
+              <linearGradient id="edge"><stop stop-color="#082790"/><stop offset="1" stop-color="#044fe7"/></linearGradient>
+              <pattern id="vias" width="6" height="6" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r=".65" fill="#7fa8ec"/></pattern>
+              <pattern id="lines" width="4" height="4" patternUnits="userSpaceOnUse"><path d="M0 0V4" stroke="#9ccaff" stroke-width="1.5"/></pattern>
+              <g id="die">
+                <rect x="-37" y="-37" width="74" height="74" rx="5" fill="#fff" stroke="#7097e6"/>
+                <rect x="-35" y="-35" width="70" height="70" rx="4" fill="#142d68"/>
+                <rect x="-33" y="-33" width="66" height="66" rx="3" fill="none" stroke="#a5ceff" stroke-dasharray="1 2" stroke-width="3"/>
+                <rect x="-30" y="-30" width="60" height="60" rx="3" fill="url(#edge)"/>
+                <g transform="translate(-10 -10)">
+                  <path d="M29 -29 39 -19V39H-19L-29 29Z" fill="#072b98"/>
+                  <path d="M29 -29 39 -19V39L29 29Z" fill="#1446c9"/>
+                  <rect x="-29" y="-29" width="58" height="58" rx="2" fill="url(#chip)" stroke="#8dbbff"/>
+                  <rect x="-24" y="-24" width="48" height="48" rx="2" fill="none" stroke="#9dc6ff" stroke-opacity=".72"/>
+                  <path d="M-19 -19h12v38h-12zm26 0h12v38H7z" fill="url(#lines)"/>
+                  <path d="M-4 -19h8v38h-8z" fill="#80b6ff" fill-opacity=".55"/>
+                  <path d="M-20 0H20M-20 -10H20M-20 10H20" stroke="#2a65eb" stroke-width="2"/>
+                </g>
+              </g>
+              <g id="adapter">
+                <rect x="-22" y="-11" width="44" height="22" rx="2" fill="#386282"/>
+                <rect x="-26" y="-15" width="44" height="22" rx="2" fill="#fcffff" stroke="#5577a7"/>
+                <rect x="-22" y="-11" width="36" height="14" rx="1" fill="#0a7794"/>
+                <path d="M-18 -4H10" stroke="#7df3fa" stroke-dasharray="2 2" stroke-width="8"/>
+              </g>
+            </defs>
+            <g fill="none" stroke="#a0bcf2" stroke-width="1" stroke-dasharray="4 5">
+              <path d="M0 201 346 1M0 250 394 477M300 472 680 253M225 1 680 264"/>
+              <path d="M30 210v56M627 261v54M286 12v54M373 425v50"/>
+            </g>
+            <g transform="matrix(.866 .5 -.866 .5 294 36)">
+              <rect x="48" y="48" width="406" height="300" rx="12" fill="#2667d5" opacity=".09"/>
+              <g stroke="#6b98ea" stroke-width="1.4">
+                <rect x="32" y="32" width="406" height="300" rx="11" fill="#d4e4ff"/>
+                <rect x="28" y="28" width="406" height="300" rx="11" fill="url(#vias)"/>
+                <rect x="16" y="16" width="406" height="300" rx="11" fill="#c0d8ff" fill-opacity=".9"/>
+                <rect x="12" y="12" width="406" height="300" rx="11" fill="#f0f6ff"/>
+                <rect x="5" y="5" width="406" height="300" rx="11" fill="#7aa9fa"/>
+                <rect width="406" height="300" rx="11" fill="url(#pcb)"/>
+              </g>
+              <rect width="406" height="300" rx="11" fill="url(#vias)" opacity=".6"/>
+              <g id="wiring"></g>
+              <g id="devices"></g>
+            </g>
+            <g class="callout">
+              <path d="M263 103 191 31H68"/><circle cx="263" cy="103" r="4"/><text x="68" y="21">NVIDIA GPU</text>
+              <path d="M492 169 557 104H654"/><circle cx="492" cy="169" r="4"/><text x="654" y="93" text-anchor="end">IB adapter</text>
+              <g id="bridge-label"></g><text x="20" y="395">PCIe bridge</text>
+            </g>
+          </svg>
+          <figcaption>
+            <div class="switch" role="group" aria-label="Topology profile">
+              <button data-profile="ndv4" aria-pressed="false">NDv4</button>
+              <button data-profile="ndv5" aria-pressed="true">NDv5</button>
+            </div>
+            <span id="pairing" aria-live="polite">8 dedicated GPU–NIC pairs</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="quickstart" class="section">
+      <div class="wrap split">
+        <div>
+          <h2>Quickstart</h2>
+          <p>Inspect an embedded topology without a GPU or cluster. Pick a VM size to see the matching command.</p>
+          <label for="sku">Azure VM size</label>
+          <select id="sku">
+            <optgroup label="NDv5"><option>Standard_ND96isr_H100_v5</option><option>Standard_ND96isr_H200_v5</option></optgroup>
+            <optgroup label="NDv4"><option>Standard_ND96asr_v4</option><option>Standard_ND96amsr_A100_v4</option></optgroup>
+          </select>
+        </div>
+        <div class="demo">
+          <div class="terminal">
+            <div class="toolbar">
+              <div role="group" aria-label="Package format" class="formats">
+                <button aria-pressed="true">Binary</button><button aria-pressed="false">Docker</button><button aria-pressed="false">Helm</button>
+              </div>
+              <button id="copy-btn" aria-label="Copy command"><svg class="icon"><use href="#copy"/></svg><span aria-live="polite">Copy</span></button>
+            </div>
+            <pre><code id="command">gh release download v0.1.0-alpha.2 \
+  -R MartinForReal/azure-gpu-communication-optimizer &amp;&amp;
+sha256sum -c SHA256SUMS &amp;&amp;
+chmod +x agco-linux-amd64 &amp;&amp;
+./agco-linux-amd64 --profile --sku Standard_ND96isr_H100_v5</code></pre>
+          </div>
+          <p id="hint" aria-live="polite">Run in an empty directory on Linux amd64 with GitHub CLI installed.</p>
+        </div>
+      </div>
+    </section>
+    <section id="how" class="section">
+      <div class="wrap">
+        <h2>How it works</h2>
+        <div class="steps">
+          <article><b>01</b><h3>Identify the node</h3><p>The agent reads the Azure VM size from IMDS or an explicit setting. It checks the GPU and adapter PCI addresses against the embedded profile.</p></article>
+          <article><b>02</b><h3>Check each container</h3><p>Opt a Pod in with an annotation. When containerd creates a container, the NRI agent checks for allocated NVIDIA devices and skips CPU sidecars.</p></article>
+          <article><b>03</b><h3>Mount the topology</h3><p>NCCL gets a read-only XML file. Optional NIXL and vLLM hints require an unambiguous GPU–NIC pair. NDv4 uses shared bridges, so AGCO skips those hints.</p></article>
+        </div>
+        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/user-guide.md#workload-settings">Configure Pod opt-in and inference <svg class="icon"><use href="#external"/></svg></a>
+      </div>
+    </section>
+    <section id="validation" class="section">
+      <div class="wrap split">
+        <div><h2>Validation</h2><p>AGCO is an experimental community project, not a managed AKS feature. Real GPU and InfiniBand performance is still unverified.</p></div>
+        <div class="checks">
+          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49244868201">4 SKU profiles and 10 admission cases <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
+          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/actions/runs/49244138478">Go race tests and image checks <span>Passed <svg class="icon"><use href="#external"/></svg></span></a>
+          <a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/aks-infiniband-pilot.md">Two-node GPU benchmark <span>Proposed <svg class="icon"><use href="#external"/></svg></span></a>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer><div class="wrap bar"><a class="brand" href="#top"><img src="mark.svg" width="24" height="24" alt="">AGCO</a><a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/LICENSE">MIT License</a><a href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/issues">Report an issue ↗</a></div></footer>
+</body>
+</html>
