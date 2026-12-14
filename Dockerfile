@@ -5,7 +5,10 @@ RUN go mod download && go mod verify
 COPY *.go ./
 COPY profiles/ profiles/
 COPY chart/profiles.json chart/profiles.json
-RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /agent .
+ARG VERSION=dev
+ARG REVISION=unknown
+RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false \
+    -ldflags "-s -w -X main.version=${VERSION} -X main.revision=${REVISION}" -o /agent .
 
 FROM scratch
 COPY --from=build /agent /agent

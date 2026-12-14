@@ -1,0 +1,107 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go and static binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+      - name: Format, module hygiene, vet and race tests
+        run: |
+          unformatted=$(gofmt -l ./*.go)
+          if [[ -n "$unformatted" ]]; then echo "$unformatted"; exit 1; fi
+          go mod tidy -diff
+          go vet ./...
+          go test -race -shuffle=on -cover ./...
+      - name: Package without publishing
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -Version v0.0.0-ci
+      - name: Check static linking, version and embedded catalog
+        working-directory: bin/release/v0.0.0-ci
+        run: |
+          sha256sum -c SHA256SUMS
+          readelf -l agco-linux-amd64 > headers.txt
+          if grep -Eq 'INTERP|DYNAMIC' headers.txt; then exit 1; fi
+          test "$(./agco-linux-amd64 --version)" = "agco v0.0.0-ci $GITHUB_SHA"
+          ./agco-linux-amd64 --profile --sku Standard_ND96isr_H100_v5 | jq -e '.Family == "ndv5" and (.Pairs | length == 8)'
+
+  chart:
+    name: Helm and Kubernetes admission
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - name: Lint both installation modes and check rendering
+        run: |
+          helm lint chart --set image=example.invalid/agent:ci
+          helm lint chart --set image=example.invalid/agent:ci --set admission.enabled=true --kube-version 1.36.4
+          pwsh -NoProfile -File test/verify-optional-admission.ps1
+      - name: Exercise the policy on a disposable CPU-only API server
+        run: |
+          curl -fsSL --retry 3 https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 -o "$RUNNER_TEMP/kind"
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  $RUNNER_TEMP/kind" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kind"
+          export KUBECONFIG="$RUNNER_TEMP/agco-kind.yaml"
+          trap '"$RUNNER_TEMP/kind" delete cluster --name agco-ci --kubeconfig "$KUBECONFIG"' EXIT
+          "$RUNNER_TEMP/kind" create cluster --name agco-ci --kubeconfig "$KUBECONFIG" --wait 120s \
+            --image kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+          helm install agco chart -n agco-system --create-namespace --set image=example.invalid/agent:ci --set admission.enabled=true
+          kubectl create namespace training
+          kubectl label namespace training agco-system gpu-topology.example.com/injection=enabled
+          kubectl create --dry-run=server -n training -f examples/check-pod.yaml -o name
+          # Wait for the admission policy and binding to reach the API server cache.
+          for i in {1..10}; do
+            if pwsh -NoProfile -File test/verify-kind.ps1 -Kubeconfig "$KUBECONFIG"; then exit 0; fi
+            echo "Attempt $i failed"
+            sleep 2
+          done
+          exit 1
+
+  packaging:
+    name: Workflow lint, docs and image smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint Actions and validate local documentation links
+        run: |
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tgz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+          python3 scripts/check-docs.py
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - name: Exercise image and chart publication on a temporary loopback registry only
+        run: |
+          docker run -d --rm --name agco-registry -p 127.0.0.1:5050:5000 \
+            registry:3@sha256:478f5cb50b0be69cec368703677c25cfc92f69b47dc35ad0d79f797f461f00d2
+          trap 'docker stop agco-registry' EXIT
+          bash scripts/publish-packages.sh local
+          git diff --exit-code -- chart

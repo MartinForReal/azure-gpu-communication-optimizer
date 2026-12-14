@@ -9,6 +9,27 @@ No NVIDIA CDI files, GPU Operator settings or training images are edited.
 [local validation](VALIDATION.md) and [the proposed AKS benchmark](docs/aks-infiniband-pilot.md).
 No claimed performance gain or production compatibility.
 
+## Start here
+
+| I want to… | Read |
+| --- | --- |
+| Inspect an XML profile without a GPU or cluster | [Binary quickstart](docs/agentbaker.md) |
+| Install on a validation pool and check a real Pod | [User guide](docs/user-guide.md) |
+| Pull a released image and OCI chart from GHCR | [GitHub packages](docs/user-guide.md#github-packages) |
+| Enable namespace defaults or tune NIXL/vLLM | [Workload and inference settings](docs/user-guide.md#workload-settings) |
+| Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
+| Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
+| Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
+
+Use **one** installation method per node. The chart deploys a DaemonSet by
+default, not a webhook. The host binary is for image builders. Neither path
+allocates GPUs or NICs, provisions Azure resources or installs drivers.
+
+Binary prereleases are available through [GitHub Releases](https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases).
+The [package workflow](.github/workflows/release-packages.yml) publishes stable
+releases to GHCR. Prereleases require an explicit package dispatch. Check the
+workflow result before assuming that a chart exists for a binary release.
+
 ## Build and inspect
 
 Use Go 1.25+ and a Linux target. The catalog is embedded at build time; no

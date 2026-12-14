@@ -1,0 +1,42 @@
+name: CodeQL Go quality
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['**.go', 'go.mod', 'go.sum', '.github/workflows/codeql-quality.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  maintainability:
+    # Only opt in on repositories where GitHub has enabled the feature.
+    if: vars.CODEQL_QUALITY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: go
+          build-mode: manual
+          config: |
+            disable-default-queries: true
+            packs:
+              - codeql/go-queries:RedundantCode/DuplicateBranches.ql
+              - codeql/go-queries:RedundantCode/DuplicateCondition.ql
+              - codeql/go-queries:RedundantCode/DeadStoreOfLocal.ql
+      - run: go build -mod=readonly ./...
+      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:go/maintainability

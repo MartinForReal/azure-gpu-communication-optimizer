@@ -1,5 +1,6 @@
-# Supply an image you built. No registry publication is assumed.
+# Set when installing from source. OCI releases pin the corresponding digest.
 image: ""
+imagePullSecrets: []
 sku: "" # Optional single-SKU pool override. Empty uses Azure IMDS.
 mode: native
 inference: false

@@ -1,0 +1,224 @@
+# Install and verify Azure GPU Communication Optimizer
+
+This guide is for cluster operators and model owners using Azure NDv4/NDv5
+Linux GPU VMs. AGCO supplies Azure's description of which GPU and InfiniBand
+adapter share a PCIe path. It does **not** enable RDMA, change scheduling, or
+allocate a network device. A successful adjustment is not a bandwidth result.
+
+For a node-image installation use [the binary guide](agentbaker.md) **instead**
+of installing the DaemonSet. For a no-cluster check, use `agco --profile` there.
+
+## 1. Decide whether this fits your cluster
+
+| Azure instance type | NCCL template | Experimental NIC hints |
+| --- | --- | --- |
+| `Standard_ND96asr_v4` | NDv4 | No: multiple possible pairs per bridge |
+| `Standard_ND96amsr_A100_v4` | NDv4 | No: same ambiguity |
+| `Standard_ND96isr_H100_v5` | NDv5 | Conditional, off by default |
+| `Standard_ND96isr_H200_v5` | NDv5 | Conditional, off by default |
+
+Use a dedicated Linux amd64 validation cluster first. The chart selects **all**
+nodes of matching instance types, not a named AKS pool. Two pools with the same
+SKU both match. A toleration does not constrain placement. Do not test on a
+shared production pool. There is no AMD GPU, Windows, MIG or time-slicing
+qualification. The [catalog](../chart/profiles.json) pins XML digests.
+
+Before installation, confirm these requirements with the node-image owner:
+
+- A working NVIDIA driver and device allocation path. At container creation,
+  NRI must see `/dev/nvidiaN` character devices with matching major/minor
+  numbers. Device injection performed only later in an OCI hook is too late.
+- Eight expected GPU and eight HCA PCI addresses visible on the host. Inspect
+  `/sys/bus/pci/devices` and `/proc/driver/nvidia/gpus`. A workload can receive
+  fewer devices; the node inventory still must match the whole profile.
+- [containerd NRI](https://github.com/containerd/containerd/blob/main/docs/NRI.md)
+  enabled, external connections allowed, `/var/run/nri/nri.sock` present and
+  an unused two-digit index (`80` by default). Check coexistence with other
+  plugins. Do not edit a managed node's runtime settings as an installation step.
+- Approval for this trusted root process and the chart's host mounts. The
+  socket can affect other workloads, even though its directory is mounted
+  read-only. Only the state directory should be writable. Reserve the target
+  topology path; the agent cannot see files baked into a container image.
+
+## 2. Build and stage the image
+
+Run shell examples from the checkout root. Commands assume a POSIX shell, Helm,
+kubectl and access to a registry your nodes can pull from. CI does not publish
+an image. The binary release is **not** a container image.
+
+```sh
+docker build --platform linux/amd64 -t agco:local .
+docker run --rm --network none --read-only --cap-drop ALL agco:local \
+  --profile --sku Standard_ND96isr_H100_v5
+```
+
+Expect `Family` equal to `ndv5`, eight `GPUs`, eight `NICs` and eight `Pairs`.
+This reads embedded data, **not** host hardware. Push through your normal
+approved image pipeline. Record the registry digest and use that immutable
+reference for `IMAGE` below. Do not use a local-only tag on remote nodes.
+
+### GitHub packages
+
+For releases with a successful **Release Docker image and Helm chart** run,
+you can skip the local build. Take the version from that run (no leading `v`);
+`0.1.0` below is an example, **not** a claim of availability. For private
+packages, sign in to GHCR using your approved read-only registry access for
+Helm and Docker. Registry access on your laptop does not grant access to the
+node. Arrange an authorized mirror or a pre-provisioned image pull Secret
+in `agco-system`. Never put credentials in the chart or commit them.
+
+```sh
+VERSION=0.1.0
+CHART=oci://ghcr.io/martinforreal/charts/azure-gpu-topology
+docker pull "ghcr.io/martinforreal/azure-gpu-communication-optimizer:$VERSION"
+helm pull "$CHART" --version "$VERSION"
+PKG="./azure-gpu-topology-$VERSION.tgz"
+helm show values "$PKG"
+helm template agco "$PKG" -n agco-system --set-string sku=Standard_ND96isr_H100_v5 \
+  --set-string 'imagePullSecrets[0].name=ghcr-pull'
+```
+
+Compare the rendered `image` with the run's **Image** digest. For the install
+and upgrades below, replace `chart` with `"$PKG"`, omit the `image` override
+to keep the pin, and include the same `imagePullSecrets` setting if needed.
+For a mirror, explicitly use its reviewed immutable digest. The source chart
+does not provide a default image. Do not reuse old image values on upgrade.
+
+## 3. Install without admission
+
+Replace all example values. Use a dedicated agent namespace, separate from
+`training`. Keep arguments identical for render, installation and upgrades.
+
+```sh
+CTX='your-validation-context'
+IMAGE='registry.example.org/compute/agco@sha256:REPLACE_WITH_DIGEST'
+kubectl --context "$CTX" get nodes -L node.kubernetes.io/instance-type,kubernetes.io/os
+helm lint chart -f examples/h100.yaml --set-string image="$IMAGE"
+helm template agco chart -n agco-system -f examples/h100.yaml --set-string image="$IMAGE"
+```
+
+The [sample values](../examples/h100.yaml) pin H100 and avoid IMDS. For
+mixed supported SKUs remove the `sku` override or set `sku: ""`; the agent
+then reads `compute.vmSize` from Azure IMDS. If IMDS is inaccessible, use a
+specific matching SKU. Never supply a different SKU to force a match.
+
+Review placement and all host paths before applying. Only a DaemonSet should
+render in this mode. No ClusterRole, webhook, TLS or admission API is needed.
+
+```sh
+helm upgrade --install agco chart --kube-context "$CTX" \
+  -n agco-system --create-namespace -f examples/h100.yaml --set-string image="$IMAGE"
+kubectl --context "$CTX" -n agco-system get ds agco-gpu-topology
+kubectl --context "$CTX" -n agco-system get pods -o wide
+kubectl --context "$CTX" -n agco-system rollout status ds/agco-gpu-topology --timeout=3m
+```
+
+Stop if `DESIRED` is zero or does not equal the expected target count. Check
+that `READY == DESIRED` before creating workers. Readiness means a validated
+snapshot and NRI synchronization, not that a particular Pod received a mount.
+
+## 4. Check a single GPU Pod
+
+This step consumes a GPU temporarily. Use a namespace and name reserved for the
+check, an approved Linux image with `/bin/sh` and `sha256sum`, and a pool with
+capacity. The [example](../examples/check-pod.yaml) is for H100. Adjust the
+worker's node selector and tolerations for another pool. The check image should
+not already contain the topology file or set `NCCL_TOPO_FILE`.
+
+```sh
+CHECK_IMAGE='registry.example.org/compute/check@sha256:REPLACE_WITH_DIGEST'
+kubectl set image --local -f examples/check-pod.yaml worker="$CHECK_IMAGE" -o yaml |
+  kubectl --context "$CTX" -n training create -f -
+kubectl --context "$CTX" -n training get pod agco-check -o wide
+kubectl --context "$CTX" -n training logs agco-check -c worker
+```
+
+Compare the printed SHA-256 to `ndv5.sha256` in the catalog. Compare against a
+fresh Pod with `inject: "false"` and a different name. The check should report a
+missing file on that control; if it still succeeds, investigate another provider.
+Remove only the check Pod you just created when done:
+
+```sh
+kubectl --context "$CTX" -n training delete pod agco-check
+```
+
+This verifies file visibility, not NCCL consumption. For a real job capture the
+effective topology and GPU/NIC paths, then compare against manual configuration
+using the [two-node benchmark](aks-infiniband-pilot.md).
+
+## Workload settings
+
+Put annotations on the **Pod template**. In a Deployment that is
+`spec.template.metadata.annotations`. For LeaderWorkerSet check both leader
+and worker Pod templates. For disaggregated serving check both prefill and
+decode. An annotation on an InferencePool or Service does not reach a worker.
+
+```yaml
+metadata:
+  annotations:
+    gpu-topology.example.com/inject: "true"
+```
+
+| Pod setting | Result on an eligible GPU container |
+| --- | --- |
+| `inject: "true"` | Request injection even without namespace defaulting |
+| `inject: "false"` or any other explicit value | Skip even if the default label is present |
+| No annotation, `gpu-topology.example.com/default-inject: "true"` label | Request injection |
+| Neither | Skip |
+
+The agent excludes its Helm release namespace, `kube-system`, `kube-public`,
+`kube-node-lease`, `gpu-operator` and configured exclusions. CPU-only sidecars
+are skipped. Labels and annotations express intent, **not authorization**.
+Changes do not retrofit an existing running container. Replace Pods through
+their owning controller when safe.
+
+### Optional namespace defaulting
+
+On Kubernetes 1.36+ first confirm that both native resources are served:
+
+```sh
+kubectl --context "$CTX" api-resources --api-group=admissionregistration.k8s.io
+```
+
+Look for `MutatingAdmissionPolicy` and `MutatingAdmissionPolicyBinding` at v1.
+If either is absent, keep direct opt-in. Otherwise use the same values as above:
+
+```sh
+helm upgrade agco chart --kube-context "$CTX" -n agco-system \
+  -f examples/h100.yaml --set-string image="$IMAGE" --set admission.enabled=true
+kubectl --context "$CTX" label namespace training gpu-topology.example.com/injection=enabled
+```
+
+The policy adds a **label**, not a forced annotation, on Pod CREATE if a regular
+container has a positive `nvidia.com/gpu` limit. It preserves an existing marker.
+No webhook server runs. DRA-only claims and init-container-only requests do not
+trigger automatic defaulting. The default label can coexist with an explicit
+opt-out; the agent honors the annotation. Removing the namespace label stops
+future defaulting, not explicit Pod requests or existing labels.
+
+### NIXL or vLLM (experimental)
+
+Set `inference: true` in your chosen Helm values and perform an upgrade with
+the full values file. In the worker Pod template, request **one** adapter:
+
+```yaml
+metadata:
+  annotations:
+    gpu-topology.example.com/inject: "true"
+    gpu-topology.example.com/inference: "vllm"
+```
+
+- `nixl`: one GPU only. Proposes `NIXL_UCX_NET_DEVICES` with the local HCA and
+  port 1. Verify that the NIXL build supports that prefix and uses UCX.
+- `vllm`: proposes `VLLM_GPU_NIC_PCIE_MAPPING` and
+  `VLLM_NIC_SELECTION_VARS=UCX_NET_DEVICES:1` for worker-side binding. Use a
+  compatible vLLM worker implementation with the same PCI identities visible.
+
+Both need an unambiguous XML pair per GPU, active single-port InfiniBand and
+the matching allocated verbs path **and** device number. If that evidence is
+missing, NCCL can still receive its XML without any NIC restriction. A visible
+NCCL override skips the entire adjustment, including inference. A NIC override
+only suppresses NIC tuning. Measure remote KV transfer correctness, latency and
+TTFT separately; a collective benchmark cannot establish inference performance.
+
+See [Operations](operations.md) for configuration, monitoring and rollback.

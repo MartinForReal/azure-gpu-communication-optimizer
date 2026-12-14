@@ -1,0 +1,10 @@
+{
+  "pod": {
+    "namespace": "training",
+    "annotations": {"gpu-topology.example.com/inject": "true"}
+  },
+  "container": {
+    "name": "trainer",
+    "linux": {"devices": [{"path": "/dev/nvidia0", "type": "c", "major": 195, "minor": 0}]}
+  }
+}

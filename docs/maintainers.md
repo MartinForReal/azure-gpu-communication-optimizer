@@ -1,0 +1,81 @@
+# Testing, updates and releases
+
+## Before pushing
+
+Use a clean Linux checkout, Go (CI pins 1.27.4), PowerShell 7.3+, Helm (CI
+pins 4.3.2), Python 3.10+, Docker and actionlint.
+
+```sh
+gofmt -l ./*.go       # expect no output
+go mod tidy -diff
+go vet ./...
+go test -race -shuffle=on -cover ./...
+pwsh -NoProfile -File test/verify-optional-admission.ps1
+python3 scripts/check-docs.py
+actionlint
+```
+
+[CI](../.github/workflows/ci.yml) also checks a static Linux build, runs a
+disposable CPU-only kind API server and rehearses OCI publication on a
+loopback registry. It never pushes to GHCR. The Markdown check validates
+local file targets, not remote URLs or anchors. See [validation](../VALIDATION.md)
+for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
+
+## Maintenance
+
+- [Dependabot](../.github/dependabot.yml) checks Go modules, the Dockerfile
+  and Actions weekly. Review diffs and tests; there is no auto-merge. Keep
+  Docker and CI Go versions aligned. Review CLI downloads and checksums,
+  kind and registry image digests and embedded XML provenance manually.
+- [CodeQL quality](../.github/workflows/codeql-quality.yml) selects only Go
+  duplicate-branch, duplicate-condition and dead-store queries. If supported
+  and enabled for the repository, set the Actions variable
+  `CODEQL_QUALITY_ENABLED` to `true` and run manually. Otherwise the job skips.
+  A skip is not a successful analysis. Do not change visibility or billing.
+
+## Binary release
+
+1. Use an unused tag and a clean, reviewed `main` commit whose push CI passed.
+   Confirm the exact remote commit and account.
+2. Run `pwsh -NoProfile -File scripts/build-release.ps1 -Version v0.1.0-alpha.1`.
+   The script does not publish, refuses an existing output directory, and
+   writes five files to `bin/release/v0.1.0-alpha.1/`.
+3. On Linux run `sha256sum -c SHA256SUMS` there, inspect `build.json`, check
+   `readelf -l agco-linux-amd64` for **no** INTERP or DYNAMIC segments and
+   verify `--version` and `--profile` as in [the binary guide](agentbaker.md).
+4. Attach all five files to a GitHub release targeting the exact commit. Mark
+   experimental builds as prereleases, not latest. Include the commit, binary
+   SHA-256, hardware validation limits and install guide. Download into a new
+   directory and compare with original checksums. Do not move tags or replace
+   released files. Review licensing before external redistribution.
+
+## Docker and Helm release
+
+[Release Docker image and Helm chart](../.github/workflows/release-packages.yml)
+runs automatically for newly published stable GitHub releases, not source
+pushes, drafts or binary prereleases. To publish a prerelease deliberately,
+open Actions → Release Docker image and Helm chart → Run workflow, select
+`main`, then enter the existing **published** tag, e.g. `v0.1.0-alpha.1`.
+Use `vMAJOR.MINOR.PATCH` or a suffix like `-rc.1`. Dispatch publishes real
+packages. Confirm both package versions are unused first. No `latest` tag.
+
+The job checks the tag is on `main` history and has passing `main` push CI
+for that SHA. It uses the job's repository token with package write access.
+It strips `v` from package versions. For example, `v0.1.0` produces:
+
+| Artifact | Reference |
+| --- | --- |
+| Linux amd64 | `ghcr.io/martinforreal/azure-gpu-communication-optimizer:0.1.0` |
+| Helm OCI | `oci://ghcr.io/martinforreal/charts/azure-gpu-topology` with `--version 0.1.0` |
+
+The [shared script](../scripts/publish-packages.sh) tests the pulled image by
+digest, then [packages a copy](../scripts/package-chart.py) with that immutable
+default, matching chart and app versions, and admission off. It pulls the
+chart back and compares bytes. Record the digest and workflow URL. Confirm
+visibility and read access for both packages; see [consumer instructions](user-guide.md#github-packages).
+
+Publication is **not atomic**. If the chart fails after the image push, do not
+advertise the pair. Inspect which assets exist, preserve the original digest,
+and cut a new patch or prerelease rather than rerunning over a published tag.
+Diagnose package write denials with the package owner. The workflow does not
+grant outside access, install a chart, deploy to AKS or update AgentBaker.

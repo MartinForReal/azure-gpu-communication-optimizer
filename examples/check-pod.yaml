@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agco-check
+  annotations:
+    gpu-topology.example.com/inject: "true"
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/os: linux
+    node.kubernetes.io/instance-type: Standard_ND96isr_H100_v5
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: worker
+      # Replace locally with an approved image containing sh and sha256sum.
+      image: example.invalid/replace-me:check
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+      command: ["/bin/sh", "-ec"]
+      args:
+        - |
+          file="${NCCL_TOPO_FILE:-/var/run/nvidia-topologyd/virtualTopology.xml}"
+          test -r "$file" || { echo "Missing topology: $file"; exit 1; }
+          sha256sum "$file"

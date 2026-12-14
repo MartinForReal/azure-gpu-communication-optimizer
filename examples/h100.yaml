@@ -1,0 +1,7 @@
+# One supported instance type. Applies to ALL matching Linux nodes, not one pool.
+# Supply image separately with --set-string image=registry/repository@sha256:...
+sku: Standard_ND96isr_H100_v5
+mode: native
+inference: false
+admission:
+  enabled: false
