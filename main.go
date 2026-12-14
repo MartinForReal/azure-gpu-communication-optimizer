@@ -17,6 +17,9 @@ import (
 	"github.com/containerd/nri/pkg/stub"
 )
 
+// Set by scripts/build-release.ps1. Local development builds remain identifiable.
+var version, revision = "dev", "unknown"
+
 type options struct {
 	sku, sys, proc, state, socket, index string
 	dialIMDS                             dialFunc
@@ -122,7 +125,12 @@ func main() {
 	listen := flag.String("listen", ":9090", "readiness and metrics address")
 	plan := flag.Bool("plan", false, "read one NRI CreateContainerRequest JSON from stdin; print decision, do not connect to NRI")
 	show := flag.Bool("profile", false, "show selected topology inventory without writing files or connecting")
+	showVersion := flag.Bool("version", false, "print build version and revision, then exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("agco %s %s\n", version, revision)
+		return
+	}
 	if p.mode != "native" && p.mode != "explicit" {
 		log.Fatal("unsupported mode")
 	}

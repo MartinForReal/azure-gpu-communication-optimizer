@@ -1,0 +1,22 @@
+[Unit]
+Description=Azure GPU Communication Optimizer (external NRI plugin)
+After=containerd.service
+ConditionArchitecture=x86-64
+ConditionPathExists=/etc/azure-gpu-topology/agent.env
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/azure-gpu-topology/agent.env
+ExecStart=/usr/local/bin/agco --listen=127.0.0.1:9090
+Restart=on-failure
+RestartSec=5s
+StateDirectory=azure-gpu-topology
+StateDirectoryMode=0755
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
