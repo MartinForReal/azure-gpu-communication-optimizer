@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -94,9 +95,11 @@ func lookup(sku string) (*topology, error) {
 	return nil, errors.New("unsupported VM SKU")
 }
 
-func discover(ctx context.Context, sku string) (string, error) {
-	if sku != "" {
-		return sku, nil
+type dialFunc func(context.Context, string, string) (net.Conn, error)
+
+func (o options) discover(ctx context.Context) (string, error) {
+	if o.sku != "" {
+		return o.sku, nil
 	}
 	const url = "http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -104,7 +107,11 @@ func discover(ctx context.Context, sku string) (string, error) {
 		return "", err
 	}
 	req.Header.Set("Metadata", "true")
-	client := http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{
+		Timeout:       2 * time.Second,
+		Transport:     &http.Transport{DialContext: o.dialIMDS, DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -198,7 +205,7 @@ func publish(dir string, t *topology) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !fi.Mode().IsRegular() || fi.Size() != int64(len(t.XML)) {
+		if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0444 || fi.Size() != int64(len(t.XML)) {
 			return "", errors.New("invalid existing snapshot")
 		}
 		b, err := os.ReadFile(dst)

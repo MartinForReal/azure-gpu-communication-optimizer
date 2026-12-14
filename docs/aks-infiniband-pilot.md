@@ -1,0 +1,60 @@
+# AKS InfiniBand: proposed opt-in pilot
+
+**Question:** Can a stock GPU worker get the same NCCL behavior as an explicitly
+configured MPIJob, without carrying Azure-specific volumes, command flags or
+environment variables in the job? This is a proposed experiment, not a result.
+
+## Reuse the upstream control
+
+The [AKS RDMA InfiniBand sample](https://github.com/Azure/aks-rdma-infiniband/tree/94b59125afce4ad876aea23a74a73c3d293a20fa/tests)
+already [builds a ConfigMap](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/util.sh#L139-L144),
+[mounts it on workers](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/k8s/templates/mpi-job.yaml#L94-L107)
+and [sets the NCCL file in the launcher](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/k8s/templates/mpi-job.yaml#L45-L56).
+Both [upstream templates](https://github.com/Azure/aks-rdma-infiniband/tree/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/nvidia-topology)
+match this repository byte-for-byte. Git blob IDs:
+
+| Profile | Blob |
+| --- | --- |
+| NDv4 | `dde6f06d1a6c39ade87a06c79550662d815b3457` |
+| NDv5 | `fce65815a40cadb6e7edea633a5985d74d5f19b2` |
+
+## First run: two matching NDv5 nodes
+
+Use an isolated, approved GPU pool. Record driver, image digest, NCCL, NRI,
+containerd and networking versions. Confirm the GPU devices are visible to NRI
+and no other provider owns the fallback path. Keep inference hints off. Use
+the same eight GPUs per node, IB devices, rank layout, workload image and
+message sizes across arms. Verify actual placement on distinct nodes.
+
+| Arm | Configuration | Purpose |
+| --- | --- | --- |
+| A | No XML, no NCCL topology setting, plugin opt-out | Auto-discovery baseline |
+| B | Upstream ConfigMap + explicit `NCCL_TOPO_FILE`, opt-out | Manual reference |
+| C | Same Pod as A, opt-in; no manual XML, flags or env | Transparent native fallback |
+
+The upstream launcher has `-c 0` (no correctness checks). Use `-c 1` in **all**
+three arms so numerical errors are measured. Remove the explicit launcher
+`-x NCCL_TOPO_FILE=...` as well as the Worker ConfigMap and volume mount in
+A and C. Enable the injector on workers, not on the CPU-only MPI launcher.
+Warm up, interleave arms and repeat at least five times. Record out-of-place
+`all_reduce_perf` bus bandwidth per message size, numerical errors, selected
+GPU/HCA paths, GDR logs and port-counter deltas. Collect NCCL topology dumps
+separately. Confirm the effective XML hash in each worker. Proposed gate:
+zero correctness errors and C median large-message bus bandwidth within 5%
+of B or better. Report variability and absolute values, including null results.
+An A-to-B improvement belongs to topology configuration, not to the injector.
+
+Verify explicit overrides and CPU sidecars stay unchanged. Repeat with one GPU,
+non-contiguous GPU subsets, restricted HCA assignments and after node replacement.
+Check coexistence with DRANET and NVIDIA plugins. For inference run a separate
+prefill/decode comparison: default vs explicit vs injected worker bindings,
+KV correctness, remote transfer failures, TTFT and p95 transfer latency. Do not
+extrapolate collective results to NIXL.
+
+## Upstream proposal
+
+After release and licensing review, ask the [sample owners](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/CODEOWNERS)
+whether an optional third arm would be useful. Keep the default sample intact.
+Offer the reproducible comparison before proposing a maintained node extension.
+Device allocation remains with the existing drivers; this experiment concerns
+how already-assigned devices are described to the communication library.

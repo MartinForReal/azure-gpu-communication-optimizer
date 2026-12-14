@@ -1,4 +1,67 @@
-# Prototype validation record
+# Local validation, 2026-12-14
+
+No AKS deployment, GPU benchmark, hardware qualification or registry push.
+All CUDA and InfiniBand inventory inputs below were synthetic.
+
+## Repeatable checks
+
+1. Run `go test -race -shuffle=on -count=10 -cover ./...` and `go vet ./...`
+   on Linux. Alternatively use the Docker builder stage:
+
+   ```sh
+   docker build --target build -t agco-build:validation .
+   docker run --network none --rm agco-build:validation go test -race -shuffle=on -count=10 -cover ./...
+   docker run --network none --rm agco-build:validation go vet ./...
+   docker build -t azure-gpu-topology:local-validated .
+   docker run --rm --read-only --network none --cap-drop ALL azure-gpu-topology:local-validated --profile --sku Standard_ND96isr_H100_v5
+   ```
+
+   Passed: 10 shuffled race-enabled repetitions, 69.7% statement coverage,
+   vet and the final Linux/amd64 image built and read all four SKU profiles.
+   WSL also ran the suite and repeated the NRI transport case 40 times.
+   This test uses the **real NRI v0.12.5 runtime adaptation and stub** with a
+   private Unix socket and synthetic CreateContainer requests. It checks
+   registration, delayed synchronization, proposed read-only mount and NIC
+   hint, opt-out, and stop. It does not execute an OCI mount in a real GPU Pod.
+   IMDS tests use a loopback server, including errors and redirects.
+
+2. Exercise the actual admission policy in a disposable CPU-only kind cluster.
+   Use a fresh name and kubeconfig, never an existing cluster. Example (pwsh):
+
+   ```powershell
+   $cfg = Join-Path ([IO.Path]::GetTempPath()) ('agco-' + [guid]::NewGuid() + '.yaml')
+   $name = 'agco-' + [guid]::NewGuid().ToString('N').Substring(0,8)
+   $node = 'kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed'
+   kind create cluster --name $name --image $node --kubeconfig $cfg --wait 120s
+   if ($LASTEXITCODE) { throw 'kind creation failed' }
+   try {
+       helm install agco ./chart --kubeconfig $cfg -n agco-system --create-namespace --set admission.enabled=true --set image=azure-gpu-topology:local-validated
+       kubectl --kubeconfig $cfg create ns training
+       kubectl --kubeconfig $cfg label ns training agco-system gpu-topology.example.com/injection=enabled
+       # Give the admission controller time to observe the new policy and binding.
+       Start-Sleep -Seconds 5
+       ./test/verify-kind.ps1 -Kubeconfig $cfg
+   } finally {
+       kind delete cluster --name $name --kubeconfig $cfg
+   }
+   ```
+
+   Passed on kind v0.33.0 / Kubernetes 1.36.4 / containerd 2.3.4:
+   10 server-side admission dry runs and zero agents scheduled on the CPU node.
+   The chart also passed lint with admission off/on, and a single-SKU explicit
+   mode render passed server-side dry run. No device allocation was simulated
+   on the node. The local cluster was removed.
+
+## Regressions caught locally
+
+- The API server rejected a quantity expression accepted by Helm lint. The
+  policy now uses `isGreaterThan(quantity('0'))`.
+- Do not reuse an existing snapshot with writable permission bits.
+- Conflicting declarations of the same verbs path must not select a NIC.
+- A configured NRI connection alone does not signal synchronization. Readiness
+  waits for the synchronization callback and a valid node snapshot.
+
+## Earlier offline checks
 
 Scope: local Linux/amd64 executable run in WSL and Helm rendering, not an
 AKS or GPU qualification report. No training data or internal manifests used.
@@ -34,8 +97,7 @@ not actual mounts.
 
 ## Required before rollout
 
-Build the OCI image, verify admission CEL on a real API server, verify containerd
-registration and device visibility at CreateContainer time, inspect effective
+Verify AKS containerd registration and device visibility at CreateContainer time, inspect effective
 mounts and NCCL topology dumps, and exercise the two-node benchmark matrix in
 the spec. Validate Pod annotations survive each workload controller's templates.
 Repeat during agent and driver upgrades. In particular, a missing NIC hint must

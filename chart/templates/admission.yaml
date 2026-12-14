@@ -25,7 +25,7 @@ spec:
       expression: >-
         object.spec.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
           'nvidia.com/gpu' in c.resources.limits &&
-          quantity(c.resources.limits['nvidia.com/gpu']).sign() > 0)
+          quantity(c.resources.limits['nvidia.com/gpu']).isGreaterThan(quantity('0')))
     - name: not-defaulted
       expression: >-
         !has(object.metadata.labels) || !('gpu-topology.example.com/default-inject' in object.metadata.labels)

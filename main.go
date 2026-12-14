@@ -17,10 +17,13 @@ import (
 	"github.com/containerd/nri/pkg/stub"
 )
 
-type options struct{ sku, sys, proc, state, socket, index string }
+type options struct {
+	sku, sys, proc, state, socket, index string
+	dialIMDS                             dialFunc
+}
 
 func (o options) prepare(ctx context.Context) (*snapshot, error) {
-	sku, err := discover(ctx, o.sku)
+	sku, err := o.discover(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -74,11 +77,11 @@ func serveNRI(ctx context.Context, p *injector, o options) error {
 	if err != nil {
 		return err
 	}
+	// Start returns after configuration, before the runtime synchronizes.
+	defer p.ready.Store(false)
 	if err = client.Start(ctx); err != nil {
 		return err
 	}
-	p.ready.Store(true)
-	defer p.ready.Store(false)
 	defer client.Stop()
 	select {
 	case <-ctx.Done():
@@ -132,7 +135,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if *show {
-		sku, err := discover(ctx, o.sku)
+		sku, err := o.discover(ctx)
 		if err != nil {
 			log.Fatal(err)
 		}

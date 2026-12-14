@@ -59,7 +59,12 @@ func allocated(s *snapshot, c *api.Container) ([]string, map[string]string) {
 			continue
 		}
 		if strings.HasPrefix(d.Path, "/dev/infiniband/uverbs") {
-			verbs[d.Path] = fmt.Sprintf("%d:%d", d.Major, d.Minor)
+			id := fmt.Sprintf("%d:%d", d.Major, d.Minor)
+			if prior, ok := verbs[d.Path]; ok && prior != id {
+				// Never choose a NIC by ordering conflicting declarations.
+				id = ""
+			}
+			verbs[d.Path] = id
 		}
 		if d.Major != 195 || d.Path == "/dev/nvidiactl" || d.Path == "/dev/nvidia-modeset" {
 			continue
@@ -133,6 +138,13 @@ func (p *injector) adjust(pod *api.PodSandbox, c *api.Container) (*api.Container
 	}
 	a.AddMount(&api.Mount{Source: s.File, Destination: dest, Type: "bind", Options: []string{"bind", "ro", "nosuid", "nodev", "noexec"}})
 	return a, "requested"
+}
+
+// Synchronize receives the runtime's initial inventory. We only adjust new
+// containers, never ones that already exist when the plugin registers.
+func (p *injector) Synchronize(context.Context, []*api.PodSandbox, []*api.Container) ([]*api.ContainerUpdate, error) {
+	p.ready.Store(true)
+	return nil, nil
 }
 
 func (p *injector) CreateContainer(_ context.Context, pod *api.PodSandbox, c *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {

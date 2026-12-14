@@ -5,8 +5,9 @@ for Azure NDv4 and NDv5 nodes. It mounts the Azure NCCL topology in selected
 GPU containers. An optional adapter supplies NIC hints to NIXL/UCX or vLLM.
 No NVIDIA CDI files, GPU Operator settings or training images are edited.
 
-**Status:** source prototype, not a managed AKS feature. See [the spec](SPEC.md)
-for qualification gates. No claimed performance gain or production compatibility.
+**Status:** locally tested prototype, not a managed AKS feature. See [the spec](SPEC.md),
+[local validation](VALIDATION.md) and [the proposed AKS benchmark](docs/aks-infiniband-pilot.md).
+No claimed performance gain or production compatibility.
 
 ## Build and inspect
 
@@ -16,6 +17,7 @@ templates are downloaded by the agent. On a Linux development machine:
 ```sh
 CGO_ENABLED=0 go build -mod=readonly -trimpath -o bin/agent .
 go vet ./...
+go test -race -shuffle=on -cover ./...
 bin/agent --profile --sku Standard_ND96isr_H100_v5
 ```
 
