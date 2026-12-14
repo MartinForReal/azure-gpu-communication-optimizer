@@ -1,0 +1,10 @@
+{
+  "ndv4": {
+    "sha256": "c3583efb0b6e53f52410e32643b46bb6af99f5f34dcebc1868c47c233f84d2cf",
+    "skus": ["Standard_ND96asr_v4", "Standard_ND96amsr_A100_v4"]
+  },
+  "ndv5": {
+    "sha256": "c26ff47f1decf03d44ee6e90c4a8afd3bddeec334c5545008f33af2a297e2834",
+    "skus": ["Standard_ND96isr_H100_v5", "Standard_ND96isr_H200_v5"]
+  }
+}

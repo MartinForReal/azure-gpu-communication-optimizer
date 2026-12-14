@@ -1,0 +1,79 @@
+{{- $skus := list -}}
+{{- range $family, $profile := .Files.Get "profiles.json" | fromJson -}}
+  {{- $skus = concat $skus $profile.skus -}}
+{{- end -}}
+{{- if .Values.sku -}}
+  {{- if not (has .Values.sku $skus) }}{{ fail "unsupported GPU SKU" }}{{ end -}}
+  {{- $skus = list .Values.sku -}}
+{{- end -}}
+{{- if not (has .Values.mode (list "native" "explicit")) }}{{ fail "mode must be native or explicit" }}{{ end -}}
+{{- if not (regexMatch "^[0-9]{2}$" (toString .Values.nriIndex)) }}{{ fail "nriIndex must have two digits" }}{{ end -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ .Release.Name }}-gpu-topology
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: azure-gpu-topology
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: azure-gpu-topology
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/os: linux
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: In
+                    values: {{ $skus | toJson }}
+      tolerations: {{ .Values.tolerations | toJson }}
+      containers:
+        - name: agent
+          image: {{ required "set image to a built agent image" .Values.image | quote }}
+          args:
+            - --sysfs=/host-sys
+            - --gpu-proc=/host-gpus
+            - --index={{ .Values.nriIndex }}
+            - --mode={{ .Values.mode }}
+            - --sku={{ .Values.sku }}
+            - --inference={{ .Values.inference }}
+            - {{ printf "--exclude=%s" (append .Values.excludedNamespaces .Release.Namespace | join ",") | quote }}
+          securityContext:
+            runAsUser: 0
+            privileged: false
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          ports:
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {port: metrics, path: /readyz}
+            periodSeconds: 5
+          volumeMounts:
+            - {name: nri, mountPath: /var/run/nri, readOnly: true}
+            - {name: sys, mountPath: /host-sys, readOnly: true}
+            - {name: gpus, mountPath: /host-gpus, readOnly: true}
+            - {name: state, mountPath: /var/lib/azure-gpu-topology}
+      volumes:
+        - name: nri
+          hostPath: {path: /var/run/nri, type: Directory}
+        - name: sys
+          hostPath: {path: /sys, type: Directory}
+        - name: gpus
+          hostPath: {path: /proc/driver/nvidia/gpus, type: Directory}
+        - name: state
+          hostPath: {path: /var/lib/azure-gpu-topology, type: DirectoryOrCreate}

@@ -1,0 +1,13 @@
+# Supply an image you built. No registry publication is assumed.
+image: ""
+sku: "" # Optional single-SKU pool override. Empty uses Azure IMDS.
+mode: native
+inference: false
+nriIndex: "80"
+admission:
+  enabled: false
+excludedNamespaces: []
+tolerations:
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule

@@ -1,0 +1,9 @@
+*
+!*.go
+!go.mod
+!go.sum
+!profiles/
+!profiles/**
+!chart/
+chart/*
+!chart/profiles.json
