@@ -33,10 +33,15 @@ def put(path, obj):
 
 # Refuse reuse: the caller creates this node and deletes it on every exit.
 run('sh', '-ec', '''
-    test ! -e /dev/nvidia0 && test ! -e /dev/infiniband || exit 1
-    test -S /var/run/nri/nri.sock
-    test "$(systemctl show -p ActiveState --value kubelet)" = inactive
-    test ! -e /etc/cdi/agco-test.json
+    # An RDMA subsystem directory alone is not an assigned verbs device.
+    if test -d /dev/infiniband; then echo 'RDMA device directory present' >&2; fi
+    for device in /dev/nvidia[0-9]* /dev/infiniband/uverbs* /sys/class/infiniband/*; do
+        if test -e "$device"; then echo "Refusing hardware node: $device" >&2; exit 1; fi
+    done
+    test -S /var/run/nri/nri.sock || { echo 'No external NRI socket' >&2; exit 1; }
+    state=$(systemctl show -p ActiveState --value kubelet)
+    test "$state" = inactive || { echo "Unexpected kubelet state: $state" >&2; exit 1; }
+    test ! -e /etc/cdi/agco-test.json || { echo 'Existing CDI fixture' >&2; exit 1; }
     mkdir /opt/agco-test
     mkdir -p /etc/cdi
 ''')
