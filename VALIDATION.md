@@ -1,5 +1,13 @@
 # Validation
 
+## Hardware validation (NDv5 H200, 2026-12-15)
+
+See [the NDv5 H200 hardware validation report](docs/hardware-validation-ndv5-h200.md)
+for live 2 × `Standard_ND96isr_H200_v5` results (single-pod mount/control check,
+Manual `ConfigMap` vs AGCO `NCCL_TOPO_DUMP_FILE` equivalence, 5× interleaved
+AllReduce repeats with `-c 1`, and override/sidecar/subset/restricted-HCA/1-GPU
+edge cases).
+
 ## Containerd CDI ordering
 
 `test/verify-chart.sh` creates a **disposable** kind cluster and checks the
