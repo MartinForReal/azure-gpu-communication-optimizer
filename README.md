@@ -27,6 +27,10 @@ Use **one** installation method per node. The chart deploys a DaemonSet by
 default, not a webhook. The host binary is for image builders. Neither path
 allocates GPUs or NICs, provisions Azure resources or installs drivers.
 
+The `v0.1.0-beta.1` source tag uses `gpu-topology.aks.azure.com`. A Git tag
+alone does not publish binaries, images or Helm packages. Use the source build
+instructions below or check the release assets for your chosen version.
+
 Binary prereleases are available through [GitHub Releases](https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases).
 The [package workflow](.github/workflows/release-packages.yml) publishes stable
 releases to GHCR. Prereleases require an explicit package dispatch. Check the

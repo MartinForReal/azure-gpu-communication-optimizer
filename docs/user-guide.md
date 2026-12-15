@@ -151,7 +151,7 @@ using the [two-node benchmark](aks-infiniband-pilot.md).
 
 ## Key migration
 
-The source chart and agent use `gpu-topology.aks.azure.com`. The published
+Starting with `v0.1.0-beta.1`, the chart and agent use `gpu-topology.aks.azure.com`. The published
 `v0.1.0-alpha.4` packages understand only `gpu-topology.example.com`.
 Use the [alpha.4 examples](https://github.com/MartinForReal/azure-gpu-communication-optimizer/tree/v0.1.0-alpha.4/examples)
 with that release. The prefix identifies AGCO settings, not a managed AKS feature.
