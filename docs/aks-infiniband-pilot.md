@@ -4,6 +4,11 @@
 configured MPIJob, without carrying Azure-specific volumes, command flags or
 environment variables in the job? This is a proposed experiment, not a result.
 
+Use `gpu-topology.aks.azure.com/inject: "true"` on the GPU worker Pod template
+for a source build. With the published `v0.1.0-alpha.4` agent use the
+[matching example](https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/v0.1.0-alpha.4/examples/check-pod.yaml)
+instead. Set the same annotation to `"false"` for the controls.
+
 ## Reuse the upstream control
 
 The [AKS RDMA InfiniBand sample](https://github.com/Azure/aks-rdma-infiniband/tree/94b59125afce4ad876aea23a74a73c3d293a20fa/tests)

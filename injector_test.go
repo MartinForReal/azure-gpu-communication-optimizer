@@ -50,6 +50,42 @@ func TestAutomaticInjection(t *testing.T) {
 	}
 }
 
+func TestDomainMigration(t *testing.T) {
+	s, err := node(t).prepare(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &injector{inference: true}
+	p.current.Store(s)
+	const current = "gpu-topology.aks.azure.com/"
+	const old = "gpu-topology.example.com/"
+	for _, tc := range []struct {
+		name                string
+		annotations, labels map[string]string
+		auto, mount, hint   bool
+	}{
+		{"new opt-in", map[string]string{current + "inject": "true", current + "inference": "nixl"}, nil, false, true, true},
+		{"old opt-in", map[string]string{old + "inject": "true", old + "inference": "nixl"}, nil, false, true, true},
+		{"old default", nil, map[string]string{old + "default-inject": "true"}, false, true, false},
+		{"old opt-out", map[string]string{old + "inject": "false"}, map[string]string{current + "default-inject": "true"}, true, false, false},
+		{"new opt-out", map[string]string{current + "inject": "false"}, map[string]string{old + "default-inject": "true"}, true, false, false},
+		{"conflicting annotations", map[string]string{old + "inject": "false", current + "inject": "true"}, nil, true, false, false},
+		{"conflicting labels", nil, map[string]string{old + "default-inject": "true", current + "default-inject": "false"}, true, false, false},
+		{"matching annotations", map[string]string{old + "inject": "true", current + "inject": "true"}, nil, false, true, false},
+		{"conflicting inference", map[string]string{old + "inference": "nixl", current + "inference": "vllm"}, nil, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod, c := workload()
+			pod.Annotations, pod.Labels = tc.annotations, tc.labels
+			p.autoInject = tc.auto
+			a, reason := p.adjust(pod, c)
+			if (len(a.GetMounts()) == 1) != tc.mount || (len(a.GetEnv()) > 0) != tc.hint {
+				t.Fatalf("unexpected adjustment: %s %v", reason, a)
+			}
+		})
+	}
+}
+
 func TestAmbiguousDevices(t *testing.T) {
 	s, err := node(t).prepare(t.Context())
 	if err != nil {

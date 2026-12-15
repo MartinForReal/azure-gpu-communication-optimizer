@@ -95,10 +95,12 @@ not get a mount even in an opted-in Pod.
 ```yaml
 metadata:
   annotations:
-    gpu-topology.example.com/inject: "true"
+    gpu-topology.aks.azure.com/inject: "true"
 ```
 
-Set `inject: "false"` to opt out. Explicit annotations always win.
+Set `inject: "false"` to opt out. Explicit annotations take precedence over labels.
+**Using v0.1.0-alpha.4?** Use the [matching examples](https://github.com/MartinForReal/azure-gpu-communication-optimizer/tree/v0.1.0-alpha.4/examples)
+until the agent is upgraded. See [key migration](docs/user-guide.md#key-migration).
 
 ### Automatic injection without Pod changes
 
@@ -119,8 +121,8 @@ win. NIC tuning is separate and remains off by default. Read the
 To default new GPU Pods in selected namespaces, enable `admission.enabled=true` on a
 cluster serving `admissionregistration.k8s.io/v1` MutatingAdmissionPolicy
 (Kubernetes 1.36+), then label the desired namespace
-`gpu-topology.example.com/injection=enabled`. The policy sets a separate
-`gpu-topology.example.com/default-inject=true` Pod label when a regular container
+`gpu-topology.aks.azure.com/injection=enabled`. The policy sets a separate
+`gpu-topology.aks.azure.com/default-inject=true` Pod label when a regular container
 requests positive `nvidia.com/gpu` limits. This label is an optimization hint,
 not an identity or authorization credential. No external webhook is required.
 On older clusters leave admission disabled. DRA claim names alone are not
@@ -138,7 +140,7 @@ cause the agent to skip. Neither mode rewrites XML for partial allocations.
 These require **both** `inference=true` in Helm and a Pod annotation in addition
 to the regular injection policy. Test the exact framework build before rollout.
 
-| `gpu-topology.example.com/inference` | Adjustment |
+| `gpu-topology.aks.azure.com/inference` | Adjustment |
 | --- | --- |
 | `nixl` | Set `NIXL_UCX_NET_DEVICES` only for one GPU with a matching active IB port. |
 | `vllm` | Set `VLLM_GPU_NIC_PCIE_MAPPING` and `VLLM_NIC_SELECTION_VARS=UCX_NET_DEVICES:1` for worker-side selection. |

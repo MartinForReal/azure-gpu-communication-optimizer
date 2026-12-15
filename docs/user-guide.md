@@ -8,6 +8,9 @@ allocate a network device. A successful adjustment is not a bandwidth result.
 For a node-image installation use [the binary guide](agentbaker.md) **instead**
 of installing the DaemonSet. For a no-cluster check, use `agco --profile` there.
 
+For released packages, check [key migration](#key-migration) before using
+examples from the default branch.
+
 ## 1. Decide whether this fits your cluster
 
 | Azure instance type | NCCL template | Experimental NIC hints |
@@ -146,6 +149,26 @@ This verifies file visibility, not NCCL consumption. For a real job capture the
 effective topology and GPU/NIC paths, then compare against manual configuration
 using the [two-node benchmark](aks-infiniband-pilot.md).
 
+## Key migration
+
+The source chart and agent use `gpu-topology.aks.azure.com`. The published
+`v0.1.0-alpha.4` packages understand only `gpu-topology.example.com`.
+Use the [alpha.4 examples](https://github.com/MartinForReal/azure-gpu-communication-optimizer/tree/v0.1.0-alpha.4/examples)
+with that release. The prefix identifies AGCO settings, not a managed AKS feature.
+
+1. If admission is enabled, add `gpu-topology.aks.azure.com/injection=enabled`
+   to each previously opted-in namespace **before** upgrading. Leave the old
+   namespace label in place for rollback. The new policy selects only the new key.
+2. Upgrade the chart and agent together. Keep old Pod keys until every target
+   node runs the new agent, especially opt-outs in `auto` mode. The new agent
+   also reads the old `inject`, `default-inject` and `inference` Pod keys.
+3. Migrate Pod templates and recreate workers. If both prefixes are present,
+   use identical values. Conflicting annotations for `inject` or conflicting
+   default labels at the deciding level skip injection; conflicting `inference`
+   annotations skip only NIC tuning. Annotations still take priority over labels.
+4. Remove the old namespace label once rollback is no longer needed. Restore old
+   Pod keys and namespace labels **before** rolling back to alpha.4.
+
 ## Workload settings
 
 Put annotations on the **Pod template**. In a Deployment that is
@@ -156,14 +179,14 @@ decode. An annotation on an InferencePool or Service does not reach a worker.
 ```yaml
 metadata:
   annotations:
-    gpu-topology.example.com/inject: "true"
+    gpu-topology.aks.azure.com/inject: "true"
 ```
 
 | Pod setting | Result on an eligible GPU container |
 | --- | --- |
 | `inject: "true"` | Request injection even without namespace defaulting |
 | `inject: "false"` or any other explicit value | Skip even if the default label is present |
-| No annotation, `gpu-topology.example.com/default-inject: "true"` label | Request injection |
+| No annotation, `gpu-topology.aks.azure.com/default-inject: "true"` label | Request injection |
 | No annotation, default label present but not exactly `"true"` | Skip, including in auto mode |
 | Neither marker | Skip in `opt-in` (default); consider the container in `auto` |
 
@@ -241,7 +264,7 @@ If either is absent, keep direct opt-in. Otherwise use the same values as above:
 ```sh
 helm upgrade agco chart --kube-context "$CTX" -n agco-system \
   -f examples/h100.yaml --set-string image="$IMAGE" --set admission.enabled=true
-kubectl --context "$CTX" label namespace training gpu-topology.example.com/injection=enabled
+kubectl --context "$CTX" label namespace training gpu-topology.aks.azure.com/injection=enabled
 ```
 
 The policy adds a **label**, not a forced annotation, on Pod CREATE if a regular
@@ -259,8 +282,8 @@ the full values file. In the worker Pod template, request **one** adapter:
 ```yaml
 metadata:
   annotations:
-    gpu-topology.example.com/inject: "true"
-    gpu-topology.example.com/inference: "vllm"
+    gpu-topology.aks.azure.com/inject: "true"
+    gpu-topology.aks.azure.com/inference: "vllm"
 ```
 
 - `nixl`: one GPU only. Proposes `NIXL_UCX_NET_DEVICES` with the local HCA and

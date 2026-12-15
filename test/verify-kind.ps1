@@ -11,8 +11,8 @@ $ds = kubectl @k -n agco-system get ds agco-gpu-topology -o json | ConvertFrom-J
 if ($ds.status.desiredNumberScheduled -ne 0 -or $ds.status.currentNumberScheduled -ne 0) {
     throw 'A CPU-only cluster should not schedule an agent'
 }
-$label = 'gpu-topology.example.com/default-inject'
-$annotation = 'gpu-topology.example.com/inject'
+$label = 'gpu-topology.aks.azure.com/default-inject'
+$annotation = 'gpu-topology.aks.azure.com/inject'
 function Check-Pod([string]$name, [hashtable]$limits, [string]$expected,
                    [string]$namespace='training', [string]$opt='', [string]$existing='') {
     $meta = @{name=$name; namespace=$namespace; annotations=@{}; labels=@{keep='yes'}}

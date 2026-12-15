@@ -99,7 +99,7 @@ actual prior revision. Check that its admission APIs are still supported.
 For removal, stop namespace defaulting first. Remove only labels you own:
 
 ```sh
-kubectl --context "$CTX" label namespace training gpu-topology.example.com/injection-
+kubectl --context "$CTX" label namespace training gpu-topology.aks.azure.com/injection-
 helm uninstall agco -n agco-system --kube-context "$CTX"
 ```
 

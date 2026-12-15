@@ -15,6 +15,14 @@ function Assert-Render([string]$version, [string[]]$options, [string]$expected, 
         if ($status -ne 0) { throw ($output -join "`n") }
         $kinds = ($output -match '^kind: ' -replace '^kind: ' | Sort-Object) -join ','
         if ($kinds -cne $expected) { throw "$version $options rendered $kinds; expected $expected" }
+        if ($kinds -ceq $withPolicy) {
+            $manifest = $output -join "`n"
+            foreach ($text in 'name: agco.gpu-topology.aks.azure.com', 'policyName: agco.gpu-topology.aks.azure.com',
+                     'gpu-topology.aks.azure.com/injection: enabled', "'gpu-topology.aks.azure.com/default-inject': 'true'") {
+                if (!$manifest.Contains($text)) { throw "Missing admission setting: $text" }
+            }
+            if ($manifest.Contains('gpu-topology.example.com')) { throw 'Unexpected legacy admission key' }
+        }
         $policy = if ($options -contains 'injection.policy=auto') { 'auto' } else { 'opt-in' }
         $flags = @($output -match '^\s*- --injection-policy=')
         if ($flags.Count -ne 1 -or $flags[0].Trim() -cne "- --injection-policy=$policy") {

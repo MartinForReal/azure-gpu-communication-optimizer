@@ -3,7 +3,7 @@ kind: Pod
 metadata:
   name: agco-check
   annotations:
-    gpu-topology.example.com/inject: "true"
+    gpu-topology.aks.azure.com/inject: "true"
 spec:
   restartPolicy: Never
   automountServiceAccountToken: false

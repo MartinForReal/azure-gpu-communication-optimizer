@@ -6,7 +6,7 @@
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicy
 metadata:
-  name: {{ .Release.Name }}.gpu-topology.example.com
+  name: {{ .Release.Name }}.gpu-topology.aks.azure.com
 spec:
   failurePolicy: Ignore
   reinvocationPolicy: IfNeeded
@@ -18,7 +18,7 @@ spec:
         resources: ["pods"]
     namespaceSelector:
       matchLabels:
-        gpu-topology.example.com/injection: enabled
+        gpu-topology.aks.azure.com/injection: enabled
       matchExpressions:
         - key: kubernetes.io/metadata.name
           operator: NotIn
@@ -31,17 +31,17 @@ spec:
           quantity(c.resources.limits['nvidia.com/gpu']).isGreaterThan(quantity('0')))
     - name: not-defaulted
       expression: >-
-        !has(object.metadata.labels) || !('gpu-topology.example.com/default-inject' in object.metadata.labels)
+        !has(object.metadata.labels) || !('gpu-topology.aks.azure.com/default-inject' in object.metadata.labels)
   mutations:
     - patchType: ApplyConfiguration
       applyConfiguration:
         expression: >-
-          Object{metadata: Object.metadata{labels: {'gpu-topology.example.com/default-inject': 'true'}}}
+          Object{metadata: Object.metadata{labels: {'gpu-topology.aks.azure.com/default-inject': 'true'}}}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicyBinding
 metadata:
-  name: {{ .Release.Name }}.gpu-topology.example.com
+  name: {{ .Release.Name }}.gpu-topology.aks.azure.com
 spec:
-  policyName: {{ .Release.Name }}.gpu-topology.example.com
+  policyName: {{ .Release.Name }}.gpu-topology.aks.azure.com
 {{- end }}

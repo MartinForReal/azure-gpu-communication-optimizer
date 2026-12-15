@@ -1,7 +1,7 @@
 {
   "pod": {
     "namespace": "training",
-    "annotations": {"gpu-topology.example.com/inject": "true"}
+    "annotations": {"gpu-topology.aks.azure.com/inject": "true"}
   },
   "container": {
     "name": "trainer",

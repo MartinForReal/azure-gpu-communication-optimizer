@@ -82,7 +82,7 @@ run('sh', '-ec', '''
     echo InfiniBand > infiniband/mlx5_7/ports/1/link_layer
     echo 231:6 > infiniband_verbs/uverbs6/dev
 ''', 'fixture', *sorted(profile['GPUs']), *profile['NICs'])
-kind = 'agco.example.com/fixture'
+kind = 'gpu-topology.aks.azure.com/fixture'
 put('/etc/cdi/agco-test.json', {
     'cdiVersion': '0.6.0', 'kind': kind,
     'devices': [{'name': name, 'containerEdits': {'deviceNodes': [
@@ -106,7 +106,7 @@ for _ in range(30):
 else:
     sys.exit('AGCO did not synchronize with containerd NRI')
 
-prefix = 'gpu-topology.example.com/'
+prefix = 'gpu-topology.aks.azure.com/'
 both = ['gpu', 'nic']
 hint = 'NIXL_UCX_NET_DEVICES=mlx5_7:1'
 override = 'NCCL_TOPO_FILE=/workload.xml'

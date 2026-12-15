@@ -71,7 +71,7 @@ resource kinds and version guard, not API server evaluation of the policy.
    try {
        helm install agco ./chart --kubeconfig $cfg -n agco-system --create-namespace --set admission.enabled=true --set image=azure-gpu-topology:local-validated
        kubectl --kubeconfig $cfg create ns training
-       kubectl --kubeconfig $cfg label ns training agco-system gpu-topology.example.com/injection=enabled
+       kubectl --kubeconfig $cfg label ns training agco-system gpu-topology.aks.azure.com/injection=enabled
        # Give the admission controller time to observe the new policy and binding.
        Start-Sleep -Seconds 5
        ./test/verify-kind.ps1 -Kubeconfig $cfg

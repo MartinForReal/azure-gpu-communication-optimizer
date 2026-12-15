@@ -15,10 +15,12 @@ device allocation or workload controllers. This is an optional optimization.
    No network, XML parsing or filesystem calls in container callbacks.
 2. **Choose one defaulting mechanism.** In `opt-in` mode (the default),
    an optional Kubernetes 1.36+ native mutation policy
-   sets a `gpu-topology.example.com/default-inject: "true"` label on new Pods requesting a
+   sets a `gpu-topology.aks.azure.com/default-inject: "true"` label on new Pods requesting a
    positive `nvidia.com/gpu` limit in namespaces labeled
-   `gpu-topology.example.com/injection=enabled`. Preserve explicit overrides.
-   Explicit `gpu-topology.example.com/inject` Pod annotations override the label.
+   `gpu-topology.aks.azure.com/injection=enabled`. Preserve explicit overrides.
+   Explicit `gpu-topology.aks.azure.com/inject` Pod annotations override the label.
+   Accept legacy Pod keys during [migration](docs/user-guide.md#key-migration).
+   Conflicting values at the same priority disable that adjustment.
    Namespace selection controls defaulting, not authorization. No extra webhook Pod.
    In `auto` mode the chart rejects admission defaulting. Unmarked containers
    are candidates on all selected nodes without any Pod mutation. This is
@@ -38,7 +40,7 @@ device allocation or workload controllers. This is an optional optimization.
    device count or annotation as allocation evidence. Do not watch or patch
    ResourceSlices, ResourceClaims or Pods. Late device injection is unsupported.
 4. **Optional inference tuning.** Off by default. Allow the annotation
-   `gpu-topology.example.com/inference` to request `nixl` or `vllm` only when
+   `gpu-topology.aks.azure.com/inference` to request `nixl` or `vllm` only when
    enabled by the operator. Direct NIXL tuning requires a single GPU and a
    uniquely paired, assigned, active IB port. For vLLM pass GPU/NIC PCI pairs
    for worker-side selection. Never assume GPU and NIC indexes match. Skip

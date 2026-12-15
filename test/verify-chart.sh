@@ -21,13 +21,13 @@ check_agent_only() {
      (.spec.template.spec.containers[0] | .image == $image and
       ([.args[] | select(startswith("--injection-policy="))] == ["--injection-policy=" + $policy]))'
   kubectl get mutatingadmissionpolicies,mutatingadmissionpolicybindings -o json |
-    jq -e 'all(.items[]; .metadata.name != "agco.gpu-topology.example.com")'
+    jq -e 'all(.items[]; .metadata.name != "agco.gpu-topology.aks.azure.com")'
 }
 helm install agco "$chart" -n agco-system --create-namespace --wait
 check_agent_only opt-in
 helm upgrade agco "$chart" -n agco-system --set admission.enabled=true
 kubectl create namespace training
-kubectl label namespace training agco-system gpu-topology.example.com/injection=enabled
+kubectl label namespace training agco-system gpu-topology.aks.azure.com/injection=enabled
 kubectl create --dry-run=server -n training -f examples/check-pod.yaml -o name
 for i in {1..10}; do
   if pwsh -NoProfile -File test/verify-kind.ps1 -Kubeconfig "$KUBECONFIG"; then break; fi

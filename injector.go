@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	domain       = "gpu-topology.example.com/"
+	domain       = "gpu-topology.aks.azure.com/"
+	legacyDomain = "gpu-topology.example.com/" // Read only, for Pods using the alpha.4 API.
 	nativePath   = "/var/run/nvidia-topologyd/virtualTopology.xml"
 	explicitPath = "/run/azure-gpu-topology/topology.xml"
 )
@@ -103,13 +104,27 @@ func tune(a *api.ContainerAdjustment, s *snapshot, c *api.Container, mode string
 	}
 }
 
+// Conflicting keys at the same precedence must not enable injection or
+// select an inference mode during a rolling upgrade.
+func marker(values map[string]string, key string) (string, bool) {
+	value, found := values[domain+key]
+	legacy, old := values[legacyDomain+key]
+	if !found {
+		return legacy, old
+	}
+	if old && legacy != value {
+		return "", true
+	}
+	return value, true
+}
+
 func (p *injector) adjust(pod *api.PodSandbox, c *api.Container) (*api.ContainerAdjustment, string) {
 	ann := pod.GetAnnotations()
 	// Auto changes only the fallback. An explicit marker (even malformed)
 	// must never fall through to a broader policy.
-	decision, marked := ann[domain+"inject"]
+	decision, marked := marker(ann, "inject")
 	if !marked {
-		decision, marked = pod.GetLabels()[domain+"default-inject"]
+		decision, marked = marker(pod.GetLabels(), "default-inject")
 	}
 	enabled := decision == "true" || (!marked && p.autoInject)
 	if !enabled || pod.GetNamespace() == "" || p.excluded[pod.GetNamespace()] {
@@ -133,7 +148,8 @@ func (p *injector) adjust(pod *api.PodSandbox, c *api.Container) (*api.Container
 	}
 	a := &api.ContainerAdjustment{}
 	if p.inference {
-		tune(a, s, c, ann[domain+"inference"], gpus, verbs)
+		mode, _ := marker(ann, "inference")
+		tune(a, s, c, mode, gpus, verbs)
 	}
 	dest := nativePath
 	if p.mode == "explicit" {
