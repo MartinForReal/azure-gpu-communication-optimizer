@@ -14,7 +14,7 @@ execution. A checksum from the same download is not publisher authentication.
 
 ```sh
 set -eu
-version=v0.1.0-alpha.4
+version=v0.1.0
 artifacts=$(mktemp -d)
 repo=MartinForReal/azure-gpu-communication-optimizer
 for file in agco-linux-amd64 agco.service LICENSE THIRD_PARTY_NOTICES.txt build.json SHA256SUMS; do
