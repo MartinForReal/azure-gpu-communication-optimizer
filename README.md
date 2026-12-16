@@ -2,14 +2,36 @@
 
 [Project website](https://martinforreal.github.io/azure-gpu-communication-optimizer/) · [Interactive quickstart](https://martinforreal.github.io/azure-gpu-communication-optimizer/#quickstart) · [Releases](https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases)
 
-An experimental Linux [containerd NRI](https://github.com/containerd/nri) agent
+A Linux [containerd NRI](https://github.com/containerd/nri) agent
 for Azure NDv4 and NDv5 nodes. It mounts the Azure NCCL topology in selected
 GPU containers. An optional adapter supplies NIC hints to NIXL/UCX or vLLM.
 No NVIDIA CDI files, GPU Operator settings or training images are edited.
 
-**Status:** locally tested prototype, not a managed AKS feature. See [the spec](SPEC.md),
-[local validation](VALIDATION.md) and [the proposed AKS benchmark](docs/aks-infiniband-pilot.md).
-No claimed performance gain or production compatibility.
+**Community project, not a managed AKS feature.** See the [spec](SPEC.md),
+[validation record](VALIDATION.md) and [benchmark procedure](docs/aks-infiniband-pilot.md).
+
+## Hardware results: 16 H200 GPUs over InfiniBand
+
+[Kevin Cho (@chokevin)](https://github.com/chokevin) ran the first hardware
+validation and contributed the [full report](docs/hardware-validation-ndv5-h200.md)
+in [PR #1](https://github.com/MartinForReal/azure-gpu-communication-optimizer/pull/1).
+On two Azure NDv5 H200 nodes, NCCL saw the same GPU-to-NIC topology with AGCO
+as with a manually mounted ConfigMap. Only the host hash differed in the dumps.
+
+| 2 GiB AllReduce median bus bandwidth | Manual XML | AGCO | Difference |
+| --- | ---: | ---: | ---: |
+| Out-of-place | 472.43 GB/s | 471.67 GB/s | -0.16% |
+| In-place | 471.97 GB/s | 472.86 GB/s | +0.19% |
+
+Five interleaved runs per configuration, 16 ranks and one GPU per rank. All
+ten runs had zero numerical errors and used GPUDirect RDMA on all 512 channels.
+In a **separate** two-rank test with eight GPUs per rank, 1 GiB in-place bus
+bandwidth was 459.52 GB/s with AGCO versus 153.30 GB/s with no XML. The roughly
+3× difference is relative to missing topology, **not** the manual ConfigMap.
+
+Kevin tested `v0.1.0-alpha.4` in native opt-in mode on December 15, 2026.
+These measurements are not a rerun of v0.1.0 or a qualification of other
+SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 
 ## Start here
 
@@ -27,11 +49,7 @@ Use **one** installation method per node. The chart deploys a DaemonSet by
 default, not a webhook. The host binary is for image builders. Neither path
 allocates GPUs or NICs, provisions Azure resources or installs drivers.
 
-The `v0.1.0-beta.1` source tag uses `gpu-topology.aks.azure.com`. A Git tag
-alone does not publish binaries, images or Helm packages. Use the source build
-instructions below or check the release assets for your chosen version.
-
-Binary prereleases are available through [GitHub Releases](https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases).
+Get the Linux amd64 binary from [GitHub Releases](https://github.com/MartinForReal/azure-gpu-communication-optimizer/releases).
 The [package workflow](.github/workflows/release-packages.yml) publishes stable
 releases to GHCR. Prereleases require an explicit package dispatch. Check the
 workflow result before assuming that a chart exists for a binary release.

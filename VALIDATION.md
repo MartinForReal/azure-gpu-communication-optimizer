@@ -2,6 +2,8 @@
 
 ## Hardware validation (NDv5 H200, 2026-12-15)
 
+[Kevin Cho (@chokevin)](https://github.com/chokevin) tested `v0.1.0-alpha.4`
+and contributed [PR #1](https://github.com/MartinForReal/azure-gpu-communication-optimizer/pull/1).
 See [the NDv5 H200 hardware validation report](docs/hardware-validation-ndv5-h200.md)
 for live 2 × `Standard_ND96isr_H200_v5` results (single-pod mount/control check,
 Manual `ConfigMap` vs AGCO `NCCL_TOPO_DUMP_FILE` equivalence, 5× interleaved

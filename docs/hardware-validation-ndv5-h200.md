@@ -1,5 +1,8 @@
 # Hardware Validation Report: NDv5 H200 (2×8 GPUs, InfiniBand)
 
+Hardware testing and report by [Kevin Cho (@chokevin)](https://github.com/chokevin)
+on December 15, 2026 · [Original contribution, PR #1](https://github.com/MartinForReal/azure-gpu-communication-optimizer/pull/1).
+
 First live-hardware execution of the [AKS InfiniBand pilot](aks-infiniband-pilot.md)
 comparing auto-discovery (no topology XML), manual `ConfigMap` + `NCCL_TOPO_FILE`,
 and transparent AGCO containerd NRI injection on two `Standard_ND96isr_H200_v5` nodes.
