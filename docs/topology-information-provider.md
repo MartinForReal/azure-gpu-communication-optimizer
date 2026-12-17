@@ -48,6 +48,60 @@ only if the cross-group paths were verified. If the job requires a single
 switch set, it waits. A matching pool name, partition key (PKey), or placement
 group alone does not qualify n7. A switch set is not a per-port rail map.
 
+## Which adapter did the worker get?
+
+**Report the PCI address the VM can verify.** A PCI address identifies a
+function on one node, not an IB port, a physical switch or a GPU–NIC pair.
+Keep these records separate and show the source of each observation:
+
+```text
+Node UID + inventory snapshot
+  GPU UUID -> GPU PCI address      ┐
+                                   ├─ local pairing evidence (if known)
+  NIC ID   -> NIC PCI address      ┘
+                └─ RDMA adapter -> port number -> port GUID -> switch / rail?
+
+Allocation -> assigned device(s) -> visible to container -> used by NCCL?
+```
+
+- **One record per PCI function.** Keep the full domain:bus:device.function
+  (BDF), vendor and device IDs, guest PCI path, root and NUMA node when known.
+  For a virtual function report its guest BDF, never a guessed host address.
+  Store physical mappings separately with their source. Matching virtual NUMA
+  IDs do not establish proximity.
+- **One record per IB port.** Keep the parent BDF, RDMA adapter name, port
+  number, port GUID (not node GUID), link layer, state, rate and available
+  PKeys. Record the adapter's verbs device and optional network interface.
+  IB can exist without an Ethernet interface. Preserve down and unknown ports.
+  Only attach switch or rail IDs with independent evidence. Never equate
+  `mlx5_0`, `uverbs0`, port 1 and GPU 0 by index.
+- **One record per allocation when available.** Preserve the allocator's ID.
+  Check which device the container can access on the same node and snapshot.
+  Confirm actual use with NCCL logs and per-port counter changes in isolation.
+
+### Who should report the PCI address?
+
+**Classic device plugin:** the [kubelet API](https://github.com/kubernetes/kubernetes/blob/c70ccf7c8f1927fe81406f6cae6fb99b33fc7d2b/staging/src/k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1/api.proto)
+has a plugin-defined ID, health and optional NUMA topology, not a dedicated
+PCI field. Resolve a GPU UUID or documented NIC ID through inventory without
+changing the ID format. An allocation may be a share of a
+[device pool](https://github.com/Mellanox/k8s-rdma-shared-dev-plugin/blob/a90bedc0865dca5eaaa97e7d7666cc8c7a5a3a80/pkg/resources/server.go#L688-L704).
+Report the candidate set, not a fictitious dedicated port.
+
+**Dynamic Resource Allocation (DRA):** the owning GPU or NIC driver should
+publish [standard attributes](https://kubernetes.io/docs/reference/node/dra-standard-device-attributes/)
+where known: `resource.kubernetes.io/pciBusID`, `resource.kubernetes.io/pcieRoot`
+and `resource.kubernetes.io/numaNode`. Omit unknown NUMA affinity (`-1`).
+Join an allocated claim to the current slice inventory by driver, pool and
+device, then verify the node. Accept documented driver-specific fields such as
+`dra.net/pciAddress` and `dra.net/rdmaDevice`. Compare both addresses if both
+exist. Compare each device with its own sysfs entry, **not** the GPU BDF with
+the NIC BDF. The provider reports discrepancies; the driver owns corrections.
+
+**On conflict:** retain both observations, mark the mapping disputed and
+withhold any conclusion that depends on it. Do not patch driver objects.
+See the [read-only inspection example](user-guide.md#inspect-gpu-and-ib-device-identity).
+
 ## What the provider would publish
 
 1. **Inventory:** reuse existing observations where available. Record the
@@ -101,8 +155,9 @@ over raw features instead of weakening the policy.
 
 - [ ] **1. Report only.** Replay synthetic port inventories and peer results
   offline. Print group membership, missing evidence and reasons for exclusion.
-  Test reordered adapters, missing switch data, a failed pair, an expired
-  result and a replacement node with the same name. No cluster writes or
+  Test reordered adapters, two ports on one function, an IB-only device, a
+  shared allocation, conflicting BDFs, missing switch data, a failed pair,
+  expired evidence and a replacement with the same name. No cluster writes or
   automatic traffic generation. If extra inventory is needed, restrict any
   collector to explicitly selected Linux NVIDIA GPU nodes with IB.
 - [ ] **2. Publish in a disposable NFD cluster.** Use a separate identity with

@@ -51,6 +51,40 @@ Before installation, confirm these requirements with the node-image owner:
   read-only. Only the state directory should be writable. Reserve the target
   topology path; the agent cannot see files baked into a container image.
 
+### Inspect GPU and IB device identity
+
+**Check each device against its own PCI address.** The GPU and network
+adapter are separate PCI functions. Their addresses need not match.
+
+<details>
+<summary>Read a device report without confusing a port with a PCI function</summary>
+
+```text
+Synthetic example: one node, one snapshot
+GPU UUID G       -> 0000:41:00.0
+IB adapter H     -> 0000:42:00.0 -> port 1, GUID A, active
+                                 -> port 2, GUID B, down
+```
+
+1. In a DRA setup, look up the allocated claim's driver, pool and device in
+   the current ResourceSlices. The public DRANET [GPU example](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/examples/azure_aks_examples/gb300/resourceslice-gpu.yaml)
+   has `resource.kubernetes.io/pciBusID`. Its [NIC example](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/examples/azure_aks_examples/gb300/resourceslice-dranet.yaml)
+   has `dra.net/pciAddress` and `dra.net/rdmaDevice`. Your driver may differ.
+   For classic plugins use the [PodResources device IDs](https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/)
+   and the plugin's inventory. A shared grant may not identify one adapter.
+2. On the same VM, compare the GPU UUID and PCI address from `nvidia-smi`
+   with the GPU record. Compare the adapter's PCI path in Linux sysfs with
+   the NIC record. Ignore padding differences, but keep the PCI domain.
+3. Check each port's GUID, state and rate with `ibstat`. Both ports above
+   share a PCI address. Neither that address nor the allocation tells you
+   which port carried traffic. Confirm with NCCL logs and port counters.
+
+This example describes inventory, not AGCO support for multi-port tuning.
+The current optional NIC hint skips ambiguous mappings. See the
+[proposed reporting rules](topology-information-provider.md#which-adapter-did-the-worker-get).
+
+</details>
+
 ## 2. Build and stage the image
 
 Run shell examples from the checkout root. Commands assume a POSIX shell, Helm,
