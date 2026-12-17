@@ -5,6 +5,14 @@ Linux GPU VMs. AGCO supplies Azure's description of which GPU and InfiniBand
 adapter share a PCIe path. It does **not** enable RDMA, change scheduling, or
 allocate a network device. A successful adjustment is not a bandwidth result.
 
+**Does performance change when you move a worker to another node?** Keep the
+XML and GPU assignments fixed. Compare the same transfer with different peers
+and check that NCCL uses InfiniBand for each pair. The XML describes paths
+inside one node. It cannot tell you which nodes share a switch. The
+[topology information provider plan](topology-information-provider.md)
+describes a separate, proposed way to inform placement. There is no provider
+to enable in the current chart.
+
 For a node-image installation use [the binary guide](agentbaker.md) **instead**
 of installing the DaemonSet. For a no-cluster check, use `agco --profile` there.
 

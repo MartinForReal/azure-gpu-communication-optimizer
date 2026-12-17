@@ -42,6 +42,7 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Pull a released image and OCI chart from GHCR | [GitHub packages](docs/user-guide.md#github-packages) |
 | Enable namespace defaults or tune NIXL/vLLM | [Workload and inference settings](docs/user-guide.md#workload-settings) |
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
+| Understand how to group workers across nodes | [Topology information provider plan](docs/topology-information-provider.md) (proposal only) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
 | Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
 
