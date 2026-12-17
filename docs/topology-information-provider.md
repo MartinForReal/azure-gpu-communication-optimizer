@@ -1,11 +1,80 @@
 # Topology information provider for InfiniBand jobs
 
-**Proposal only.** No provider, node labels or placement policy ship with
-AGCO. The first deliverable is a read-only report, not a scheduling change.
+**Read-only CLI, source build only.** AGCO can capture a node and replay
+supplied peer tests. It does not run network tests, publish labels or change
+placement. The NFD controller and queue integration below are proposals.
 
 Can four workers communicate over InfiniBand (IB)? If so, does keeping them
 near one another make the job finish sooner? These are different questions.
 Require evidence of connectivity. Prefer a closer group only if it helps.
+
+## Try the report
+
+Build `bin/agent` as in the [README](../README.md#build-and-inspect). These
+commands do not require NRI, Kubernetes credentials or the running DaemonSet.
+Use the [synthetic example](../examples/topology-evidence.json) first:
+
+```sh
+bin/agent --topology-report --as-of 2026-01-01T00:03:00Z \
+  < examples/topology-evidence.json | jq '{evidenceComplete,passedDirections,requiredDirections,issues,nfdPreview}'
+```
+
+Expect 2 of 2 directions and two preview objects. Change the clock to
+`2026-01-01T01:03:00Z`: the evidence expires and the preview disappears.
+The result covers **one named test path**. It does not qualify all eight
+adapters, a particular GPU, GPUDirect, switch locality or bandwidth.
+Never apply the preview: it cannot enforce expiry or check a live node UID.
+
+### Capture a Linux node
+
+On an authorized NVIDIA NDv4 or NDv5 node, substitute its actual VM size,
+Kubernetes name and UID. Protect captures: they contain device identifiers.
+
+```sh
+umask 077
+bin/agent --inventory --sku Standard_ND96isr_H100_v5 \
+  --node-name "$NODE_NAME" --node-uid "$NODE_UID" > node.json
+jq -s '{nodes: .}' node.json | bin/agent --topology-report
+```
+
+This second command is an inventory comparison only. A single node always
+has incomplete peer evidence. Inspect `nodes[].inventory.devices`,
+`profileCandidates`, `profileNUMA`, `numaDifferences`, `activeIBPorts` and
+`issues`. A NUMA difference is diagnostic, not a reason to rewrite a device.
+`--inventory` uses `--sysfs` and `--gpu-proc` or their host defaults. It
+requires `--sku` or `AZURE_VM_SKU`, never IMDS. Missing optional files mean
+unknown. For native IB it derives the port GUID from the low 64 bits of a
+nonzero `fe80::/64` GID at index 0; it does not substitute the node GUID.
+
+<details>
+<summary>Input contract, checks and failure behavior</summary>
+
+- Submit one trusted JSON object (8 MiB maximum). Use one snapshot per UID
+  in `nodes` (1–32). Key devices by lowercase guest BDF. Optional per-port
+  `switchID` and `railID` are supplied observations, not inferred or verified.
+  Never send production captures to public issues.
+- Optionally attach `grants` to a node. Use a unique `id` and available
+  `pciBusID`, `pciAddress`, `rdmaDevice` or `uuid` after resolving allocation
+  records yourself. `shared: true` means no dedicated mapping. The report
+  resolves identifiers to one function or marks them shared, unknown or
+  disputed. AGCO does not fetch claims or prove access from inside a Pod.
+- Define up to 16 required `paths`. For each, map every UID to a distinct
+  active IB port GUID (16 lowercase hex digits). A path name is **not** a
+  switch or rail identifier. Supply `tests` from one run, each with `from`,
+  `to` (UIDs), `fromGUID`, `toGUID`, `at` and boolean `passed`. For N nodes
+  require N × (N − 1) directed successes per path. No transitive inference.
+- Use RFC3339 times. A test must not precede either capture. Captures and
+  tests must not be in the future and must be younger than `--max-age`
+  (default `1h`). Omit `--as-of` to use the current clock.
+- Set optional `previewDomain` to a short, unique DNS label and provide
+  unique short DNS node names to see `nfdPreview` only on complete evidence.
+  It is a simulation using caller-supplied data, **not** an attestation.
+  No expiry controller, SHARP query, clustering or admission policy runs.
+- Invalid input such as duplicate node UIDs or duplicate test directions
+  exits nonzero. A successfully generated report can still describe a failed
+  or incomplete group. Inspect `evidenceComplete` and both levels of `issues`.
+
+</details>
 
 ## Which component answers which question?
 
@@ -14,9 +83,9 @@ Before placement: Which nodes can work together?
 
   Adapter inventory + switch information + peer tests
                          |
-             Proposed topology information provider
+             Read-only report (implemented)
                          |
-             NodeFeature -> existing NFD -> node labels
+             Proposed: NodeFeature -> NFD -> node labels
                                              |
                              Queue and scheduler choose nodes
                                              |
@@ -28,9 +97,9 @@ At container creation: Which local paths can NCCL use?
 ```
 
 Node Feature Discovery (NFD) can publish labels. It cannot establish remote
-connectivity from a local PCI device. The proposed provider would run separately
-from the [AGCO runtime](../SPEC.md). It would work without XML injection and
-would not give the runtime Kubernetes credentials. It would not provision VMs,
+connectivity from a local PCI device. Both one-shot modes run separately
+from the [AGCO runtime](../SPEC.md). They work without XML injection and
+do not give the runtime Kubernetes credentials. They do not provision VMs,
 allocate devices, edit Pods or DRA ResourceSlices, or change network routes.
 
 ## Example: four workers, one per node
@@ -140,8 +209,8 @@ tie between adapters or to claim that traffic staged through CPU memory.
   A matching dump shows consumption, not independent proof of physical wiring.
 - **Collector gap:** the [current runtime](../topology.go) checks vendor and
   broad PCI class at expected endpoints. The optional NIC hint separately
-  checks for an active, unambiguous IB port. The proposed report must check
-  link layer per port, distinguish Ethernet from IB and retain all candidates.
+  checks for an active, unambiguous IB port. The report checks link layer per
+  port, distinguishes Ethernet from IB and retains all profile candidates.
   Keep validated endpoints, profile predictions and measured paths separate.
 - **Controlled test, not yet run:** fix GPU `0008`, peer, CPU affinity, rank
   layout and transfer size. Compare `0104` (profile), `0101` (same vNUMA) and
@@ -204,7 +273,7 @@ over raw features instead of weakening the policy.
 
 ## Delivery plan and acceptance tests
 
-- [ ] **1. Report only.** Replay synthetic port inventories and peer results
+- [x] **1. Report only.** Replay synthetic port inventories and peer results
   offline. Print group membership, missing evidence and reasons for exclusion.
   Test reordered adapters, two ports on one function, an IB-only device, a
   shared allocation, conflicting BDFs, missing switch data, a failed pair,

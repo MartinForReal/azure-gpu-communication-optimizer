@@ -42,7 +42,7 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Pull a released image and OCI chart from GHCR | [GitHub packages](docs/user-guide.md#github-packages) |
 | Enable namespace defaults or tune NIXL/vLLM | [Workload and inference settings](docs/user-guide.md#workload-settings) |
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
-| Understand how to group workers across nodes | [Topology information provider plan](docs/topology-information-provider.md) (proposal only) |
+| Inspect IB ports and replay peer tests without a cluster | [Read-only topology provider](docs/topology-information-provider.md#try-the-report) (source build) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
 | Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
 
@@ -74,6 +74,14 @@ publishes the XML and prints the proposed adjustment without contacting NRI.
 Use `--sysfs`, `--gpu-proc` and an isolated absolute `--state` directory to
 replay against a captured inventory. The state path must be identical inside
 the agent and on the host for actual runtime mounts.
+
+For a **read-only** check, use `--inventory` to capture a node or try the
+synthetic two-node replay below. Neither mode joins NRI or changes node labels.
+Build from this checkout; these flags are not in v0.1.0.
+
+```sh
+bin/agent --topology-report --as-of 2026-01-01T00:03:00Z < examples/topology-evidence.json
+```
 
 ## Install on a dedicated validation pool
 

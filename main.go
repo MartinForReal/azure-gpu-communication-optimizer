@@ -127,7 +127,53 @@ func main() {
 	plan := flag.Bool("plan", false, "read one NRI CreateContainerRequest JSON from stdin; print decision, do not connect to NRI")
 	show := flag.Bool("profile", false, "show selected topology inventory without writing files or connecting")
 	showVersion := flag.Bool("version", false, "print build version and revision, then exit")
+	capture := flag.Bool("inventory", false, "report the local GPU and IB inventory without NRI, IMDS or writes")
+	uid := flag.String("node-uid", "", "node UID for --inventory")
+	name := flag.String("node-name", "", "optional Kubernetes node name for --inventory")
+	report := flag.Bool("topology-report", false, "evaluate offline inventory and peer evidence from stdin")
+	asOf := flag.String("as-of", "", "RFC3339 replay clock for --topology-report (default: now)")
+	maxAge := flag.Duration("max-age", time.Hour, "inventory and test lifetime for --topology-report")
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "node-name", "node-uid":
+			if !*capture {
+				log.Fatalf("--%s requires --inventory", f.Name)
+			}
+		case "as-of", "max-age":
+			if !*report {
+				log.Fatalf("--%s requires --topology-report", f.Name)
+			}
+		}
+	})
+	if *capture || *report {
+		if *capture && *report || *plan || *show || *showVersion || flag.NArg() != 0 {
+			log.Fatal("choose exactly one reporting mode")
+		}
+		now := time.Now().UTC()
+		if *capture {
+			n, err := captureNode(o, *uid, now)
+			if err != nil {
+				log.Fatal(err)
+			}
+			n.Name = *name
+			if err = json.NewEncoder(os.Stdout).Encode(n); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		if *asOf != "" {
+			var err error
+			now, err = time.Parse(time.RFC3339, *asOf)
+			if err != nil {
+				log.Fatal(err)
+			}
+		}
+		if err := replay(os.Stdin, os.Stdout, now, *maxAge); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *showVersion {
 		fmt.Printf("agco %s %s\n", version, revision)
 		return

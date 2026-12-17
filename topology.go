@@ -39,6 +39,8 @@ type topology struct {
 	XML            []byte
 	GPUs, NICs     []string
 	Pairs          map[string]string
+	candidates     map[string][]string // report only: includes ambiguous bridges
+	numa           map[string]int
 }
 
 func lookup(sku string) (*topology, error) {
@@ -63,27 +65,37 @@ func lookup(sku string) (*topology, error) {
 				return nil, errors.New("invalid topology digest")
 			}
 			var doc struct {
-				Bridges []pci `xml:"cpu>pci"`
+				CPUs []struct {
+					NUMA    int   `xml:"numaid,attr"`
+					Bridges []pci `xml:"pci"`
+				} `xml:"cpu"`
 			}
 			if err := xml.Unmarshal(b, &doc); err != nil {
 				return nil, err
 			}
-			t := &topology{Family: name, Digest: p.SHA256, XML: b, Pairs: make(map[string]string)}
-			for _, bridge := range doc.Bridges {
-				var gpus, nics []string
-				for _, dev := range bridge.Children {
-					switch dev.Class {
-					case "0x030200":
-						gpus = append(gpus, dev.Bus)
-					case "0x020700":
-						nics = append(nics, dev.Bus)
+			t := &topology{Family: name, Digest: p.SHA256, XML: b, Pairs: make(map[string]string), candidates: make(map[string][]string)}
+			t.numa = make(map[string]int)
+			for _, cpu := range doc.CPUs {
+				for _, bridge := range cpu.Bridges {
+					var gpus, nics []string
+					for _, dev := range bridge.Children {
+						t.numa[dev.Bus] = cpu.NUMA
+						switch dev.Class {
+						case "0x030200":
+							gpus = append(gpus, dev.Bus)
+						case "0x020700":
+							nics = append(nics, dev.Bus)
+						}
 					}
-				}
-				t.GPUs = append(t.GPUs, gpus...)
-				t.NICs = append(t.NICs, nics...)
-				// No ordinal matching: NDv4 shares bridges between two pairs.
-				if len(gpus) == 1 && len(nics) == 1 {
-					t.Pairs[gpus[0]] = nics[0]
+					t.GPUs = append(t.GPUs, gpus...)
+					t.NICs = append(t.NICs, nics...)
+					for _, gpu := range gpus {
+						t.candidates[gpu] = nics
+					}
+					// No ordinal matching: NDv4 shares bridges between two pairs.
+					if len(gpus) == 1 && len(nics) == 1 {
+						t.Pairs[gpus[0]] = nics[0]
+					}
 				}
 			}
 			if len(t.GPUs) != 8 || len(t.NICs) != 8 {

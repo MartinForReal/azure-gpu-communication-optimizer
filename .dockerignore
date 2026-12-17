@@ -8,3 +8,6 @@
 !chart/
 chart/*
 !chart/profiles.json
+!examples/
+examples/*
+!examples/topology-evidence.json

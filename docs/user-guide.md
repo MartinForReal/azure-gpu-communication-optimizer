@@ -9,9 +9,9 @@ allocate a network device. A successful adjustment is not a bandwidth result.
 XML and GPU assignments fixed. Compare the same transfer with different peers
 and check that NCCL uses InfiniBand for each pair. The XML describes paths
 inside one node. It cannot tell you which nodes share a switch. The
-[topology information provider plan](topology-information-provider.md)
-describes a separate, proposed way to inform placement. There is no provider
-to enable in the current chart.
+[read-only topology report](topology-information-provider.md#try-the-report)
+checks inventories and supplied peer tests without enabling a controller.
+It requires a source build. The chart does not publish scheduling labels.
 
 For a node-image installation use [the binary guide](agentbaker.md) **instead**
 of installing the DaemonSet. For a no-cluster check, use `agco --profile` there.
@@ -81,7 +81,7 @@ IB adapter H     -> 0000:42:00.0 -> port 1, GUID A, active
 
 This example describes inventory, not AGCO support for multi-port tuning.
 The current optional NIC hint skips ambiguous mappings. See the
-[proposed reporting rules](topology-information-provider.md#which-adapter-did-the-worker-get).
+[reporting rules](topology-information-provider.md#which-adapter-did-the-worker-get).
 
 </details>
 
