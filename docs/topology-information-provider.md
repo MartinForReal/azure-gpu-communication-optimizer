@@ -102,6 +102,57 @@ the NIC BDF. The provider reports discrepancies; the driver owns corrections.
 withhold any conclusion that depends on it. Do not patch driver objects.
 See the [read-only inspection example](user-guide.md#inspect-gpu-and-ib-device-identity).
 
+## Can a correct PCI address still give the wrong path?
+
+Yes. **Identity is not distance.** A VM can expose the correct endpoint and
+virtual NUMA (vNUMA) group without exposing the upstream switch. Here is one
+example from the [NDv5 profile](../profiles/ndv5-topo.xml). The left side lists
+guest observations, not a physical wiring diagram.
+
+```text
+Guest: vNUMA 0                         NCCL model: one of four pairs in group 0
+GPU 0008:00:00.0                       ffff:ff:04.0  (synthetic bridge)
+  same group as four IB functions         ├─ GPU 0008:00:00.0
+  0101, 0102, 0103, 0104                  └─ IB  0104:00:00.0
+  (domains shown; each ends :00:00.0)
+```
+
+Keep the endpoint addresses. Treat the XML bridge as a relationship in the
+model, **never** as a discoverable NIC, a DRA `pciBusID` or `pcieRoot`, or an
+IB switch ID. Do not identify synthetic bridges by a numeric prefix alone.
+Preserve vNUMA for guest CPU and memory placement. Do not use it to break a
+tie between adapters or to claim that traffic staged through CPU memory.
+
+<details>
+<summary>Evidence, gaps and the next test</summary>
+
+- **Offline check:** both embedded XML files match the pinned
+  [public Azure samples](aks-infiniband-pilot.md#reuse-the-upstream-control).
+  A [published H100 guest capture](https://jingchaozhang.github.io/Decoding-Azure-NCCL-Topology-Files/)
+  matches all 16 NDv5 endpoints by address, device type and NUMA assignment.
+  Two groups × four GPUs × four IB adapters give **32 same-group combinations**.
+  Only eight pairs share an XML bridge. In [NDv4](../profiles/ndv4-topo.xml),
+  each of four bridges has two GPUs and two adapters. Report sets, not unique
+  pairs. Do not pair by sorting PCI addresses.
+- **Runtime evidence:** the [H200 report](hardware-validation-ndv5-h200.md)
+  lists all eight NDv5 pairs and observed `0008` using `0104` with GPUDirect
+  RDMA in the one-GPU test. [NCCL loads the XML before discovery](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-topo-file).
+  A matching dump shows consumption, not independent proof of physical wiring.
+- **Collector gap:** the [current runtime](../topology.go) checks vendor and
+  broad PCI class at expected endpoints. The optional NIC hint separately
+  checks for an active, unambiguous IB port. The proposed report must check
+  link layer per port, distinguish Ethernet from IB and retain all candidates.
+  Keep validated endpoints, profile predictions and measured paths separate.
+- **Controlled test, not yet run:** fix GPU `0008`, peer, CPU affinity, rank
+  layout and transfer size. Compare `0104` (profile), `0101` (same vNUMA) and
+  `0105` (other vNUMA), one eligible adapter at a time. Repeat with XML off
+  and on. Check the actual grant, NCCL transport, GPUDirect use, port byte
+  deltas, correctness and throughput. Rotate peers. If the profile disagrees
+  with inventory, stop before testing that mapping. If results conflict, keep
+  the recommendation unresolved. Never rewrite guest PCI identities to fit XML.
+
+</details>
+
 ## What the provider would publish
 
 1. **Inventory:** reuse existing observations where available. Record the
