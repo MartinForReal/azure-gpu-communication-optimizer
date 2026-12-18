@@ -42,7 +42,7 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Pull a released image and OCI chart from GHCR | [GitHub packages](docs/user-guide.md#github-packages) |
 | Enable namespace defaults or tune NIXL/vLLM | [Workload and inference settings](docs/user-guide.md#workload-settings) |
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
-| Inspect IB ports and replay peer tests without a cluster | [Read-only topology provider](docs/topology-information-provider.md#try-the-report) (source build) |
+| Map GPU and IB PCI addresses without peer tests | [Read-only PCI map](docs/topology-information-provider.md#map-one-node) (source build) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
 | Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
 
@@ -75,8 +75,10 @@ Use `--sysfs`, `--gpu-proc` and an isolated absolute `--state` directory to
 replay against a captured inventory. The state path must be identical inside
 the agent and on the host for actual runtime mounts.
 
-For a **read-only** check, use `--inventory` to capture a node or try the
-synthetic two-node replay below. Neither mode joins NRI or changes node labels.
+For a **read-only** PCI map use `--pci-map --sku <size>` on the node. Add
+`--profile` for the embedded reference only. No peer tests are necessary.
+The optional `--inventory` capture and two-node replay below are separate
+diagnostics. None of these modes join NRI or change node labels.
 Build from this checkout; these flags are not in v0.1.0.
 
 ```sh

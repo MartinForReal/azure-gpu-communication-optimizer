@@ -1,8 +1,56 @@
 # Topology information provider for InfiniBand jobs
 
-**Read-only CLI, source build only.** AGCO can capture a node and replay
-supplied peer tests. It does not run network tests, publish labels or change
-placement. The NFD controller and queue integration below are proposals.
+**Read-only CLI, source build only.** Map local PCI devices without a peer
+test, a Kubernetes connection or vNUMA affinity. The separate offline replay
+is optional. AGCO does not probe the network, publish labels or change placement.
+
+## Map one node
+
+Build `bin/agent` as in the [README](../README.md#build-and-inspect).
+Supply the actual supported VM size, or set `AZURE_VM_SKU`.
+
+```sh
+# On a matching Linux GPU node: guest endpoints plus profile groups
+bin/agent --pci-map --sku Standard_ND96isr_H100_v5
+
+# Anywhere: the XML model only, not a hardware observation
+bin/agent --pci-map --profile --sku Standard_ND96isr_H100_v5
+```
+
+```text
+Guest PCI address      Kind     Profile localityGroup
+0008:00:00.0           gpu      ndv5-04
+0104:00:00.0           ib       ndv5-04
+```
+
+JSON `devices` is keyed by PCI address. Join on the full address and device
+kind, not a GPU index, `mlx5` suffix or NUMA ID. `localityGroup` names an
+XML bridge **within this node and profile digest**, not a cross-node fabric
+or a host PCI root. NDv4 groups may contain two GPUs and two adapters. Never
+force a one-to-one match in such a group.
+
+- `guest+profile`: read sysfs and optional GPU UUIDs. Include native IB ports
+  even when down; omit Ethernet-only devices. Missing devices are not filled
+  from the profile. Unrecognized endpoints have no `localityGroup`.
+- `profile-only`: show expected addresses without reading hardware. No UUID,
+  port name, port health or guest NUMA is asserted.
+- `numa` (guest) and `profileNUMA` (model) are context only. Changing or
+  omitting guest NUMA does not change the address lookup. The group still
+  depends on the SKU profile matching the VM's endpoint layout.
+
+For a separate view, [NVIDIA SMI](https://docs.nvidia.com/deploy/nvidia-smi/index.html)
+offers `nvidia-smi topo -m` and, on supporting versions, `topo -nic`. The
+matrix includes PCI path categories and NUMA-related distances. It cannot
+be assumed to reveal a switch hidden by the VM. AGCO does not parse the
+matrix or use its distances as the mapping key.
+
+For comparison, the open-source [Topograph PCI classifier](https://github.com/dsx-ai-factory/topograph/blob/612850f20d36c27eb7c5db5917846a59e961a2eb/pkg/pcitopo/pcitopo.go#L243-L274)
+uses NUMA when devices have different host bridges. It uses the PCI path
+for devices under the same host bridge. This is an independent implementation,
+not the source of NVIDIA SMI. [NVIDIA's NCCL guide](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)
+explains why a virtual PCI tree can lead to a poor path choice.
+
+## Optional cross-node evidence
 
 Can four workers communicate over InfiniBand (IB)? If so, does keeping them
 near one another make the job finish sooner? These are different questions.
@@ -10,8 +58,7 @@ Require evidence of connectivity. Prefer a closer group only if it helps.
 
 ## Try the report
 
-Build `bin/agent` as in the [README](../README.md#build-and-inspect). These
-commands do not require NRI, Kubernetes credentials or the running DaemonSet.
+These commands do not require NRI, Kubernetes credentials or the running DaemonSet.
 Use the [synthetic example](../examples/topology-evidence.json) first:
 
 ```sh
@@ -273,7 +320,8 @@ over raw features instead of weakening the policy.
 
 ## Delivery plan and acceptance tests
 
-- [x] **1. Report only.** Replay synthetic port inventories and peer results
+- [x] **1. Read-only mapping and optional replay.** Map PCI devices by profile
+  bridge independently of vNUMA. Replay synthetic port inventories and peer results
   offline. Print group membership, missing evidence and reasons for exclusion.
   Test reordered adapters, two ports on one function, an IB-only device, a
   shared allocation, conflicting BDFs, missing switch data, a failed pair,

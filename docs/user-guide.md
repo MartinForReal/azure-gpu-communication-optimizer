@@ -56,6 +56,10 @@ Before installation, confirm these requirements with the node-image owner:
 **Check each device against its own PCI address.** The GPU and network
 adapter are separate PCI functions. Their addresses need not match.
 
+For the [local PCI map](topology-information-provider.md#map-one-node), use
+`bin/agent --pci-map --sku Standard_ND96isr_H100_v5` on a matching host.
+Use the node's actual SKU. Neither a peer test nor vNUMA affinity is required.
+
 <details>
 <summary>Read a device report without confusing a port with a PCI function</summary>
 

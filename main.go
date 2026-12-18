@@ -127,6 +127,7 @@ func main() {
 	plan := flag.Bool("plan", false, "read one NRI CreateContainerRequest JSON from stdin; print decision, do not connect to NRI")
 	show := flag.Bool("profile", false, "show selected topology inventory without writing files or connecting")
 	showVersion := flag.Bool("version", false, "print build version and revision, then exit")
+	pciMap := flag.Bool("pci-map", false, "map guest GPU and IB PCI addresses to SKU groups; add --profile for the offline reference")
 	capture := flag.Bool("inventory", false, "report the local GPU and IB inventory without NRI, IMDS or writes")
 	uid := flag.String("node-uid", "", "node UID for --inventory")
 	name := flag.String("node-name", "", "optional Kubernetes node name for --inventory")
@@ -146,6 +147,19 @@ func main() {
 			}
 		}
 	})
+	if *pciMap {
+		if *capture || *report || *plan || *showVersion || flag.NArg() != 0 {
+			log.Fatal("--pci-map is a standalone mode; only --profile can be combined with it")
+		}
+		m, err := pciMapping(o, *show)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err = json.NewEncoder(os.Stdout).Encode(m); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *capture || *report {
 		if *capture && *report || *plan || *show || *showVersion || flag.NArg() != 0 {
 			log.Fatal("choose exactly one reporting mode")

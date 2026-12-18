@@ -105,18 +105,24 @@ func captureNode(o options, uid string, at time.Time) (nodeCapture, error) {
 	if _, err := lookup(o.sku); err != nil {
 		return n, err
 	}
+	return capturePCI(o, uid, at)
+}
+
+func capturePCI(o options, uid string, at time.Time) (nodeCapture, error) {
+	n := nodeCapture{UID: uid, SKU: o.sku, ObservedAt: at, Devices: make(map[string]pciObservation)}
 	root, err := os.OpenRoot(o.sys)
 	if err != nil {
 		return n, err
 	}
 	defer root.Close()
 	proc, err := os.OpenRoot(o.proc)
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		return n, err
 	}
-	defer proc.Close()
+	if proc != nil {
+		defer proc.Close()
+	}
 	s := deviceTree{root.FS()}
-	n = nodeCapture{UID: uid, SKU: o.sku, ObservedAt: at, Devices: make(map[string]pciObservation)}
 	const base = "bus/pci/devices"
 	hasGPU := false
 	devices, err := fs.ReadDir(s, base)
@@ -133,10 +139,12 @@ func captureNode(o options, uid string, at time.Time) (nodeCapture, error) {
 		switch {
 		case d.Vendor == "0x10de" && strings.HasPrefix(d.Class, "0x03"):
 			hasGPU = true
-			info := (deviceTree{proc.FS()}).read(bdf + "/information")
-			for line := range strings.SplitSeq(info, "\n") {
-				if v, ok := strings.CutPrefix(line, "GPU UUID:"); ok {
-					d.UUID = strings.TrimSpace(v)
+			if proc != nil {
+				info := (deviceTree{proc.FS()}).read(bdf + "/information")
+				for line := range strings.SplitSeq(info, "\n") {
+					if v, ok := strings.CutPrefix(line, "GPU UUID:"); ok {
+						d.UUID = strings.TrimSpace(v)
+					}
 				}
 			}
 		case d.Vendor == "0x15b3" && strings.HasPrefix(d.Class, "0x02"):

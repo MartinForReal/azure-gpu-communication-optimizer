@@ -41,6 +41,7 @@ type topology struct {
 	Pairs          map[string]string
 	candidates     map[string][]string // report only: includes ambiguous bridges
 	numa           map[string]int
+	groups         map[string]string // XML bridge membership, not a host PCI root
 }
 
 func lookup(sku string) (*topology, error) {
@@ -75,10 +76,15 @@ func lookup(sku string) (*topology, error) {
 			}
 			t := &topology{Family: name, Digest: p.SHA256, XML: b, Pairs: make(map[string]string), candidates: make(map[string][]string)}
 			t.numa = make(map[string]int)
+			t.groups = make(map[string]string)
+			bridgeIndex := 0
 			for _, cpu := range doc.CPUs {
 				for _, bridge := range cpu.Bridges {
+					bridgeIndex++
+					group := fmt.Sprintf("%s-%02d", name, bridgeIndex)
 					var gpus, nics []string
 					for _, dev := range bridge.Children {
+						t.groups[dev.Bus] = group
 						t.numa[dev.Bus] = cpu.NUMA
 						switch dev.Class {
 						case "0x030200":
