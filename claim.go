@@ -13,6 +13,7 @@ type claimOptions struct {
 	GPUClass, NICClass       string
 	GPUKey, NICKey, GroupKey string
 	Pairs                    int
+	DRANETProfile            bool
 }
 
 // Accept only qualified attribute names. Quote even validated names when
@@ -57,9 +58,11 @@ type deviceConstraint struct {
 type deviceClaim struct {
 	Requests    []deviceRequest    `json:"requests"`
 	Constraints []deviceConstraint `json:"constraints,omitempty"`
+	Config      []map[string]any   `json:"config,omitempty"`
 }
 
 const derivedGroup = "derived/agcoGroup"
+const dranetProfile = "agco-observe"
 
 // In flexible modes the selector narrows the candidate set before the
 // derived expression runs. Missing or unknown PCI attributes never match.
@@ -173,6 +176,17 @@ func (o claimOptions) template() (map[string]any, error) {
 		if constraintKey != "" {
 			devices.Constraints = append(devices.Constraints, deviceConstraint{[]string{g.Name, n.Name}, constraintKey})
 		}
+	}
+	if o.DRANETProfile {
+		var names []string
+		for _, req := range devices.Requests {
+			if strings.HasPrefix(req.Name, "nic-") {
+				names = append(names, req.Name)
+			}
+		}
+		devices.Config = []map[string]any{{"requests": names, "opaque": map[string]any{
+			"driver": "dra.net", "parameters": map[string]string{"profile": dranetProfile},
+		}}}
 	}
 	return map[string]any{"apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaimTemplate",
 		"metadata": map[string]any{"name": o.Name, "annotations": map[string]string{"gpu-topology.aks.azure.com/profile-sha256": t.Digest, "gpu-topology.aks.azure.com/sku": o.SKU}},

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [Observe DRANET profile callbacks](docs/dranet-webhook.md) over a private
+  Unix socket. Optional, off by default; no network edits or allocation enforcement.
 - [Share live GPU–NIC topology](docs/local-provider.md) with trusted local
   consumers via an opt-in provider, Go adapters and a private Unix socket.
   Inspect an assigned pair, external rail hints and cumulative port traffic.

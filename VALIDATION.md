@@ -6,6 +6,13 @@ measures the runtime XML path, **not** the placement tools.
 
 ## Local provider validation
 
+The [DRANET client check](docs/dranet-webhook.md#reproduce-the-upstream-client-check)
+uses the v1.6.0 Go client, a rendered template and a synthetic grant. It checks
+the capability handshake, RDMA-only validation, no network changes, a matched
+observation and repeated release. A Kubernetes 1.36.4 kind API server retained
+the NIC-only configuration in exact and attribute template dry runs. Neither
+test exercises a deployed DRANET driver or real GPUs.
+
 On Linux, run `python3 test/verify-provider.py bin/agent` after the
 [source build](README.md#build-and-inspect). This starts a real provider
 on a Unix socket with synthetic GPU and IB directories, exercises the

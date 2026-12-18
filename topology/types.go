@@ -20,9 +20,10 @@ type Snapshot struct {
 }
 
 type Device struct {
-	Kind  string `json:"kind"`
-	Group string `json:"localityGroup"`
-	Ports []Port `json:"ports,omitempty"`
+	GPUMinor *int   `json:"gpuMinor,omitempty"`
+	Kind     string `json:"kind"`
+	Group    string `json:"localityGroup"`
+	Ports    []Port `json:"ports,omitempty"`
 }
 
 type Port struct {

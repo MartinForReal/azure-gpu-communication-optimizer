@@ -45,6 +45,7 @@ helm uninstall agco -n agco-system --wait
 render=(docker run --rm --network none --read-only --cap-drop ALL "$expected" --sku Standard_ND96isr_H100_v5
   --gpu-class agco-gpu.test --nic-class agco-nic.test --worker-image registry.k8s.io/pause:3.10)
 "${render[@]}" --claim exact --groups ndv5-04 | kubectl create --dry-run=server -f - -o name
+"${render[@]}" --claim exact --groups ndv5-04 --dranet-profile | kubectl create --dry-run=server -f - -o name
 "${render[@]}" --claim attribute --pairs 2 --locality-attribute gpu-topology.aks.azure.com/localityGroup |
   kubectl create --dry-run=server -f - -o name
 

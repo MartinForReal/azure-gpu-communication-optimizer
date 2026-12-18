@@ -16,7 +16,7 @@ import (
 
 // Keep publication independent of the privileged NRI runtime. No kubeconfig,
 // NRI socket, node-label permissions or additional TCP listener is needed.
-func serveLocal(ctx context.Context, o options, dir, railFile string) error {
+func serveLocal(ctx context.Context, o options, dir, railFile, dranetDir string) error {
 	if railFile != "" && !filepath.IsAbs(railFile) {
 		return errors.New("--rail-file must be absolute")
 	}
@@ -25,6 +25,13 @@ func serveLocal(ctx context.Context, o options, dir, railFile string) error {
 		return err
 	}
 	defer pub.Close()
+	if dranetDir != "" {
+		server, err := startDRANET(pub, dranetDir)
+		if err != nil {
+			return err
+		}
+		defer server.Close()
+	}
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -82,7 +89,7 @@ func localSnapshot(ctx context.Context, o options) (sdk.Snapshot, error) {
 		if d.Group == "" {
 			continue
 		}
-		dev := sdk.Device{Kind: d.Kind, Group: d.Group}
+		dev := sdk.Device{Kind: d.Kind, Group: d.Group, GPUMinor: d.GPUMinor}
 		for _, p := range d.Ports {
 			if counts[p.GUID] != 1 {
 				p.GUID = ""
@@ -102,7 +109,7 @@ func localMode(fs *flag.FlagSet, provider, check bool) (bool, error) {
 		switch f.Name {
 		case "topology-provider", "check-path", "provider-dir":
 			requested = true
-		case "rail-file":
+		case "rail-file", "dranet-webhook-dir":
 			requested = true
 			if !provider {
 				invalid = f.Name

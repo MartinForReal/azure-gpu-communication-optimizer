@@ -56,6 +56,7 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
 | Map GPU and IB PCI addresses without peer tests | [Read-only PCI map](docs/topology-information-provider.md#map-one-node) (source build) |
 | Share local pairs with drivers or inspect IB traffic | [Local provider and Go adapters](docs/local-provider.md) (source build) |
+| Observe DRANET allocations without modifying drivers | [Profile webhook](docs/dranet-webhook.md) · [Classic plugin alternatives](docs/device-plugin-extensions.md) (source build) |
 | Request matched GPU and IB devices | [DRA claims and worker Jobs](docs/dra-scheduling.md) (source build) |
 | Keep workers in one IB domain | [Kueue placement](docs/fabric-placement.md) · [Optional Topograph / NFD hint](integrations/nfd/README.md) (source build) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |

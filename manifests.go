@@ -24,6 +24,7 @@ func manifestFlags(fs *flag.FlagSet) *manifests {
 	fs.StringVar(&m.Mode, "claim", "", "render a DRA ResourceClaimTemplate: exact, attribute or derived (alpha)")
 	fs.StringVar(&m.GPUClass, "gpu-class", "", "installed GPU DeviceClass")
 	fs.StringVar(&m.NICClass, "nic-class", "", "installed InfiniBand DeviceClass")
+	fs.BoolVar(&m.DRANETProfile, "dranet-profile", false, "opt NIC requests into the agco-observe profile on an already configured dra.net driver")
 	fs.StringVar(&m.GPUKey, "gpu-pci-attribute", "resource.kubernetes.io/pciBusID", "DRA GPU PCI address attribute")
 	fs.StringVar(&m.NICKey, "nic-pci-attribute", "dra.net/pciAddress", "DRA NIC PCI address attribute")
 	fs.StringVar(&m.GroupKey, "locality-attribute", "", "driver-published locality key for --claim attribute")
@@ -52,7 +53,7 @@ func (m *manifests) requested(fs *flag.FlagSet) (bool, error) {
 			domainFlag = true
 		case "tier-key":
 			tierFlag = true
-		case "gpu-class", "nic-class", "gpu-pci-attribute", "nic-pci-attribute", "groups", "pairs", "locality-attribute":
+		case "gpu-class", "nic-class", "gpu-pci-attribute", "nic-pci-attribute", "groups", "pairs", "locality-attribute", "dranet-profile":
 			claimOnly = true
 		case "tier-policy":
 			jobOnly, policyFlag = true, true

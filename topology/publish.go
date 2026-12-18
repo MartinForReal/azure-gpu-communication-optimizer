@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -49,6 +50,29 @@ func OpenPublisher(dir string) (_ *Publisher, err error) {
 	if err := errors.Join(retire(p.file, 0600), retire(p.sock, os.ModeSocket|0600)); err != nil {
 		return nil, err
 	}
+	ln, err := bindSocket(p.sock)
+	if err != nil {
+		return nil, err
+	}
+	p.server = http.Server{Handler: http.HandlerFunc(p.serve), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		defer close(p.done)
+		p.server.Serve(ln)
+	}()
+	return p, nil
+}
+
+// Current returns a validated copy. The webhook never reads host files in
+// the driver's preparation path, even if inventory refresh is failing.
+func (p *Publisher) Current() (Snapshot, error) {
+	p.mu.Lock()
+	body := p.cache.body
+	p.mu.Unlock()
+	return decodeSnapshot(bytes.NewReader(body))
+}
+
+func bindSocket(path string) (*net.UnixListener, error) {
+	dir := filepath.Dir(path)
 	// Bind privately, then expose only the permissioned socket. Never let
 	// UnixListener.Close unlink a path that may since have been replaced.
 	stage := filepath.Join(dir, ".socket-"+rand.Text())
@@ -62,17 +86,41 @@ func OpenPublisher(dir string) (_ *Publisher, err error) {
 		ln.Close()
 		return nil, err
 	}
-	if err := install(stage, p.sock, os.ModeSocket|0600); err != nil {
+	if err := install(stage, path, os.ModeSocket|0600); err != nil {
 		ln.Close()
 		return nil, err
 	}
-	p.server = http.Server{Handler: http.HandlerFunc(p.serve), ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		defer close(p.done)
-		p.server.Serve(ln)
-	}()
-	return p, nil
+	return ln, nil
 }
+
+// ListenDRANET isolates the driver-facing socket from the inventory and
+// the publisher's socket. Only this directory needs to be shared with DRANET.
+func ListenDRANET(dir string) (net.Listener, error) {
+	lock, err := lockDirectory(dir)
+	if err != nil {
+		return nil, err
+	}
+	path := fmt.Sprintf("/proc/self/fd/%d/dranet.sock", lock.Fd())
+	if err := retire(path, os.ModeSocket|0600); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	ln, err := bindSocket(path)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return &profileListener{Listener: ln, close: sync.OnceValue(func() error {
+		return errors.Join(ln.Close(), retire(path, os.ModeSocket|0600), lock.Close())
+	})}, nil
+}
+
+type profileListener struct {
+	net.Listener
+	close func() error
+}
+
+func (l *profileListener) Close() error { return l.close() }
 
 // A private hard link identifies the snapshot across process death. A second
 // socket link would expose another endpoint, so record its inode and mtime

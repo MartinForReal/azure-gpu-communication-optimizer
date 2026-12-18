@@ -26,6 +26,11 @@ function Assert-Render([string]$version, [string[]]$options, [string]$expected, 
         $policy = if ($options -contains 'injection.policy=auto') { 'auto' } else { 'opt-in' }
         $local = $options -contains 'provider.enabled=true'
         $rails = $options -contains 'provider.railInventory=true'
+        $dranet = $options -contains 'provider.dranetWebhook=true'
+        if (($output -join "`n").Contains('--dranet-webhook-dir=/run/agco/dranet') -ne $dranet -or
+            @($output -match 'mountPath: /host-gpus, readOnly: true').Count -ne (1 + [int]$dranet)) {
+            throw "Unexpected DRANET webhook settings: $options"
+        }
         if ($rails -and (!($output -join "`n").Contains('path: /etc/agco, type: DirectoryOrCreate') -or
                          !($output -join "`n").Contains('mountPath: /etc/agco, readOnly: true'))) {
             throw 'Missing rail inventory must not prevent startup or require sidecar write access'
@@ -46,6 +51,9 @@ function Assert-Render([string]$version, [string[]]$options, [string]$expected, 
 $agent = 'DaemonSet'
 $withPolicy = 'DaemonSet,MutatingAdmissionPolicy,MutatingAdmissionPolicyBinding'
 Assert-Render '1.36.4' @('--set','provider.enabled=true') $agent
+Assert-Render '1.36.4' @('--set','provider.enabled=true','--set','provider.dranetWebhook=true') $agent
+Assert-Render '1.36.4' @('--set','provider.dranetWebhook=true') '' 'requires provider.enabled'
+Assert-Render '1.36.4' @('--set-string','provider.dranetWebhook=true') '' 'provider settings must be boolean'
 Assert-Render '1.36.4' @('--set','provider.enabled=true','--set','provider.railInventory=true') $agent
 Assert-Render '1.36.4' @('--set','provider.railInventory=true') '' 'requires provider.enabled'
 Assert-Render '1.36.4' @('--set-string','provider.enabled=typo') '' 'provider settings must be boolean'

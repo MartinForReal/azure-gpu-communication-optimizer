@@ -25,6 +25,7 @@ type nodeCapture struct {
 }
 
 type pciObservation struct {
+	GPUMinor        *int     `json:"gpuMinor,omitempty"`
 	Vendor          string   `json:"vendor"`
 	Class           string   `json:"class"`
 	DeviceID        string   `json:"deviceID,omitempty"`
@@ -171,6 +172,11 @@ func capturePCI(o options, uid string, at time.Time) (nodeCapture, error) {
 			hasGPU = true
 			if proc != nil {
 				info := (deviceTree{proc.FS()}).read(bdf + "/information")
+				if fields := minorRE.FindAllStringSubmatch(info, 2); len(fields) == 1 {
+					if minor, err := strconv.Atoi(fields[0][1]); err == nil && minor < 255 {
+						d.GPUMinor = &minor
+					}
+				}
 				for line := range strings.SplitSeq(info, "\n") {
 					if v, ok := strings.CutPrefix(line, "GPU UUID:"); ok {
 						d.UUID = strings.TrimSpace(v)

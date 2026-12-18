@@ -135,6 +135,7 @@ func main() {
 	asOf := flag.String("as-of", "", "RFC3339 replay clock for --topology-report (default: now)")
 	maxAge := flag.Duration("max-age", time.Hour, "inventory and test lifetime for --topology-report")
 	provider := flag.Bool("topology-provider", false, "serve fresh topology and IB counters locally without NRI")
+	dranetDir := flag.String("dranet-webhook-dir", "", "opt-in private directory for the DRANET agco-observe profile socket; requires --topology-provider")
 	dir := flag.String("provider-dir", "/run/agco/provider", "private directory for the local topology file and Unix socket")
 	railFile := flag.String("rail-file", "", "optional trusted IB switch and rail inventory for --topology-provider")
 	checkPath := flag.Bool("check-path", false, "compare one assigned GPU and NIC and optional runtime port on stdin with live local topology")
@@ -146,7 +147,7 @@ func main() {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if *provider {
-			err = serveLocal(ctx, o, *dir, *railFile)
+			err = serveLocal(ctx, o, *dir, *railFile, *dranetDir)
 		} else {
 			err = checkLocalPath(ctx, *dir, os.Stdin, os.Stdout)
 		}

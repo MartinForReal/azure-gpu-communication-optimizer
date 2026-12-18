@@ -122,3 +122,10 @@ only a complete profile-matched guest GPU and native IB inventory.
    information. If rejected, omit all such hints without losing local mapping.
    Compare an explicitly supplied allocation and observed port separately.
    Counters do not establish per-workload attribution or a bandwidth gain.
+4. The [DRANET profile observer](docs/dranet-webhook.md) is a separate opt-in
+   on the local provider. Only advertise the profile capability on a dedicated
+   Unix socket. Use the assigned NIC and the paired GPU request's actual device
+   minor, not the request order. Report unresolved or shared identities as
+   unknown. Never log claim contents, change network settings, reject a valid
+   observation because of its outcome, or assume the webhook can reschedule.
+   The existing Azure cloud provider and the NRI socket are not part of this hook.

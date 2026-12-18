@@ -9,6 +9,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
+def matches(metrics):
+    return int(next(line.split()[-1] for line in metrics.splitlines() if 'result="matched"' in line))
+
+
 def check(binary, root):
     sku = 'Standard_ND96isr_H100_v5'
     snapshot = root / 'provider' / 'topology.json'
@@ -20,6 +24,10 @@ def check(binary, root):
             dev.mkdir(parents=True)
             (dev / 'vendor').write_text(vendor)
             (dev / 'class').write_text(code)
+            if kind == 'GPUs':
+                info = root / 'proc' / bdf / 'information'
+                info.parent.mkdir(parents=True)
+                info.write_text(f'Device Minor: {i+14}\n')
             if kind == 'NICs':
                 port = dev / f'infiniband/mlx5_ib{7-i}/ports/1'
                 (port / 'counters').mkdir(parents=True)
@@ -37,11 +45,13 @@ def check(binary, root):
                    'railID': 'rail-a', 'switchID': 'leaf-01'}],
     }))
     common = [binary, '--provider-dir', snapshot.parent]
-    for flags in [['--profile', '--topology-provider'], ['--check-path', '--claim', 'exact'], []]:
+    hook = root / 'dranet' / 'dranet.sock'
+    for flags in [['--profile', '--topology-provider'], ['--check-path', '--claim', 'exact'],
+                  ['--check-path', '--dranet-webhook-dir', hook.parent], []]:
         bad = subprocess.run([*common, *flags], capture_output=True, timeout=5)
         if not bad.returncode or snapshot.parent.exists():
             raise RuntimeError('accepted conflicting or incomplete local flags')
-    server = subprocess.Popen([*common, '--topology-provider', '--sku', sku,
+    server = subprocess.Popen([*common, '--topology-provider', '--sku', sku, '--dranet-webhook-dir', hook.parent,
                                '--sysfs', root / 'sys', '--gpu-proc', root / 'proc', '--rail-file', rails])
     try:
         for _ in range(100):
@@ -62,6 +72,23 @@ def check(binary, root):
                                            'http://localhost/metrics'], text=True, timeout=5)
         if 'rail="rail-a"' not in metrics or '0000000000000004' in metrics:
             raise RuntimeError('incorrect metrics labels')
+        curl = ['curl', '-qfsS', '--noproxy', '*', '--unix-socket', hook]
+        if len(sys.argv) > 2:
+            template = subprocess.check_output([binary, '--sku', sku, '--claim', 'exact', '--groups', 'ndv5-04',
+                                                '--gpu-class', 'gpu.nvidia.com', '--nic-class', 'dranet.net',
+                                                '--dranet-profile'], timeout=5)
+            subprocess.run([sys.argv[2], hook], input=template, check=True, timeout=20)
+        before = subprocess.check_output([*curl, 'http://localhost/metrics'], text=True, timeout=5)
+        if len(sys.argv) > 2 and matches(before) != 1:
+            raise RuntimeError('DRANET client did not produce a matching observation')
+        results = [{'driver': 'gpu.nvidia.com', 'request': 'gpu-0', 'device': 'gpu-17', 'pool': 'node-a'},
+                   {'driver': 'dra.net', 'request': 'nic-0', 'device': 'pci-0104-00-00-0', 'pool': 'node-a'}]
+        request = {'device': {'pci_address': '0104:00:00.0'}, 'config': {'profile': 'agco-observe'},
+                   'claim': {'metadata': {'uid': 'synthetic'}, 'status': {'allocation': {'devices': {'results': results}}}}}
+        response = subprocess.check_output([*curl, '-d', json.dumps(request), 'http://localhost/GetProfileConfig'], timeout=5)
+        after = subprocess.check_output([*curl, 'http://localhost/metrics'], text=True, timeout=5)
+        if json.loads(response) != {} or matches(after) != matches(before) + 1:
+            raise RuntimeError('profile observation must resolve the minor without network edits')
     finally:
         server.terminate()
         try:
@@ -70,9 +97,9 @@ def check(binary, root):
             server.kill()
             server.wait()
             raise
-    if server.returncode or snapshot.exists() or sock.exists():
+    if server.returncode or snapshot.exists() or sock.exists() or hook.exists():
         raise RuntimeError('provider did not shut down cleanly')
-    print('PASS: local provider, driver path, rail, metrics, shutdown (synthetic)')
+    print('PASS: local provider, driver path, rail, DRANET profile, metrics, shutdown (synthetic)')
 
 
 if __name__ == '__main__':

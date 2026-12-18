@@ -20,8 +20,9 @@ The provider is optional and requires a source build. It is not in v0.1.0.
              report group    prefer NIC       check grant
 ```
 
-**This is a local interface, not a cluster controller.** Consumer code must
-opt in. Installing it does not change any NVIDIA or network driver, configure
+**This is a local interface, not a cluster controller.** Use the optional
+[DRANET profile webhook](dranet-webhook.md) to observe DRA allocations without
+an SDK change. Installing the provider does not change any NVIDIA or network driver, configure
 CNI, edit ResourceSlices, publish labels, inject XML or submit workloads.
 Use [Kueue placement](fabric-placement.md) for groups of nodes. A local group
 does not identify a switch or a rail.

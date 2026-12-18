@@ -145,6 +145,10 @@ DRA accounting and feasibility support. Admission does not guarantee device
 allocation or simultaneous startup. [Diagnose a waiting worker](operations.md#where-did-the-worker-stop)
 before changing the NCCL configuration.
 
+If DRANET already has an AGCO profile provider, add `--dranet-profile` to
+observe the assigned pair at preparation time. [Set up the webhook first](dranet-webhook.md).
+This flag is optional and does not change the scheduler's pairing rules.
+
 ## Reproduce the scheduler test
 
 `python3 test/verify-dra.py bin/agent` creates and deletes a **new disposable

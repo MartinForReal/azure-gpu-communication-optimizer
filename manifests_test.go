@@ -24,6 +24,40 @@ func runManifest(in string, args ...string) (string, error) {
 	return buf.String(), err
 }
 
+func TestDRANETProfileOnlyOnNICRequests(t *testing.T) {
+	args := strings.Fields("--claim exact --gpu-class gpu.nvidia.com --nic-class dranet.net --groups ndv5-04,ndv5-01")
+	plain, err := runManifest("", args...)
+	if err != nil || strings.Contains(plain, `"config"`) {
+		t.Fatalf("unexpected default: %v %s", err, plain)
+	}
+	text, err := runManifest("", append(args, "--dranet-profile")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Spec struct {
+			Spec struct {
+				Devices struct {
+					Config []struct {
+						Requests []string
+						Opaque   struct {
+							Driver     string
+							Parameters map[string]string
+						}
+					}
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatal(err)
+	}
+	cfg := got.Spec.Spec.Devices.Config
+	if len(cfg) != 1 || strings.Join(cfg[0].Requests, ",") != "nic-0,nic-1" || cfg[0].Opaque.Driver != "dra.net" || len(cfg[0].Opaque.Parameters) != 1 || cfg[0].Opaque.Parameters["profile"] != "agco-observe" {
+		t.Fatalf("unexpected DRANET configuration: %+v", cfg)
+	}
+}
+
 func TestRenderWorker(t *testing.T) {
 	args := strings.Fields("--claim exact --gpu-class gpu.nvidia.com --nic-class dranet.net --groups ndv5-04 --name demo --domain blue --worker-image registry.k8s.io/pause:3.10 --workers 2")
 	for _, extra := range []string{"", "--queue trial", "--queue trial --tier-key ib/torset", "--queue trial --tier-key ib/torset --tier-policy required"} {

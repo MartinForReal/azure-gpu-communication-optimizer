@@ -8,6 +8,7 @@ import (
 )
 
 type pciEndpoint struct {
+	GPUMinor    *int     `json:"gpuMinor,omitempty"`
 	Kind        string   `json:"kind"`
 	Group       string   `json:"localityGroup,omitempty"`
 	ProfileNUMA *int     `json:"profileNUMA,omitempty"`
@@ -62,7 +63,7 @@ func pciMapping(o options, profileOnly bool) (pciMapReport, error) {
 	for bdf, d := range n.Devices {
 		m.IncompletePorts = m.IncompletePorts || d.IncompletePorts
 		if d.Vendor == "0x10de" && strings.HasPrefix(d.Class, "0x03") {
-			attach(bdf, pciEndpoint{Kind: "gpu", NUMA: d.NUMA, UUID: d.UUID})
+			attach(bdf, pciEndpoint{Kind: "gpu", NUMA: d.NUMA, UUID: d.UUID, GPUMinor: d.GPUMinor})
 			continue
 		}
 		var ports []ibPort

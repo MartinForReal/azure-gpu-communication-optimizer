@@ -12,6 +12,8 @@ provider:
   enabled: false
   # Optional host-supplied /etc/agco/rails.json (never inferred from PCI).
   railInventory: false
+  # Observe opt-in DRANET allocations. Also configure DRANET separately.
+  dranetWebhook: false
 nriIndex: "80"
 admission:
   # Optional namespace defaulting via native policy. No webhook server is installed.
