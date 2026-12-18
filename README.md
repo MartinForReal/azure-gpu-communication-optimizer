@@ -58,6 +58,7 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Pull a released image and OCI chart from GHCR | [GitHub packages](docs/user-guide.md#github-packages) |
 | Enable namespace defaults or tune NIXL/vLLM | [Workload and inference settings](docs/user-guide.md#workload-settings) |
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
+| Prefer profile-matched nodes or measure per-port traffic | [Optional NFD and metrics](docs/node-discovery.md) (source build) |
 | Compare expected, assigned and observed paths | [Read-only diagnostics](docs/diagnostics.md) (source build) |
 | Ask Kubernetes for a matched GPU and IB adapter | [Native DRA examples](docs/dra-scheduling.md) (no agent) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |

@@ -11,6 +11,12 @@ selectors with the embedded profile. Synthetic sysfs tests distinguish a wrong
 allocation from a wrong observed port, check unavailable ports and counter
 overflow, reject malformed input and check the retired CLI flags.
 
+Run `python3 test/verify-reporting.py bin/agent` for synthetic same-NUMA
+pairs, stale or mismatched rail inputs, cached IB metrics and NFD publication
+and cleanup. A separate offline NFD v0.20.1 worker (`-oneshot -no-publish`)
+read six generated labels and ignored an expired file. This did not test
+NFD master reconciliation, physical rails or production host mounts.
+
 ## Scheduler validation
 
 Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.
@@ -20,10 +26,11 @@ using a private kubeconfig. It installs neither AGCO nor real device drivers.
 On kind (Kubernetes v1.37.0 node image, `DRADerivedAttributes` enabled), the
 real controller created claims from the [native templates](docs/dra-scheduling.md).
 The scheduler saw synthetic GPU and RDMA devices with distinct guest PCI roots.
-For group 05, the test kept the same two candidate devices in all three trials:
+For group 05, the test kept the same two candidate devices in all four trials:
 
 ```text
 Guest PCI root equality        -> Pending: pci0009:00 differs from pci0105:00
+Claim annotation only          -> Pending despite annotation reaching the claim
 Override + guest root selector -> Pending: selector still saw pci0105:00
 Override without that selector -> GPU 05 + NIC 05; both roots unchanged in slices
 ```

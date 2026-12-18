@@ -47,7 +47,8 @@ Before installation, confirm these requirements with the node-image owner:
   plugins. Do not edit a managed node's runtime settings as an installation step.
 - Approval for this trusted root process and the chart's host mounts. The
   socket can affect other workloads, even though its directory is mounted
-  read-only. Only the state directory should be writable. Reserve the target
+  read-only. By default, only the state directory should be writable. Optional
+  [NFD reporting](node-discovery.md) adds a writable host directory. Reserve the target
   topology path; the agent cannot see files baked into a container image.
 
 ### Inspect GPU and IB device identity

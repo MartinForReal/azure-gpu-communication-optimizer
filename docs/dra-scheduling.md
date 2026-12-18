@@ -83,6 +83,41 @@ Inter-node fabric eligibility is a separate check: where available, a shared
 `azure.dra.net/interconnectSubgroupId` selector can restrict the NICs of all
 workers to a chosen [IB fabric](https://github.com/kubernetes-sigs/dranet/tree/main/examples/azure_aks_examples).
 
+## Where can I add data?
+
+```text
+NFD label             -> Pod affinity (which nodes?)
+ResourceSlice field   -> selector (which NIC?)
+Request-derived value -> constraint (which pair?)
+Annotation            -> no effect unless a controller or policy reads it
+```
+
+For each request in `ResourceClaimTemplate.spec.spec.devices.requests`, add
+`exactly.derivedAttributes` with a `name` and a CEL `expression` as in the
+[complete example](../examples/ndv5-derived.json). Use the same name for both
+requests and reference it from `constraints`. For a direct ResourceClaim drop
+one `spec` level. A claim annotation in template `spec.metadata.annotations`
+propagates to the claim but does not enter `device.attributes`. A deployment
+renderer can select a reviewed template from an opt-in profile; do not trust
+Pod-provided PCI or rail IDs. NFD labels also do not become device attributes.
+
+**Driver authors:** add typed attributes *before* publication. DRANET's
+[inventory](https://github.com/kubernetes-sigs/dranet/blob/fd7988b64bd22b4cfa1634cbd693fe6f248e0836/pkg/inventory/db.go#L659-L701)
+passes the guest PCI address to the cloud provider. An upstream
+[Azure provider](https://github.com/kubernetes-sigs/dranet/blob/fd7988b64bd22b4cfa1634cbd693fe6f248e0836/pkg/cloudprovider/azure/azure.go#L125-L162)
+change could look up a verified port mapping **before** the empty-MAC return.
+Keep the original NIC address and GPU `pciBusID`. Add a distinct provider key;
+omit it if stale or ambiguous. A NIC-only attribute can filter NICs; a join
+also needs a matching GPU value, native or derived. The
+[AWS provider](https://github.com/kubernetes-sigs/dranet/blob/fd7988b64bd22b4cfa1634cbd693fe6f248e0836/pkg/cloudprovider/aws/aws.go#L83-L102)
+already uses PCI identity for Neuron/EFA-specific groups. A preparation-time
+profile hook is too late. Do not patch driver-owned slices or assume a managed
+service allows replacing its cloud provider.
+
+For a shared wiring layout, [NFD](node-discovery.md) can help choose nodes;
+select the same trusted PCI subset on every worker if physical rail alignment
+is required. The local profile alone cannot establish that correspondence.
+
 ## Override a misleading PCI root constraint
 
 **Replace the comparison, not the device identity.** If you own the rule,

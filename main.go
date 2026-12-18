@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,6 +22,9 @@ import (
 var version, revision = "dev", "unknown"
 
 type options struct {
+	railInventory                        string
+	ibMetrics                            bool
+	nfdDir                               string
 	sku, sys, proc, state, socket, index string
 	dialIMDS                             dialFunc
 }
@@ -46,6 +50,11 @@ func (o options) prepare(ctx context.Context) (*snapshot, error) {
 }
 
 func refresh(ctx context.Context, o options, p *injector) {
+	defer func() {
+		if err := writeFeatures(o.nfdDir, ""); err != nil {
+			log.Printf("NFD cleanup: %v", err)
+		}
+	}()
 	last := ""
 	for ctx.Err() == nil {
 		s, err := o.prepare(ctx)
@@ -57,6 +66,9 @@ func refresh(ctx context.Context, o options, p *injector) {
 			state = "ready: " + s.File
 		}
 		p.current.Store(s)
+		if o.nfdDir != "" || o.ibMetrics {
+			p.report(o, s)
+		}
 		if state != last {
 			log.Print(state)
 			last = state
@@ -105,6 +117,9 @@ func (p *injector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/metrics":
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		fmt.Fprintf(w, "gpu_topology_adjustments_total %d\ngpu_topology_skips_total %d\ngpu_topology_inference_adjustments_total %d\n", p.requested.Load(), p.skipped.Load(), p.tuned.Load())
+		if data := p.portMetrics.Load(); data != nil {
+			fmt.Fprint(w, *data)
+		}
 	default:
 		http.NotFound(w, r)
 	}
@@ -129,7 +144,19 @@ func main() {
 	showVersion := flag.Bool("version", false, "print build version and revision, then exit")
 	pciMap := flag.Bool("pci-map", false, "map guest GPU and IB PCI addresses to SKU groups; add --profile for the offline reference")
 	checkPath := flag.Bool("check-path", false, "compare an assigned GPU and NIC with the guest inventory and optional observed port on stdin")
+	flag.StringVar(&o.nfdDir, "nfd-dir", "", "optional existing NFD features.d directory; daemon only")
+	flag.BoolVar(&o.ibMetrics, "ib-metrics", false, "export cached InfiniBand port counters and link gauges")
+	flag.StringVar(&o.railInventory, "rail-inventory", "", "operator-owned per-host NDv5 port mapping JSON (NFD or --pci-map)")
 	flag.Parse()
+	if o.railInventory != "" && (!filepath.IsAbs(o.railInventory) || *show || *plan || *checkPath || *showVersion || (!*pciMap && o.nfdDir == "")) {
+		log.Fatal("--rail-inventory needs an absolute path and either --nfd-dir or live --pci-map")
+	}
+	if o.ibMetrics && (*show || *plan || *pciMap || *checkPath || *showVersion) {
+		log.Fatal("--ib-metrics requires daemon mode")
+	}
+	if o.nfdDir != "" && (!filepath.IsAbs(o.nfdDir) || filepath.Clean(o.nfdDir) == "/" || *show || *plan || *pciMap || *checkPath || *showVersion) {
+		log.Fatal("--nfd-dir needs an absolute directory in daemon mode")
+	}
 	if flag.NArg() != 0 {
 		log.Fatal("unexpected positional arguments")
 	}
@@ -201,7 +228,9 @@ func main() {
 		}
 		return
 	}
-	go refresh(ctx, o, p)
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); refresh(ctx, o, p) }()
+	defer func() { cancel(); <-stopped }()
 	srv := &http.Server{Addr: *listen, Handler: p, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

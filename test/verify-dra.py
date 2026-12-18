@@ -58,6 +58,8 @@ def check(kubectl, node):
                     continue
                 claim = json.loads(kubectl("get", "resourceclaim", ref["resourceClaimName"], "-o", "json"))
                 spec = claim["spec"]["devices"]
+                if mode == "annotated" and claim["metadata"].get("annotations", {}).get(ROOT) != "ndv5-05":
+                    raise RuntimeError("template annotation did not reach the claim")
                 if mode == "derived" and (not all(r["exactly"].get("derivedAttributes") for r in spec["requests"])
                                           or spec["constraints"][0]["matchAttribute"] != "derived/localityGroup"):
                     raise RuntimeError("apiserver dropped the derived pairing rule")
@@ -96,6 +98,9 @@ def check(kubectl, node):
         if template["metadata"]["name"] != "ndv5-shadow":
             raise RuntimeError("expected a new template name")
         template["metadata"]["name"] = "ndv5-" + name
+        if name == "annotated":
+            # Negative control: a claim annotation is metadata, not a device attribute.
+            template["spec"]["metadata"] = {"annotations": {ROOT: "ndv5-05"}}
         devices = template["spec"]["spec"]["devices"]
         if devices["constraints"][0]["matchAttribute"] != ROOT:
             raise RuntimeError("override did not target PCI root equality")
@@ -114,9 +119,11 @@ def check(kubectl, node):
         create(template)
 
     root_template("guest", shadow=False)
+    root_template("annotated", shadow=False)
     root_template("filtered", shadow=True, filter_root=True)
     root_template("shadow", shadow=True)
     verify("guest", "guest")
+    verify("annotated", "annotated")
     verify("filtered", "filtered")
     verify("shadow", "shadow", "05")
     for driver, device, expected in (("gpu.nvidia.com", "gpu-05", "pci0009:00"), ("dra.net", "nic-05", "pci0105:00")):

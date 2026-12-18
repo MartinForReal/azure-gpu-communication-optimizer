@@ -19,6 +19,7 @@ const (
 )
 
 type injector struct {
+	portMetrics               atomic.Pointer[string]
 	current                   atomic.Pointer[snapshot]
 	mode                      string
 	autoInject                bool

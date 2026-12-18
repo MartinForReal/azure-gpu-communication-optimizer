@@ -52,7 +52,9 @@ jobs:
           ./agco-linux-amd64 --profile --sku Standard_ND96isr_H100_v5 | jq -e '.Family == "ndv5" and (.Pairs | length == 8)'
 
       - name: Check one-shot GPU and IB diagnostics with synthetic sysfs
-        run: python3 test/verify-diagnostics.py bin/release/v0.0.0-ci/agco-linux-amd64
+        run: |
+          python3 test/verify-diagnostics.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 test/verify-reporting.py bin/release/v0.0.0-ci/agco-linux-amd64
 
   chart:
     name: Helm configuration and policy validation

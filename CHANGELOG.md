@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [Optional NFD inventory, trusted NDv5 rail hints and per-port metrics](docs/node-discovery.md).
+  All disabled by default. No new controller or automatic NCCL tuning.
+
 - [Check a GPU and IB path](docs/diagnostics.md) directly on the node with
   `--pci-map` and `--check-path`. No background service is required.
 - [Native DRA examples](docs/dra-scheduling.md) demonstrate one matched pair

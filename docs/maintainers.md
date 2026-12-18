@@ -25,7 +25,7 @@ for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
 
 ### Check the agent and examples separately
 
-1. Run [local diagnostics](../VALIDATION.md#local-diagnostics) with the built binary.
+1. Run [local diagnostics](../VALIDATION.md#local-diagnostics) and `python3 test/verify-reporting.py bin/agent` with the built binary.
 2. [Chart verification](../test/verify-chart.sh) checks the exact template
    with a server-side dry run. This tests API acceptance only.
 3. For example changes, run the separate [scheduler test](../VALIDATION.md#scheduler-validation).

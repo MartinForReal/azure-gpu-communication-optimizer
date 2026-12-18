@@ -45,6 +45,9 @@ The agent readiness probe does not check which port NCCL used.
 
 | Helm value | Binary equivalent | Default / effect |
 | --- | --- | --- |
+| `nfd.enabled` | `--nfd-dir` | Off. Adds a writable host features directory. See [node discovery](node-discovery.md). |
+| `nfd.railInventory` | `--rail-inventory` | Off. Requires NFD and a read-only per-host inventory mount. |
+| `ibMetrics` | `--ib-metrics` | Off. Adds per-port counters and link gauges, not per-Pod attribution. |
 | `image` | — | Required from source; releases pin a digest. |
 | `imagePullSecrets` | — | `[]`; list of `{name: ...}` references in the agent namespace. |
 | `sku` | `--sku` | Empty uses IMDS. Binary also accepts `AZURE_VM_SKU` when the flag is omitted. A chart override also restricts placement. |

@@ -87,7 +87,8 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
    [use native DRA](docs/dra-scheduling.md). The workload owns the template;
    Kubernetes owns claim generation and allocation. Drivers own inventory and
    device preparation. No AGCO admission hook for claims, driver SDK, node
-   label publisher, queue configuration or second topology daemon.
+   API writes, queue configuration or second topology daemon. The optional
+   [NFD feature file](docs/node-discovery.md) advertises node inventory only.
 2. Validate the reference against real driver attributes, then compare the
    allocation with the observed port on the same host. Verify alpha feature
    availability separately. Keep classic device plugin support at runtime.

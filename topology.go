@@ -142,7 +142,8 @@ func (o options) discover(ctx context.Context) (string, error) {
 
 type port struct{ PCI, Name, Device, DevID string }
 type snapshot struct {
-	File string
+	model *topology
+	File  string
 	// Keys are NVIDIA device minors, not CUDA ordinals.
 	GPUs  map[int64]string
 	Local map[string]port
@@ -179,7 +180,7 @@ func activePort(base, bdf string) (port, bool) {
 }
 
 func inventory(t *topology, sys, proc string) (*snapshot, error) {
-	s := &snapshot{GPUs: map[int64]string{}, Local: map[string]port{}}
+	s := &snapshot{model: t, GPUs: map[int64]string{}, Local: map[string]port{}}
 	root := filepath.Join(sys, "bus/pci/devices")
 	for _, bdf := range t.GPUs {
 		base := filepath.Join(root, bdf)

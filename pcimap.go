@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 )
 
 type pciEndpoint struct {
@@ -20,6 +21,10 @@ type pciEndpoint struct {
 }
 
 type pciMapReport struct {
+	ProfileMatched  bool       `json:"profileMatched"`
+	RailProfile     string     `json:"railProfile,omitempty"`
+	Fabric          string     `json:"fabric,omitempty"`
+	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
 	pairs           map[string]string
 	SKU             string                 `json:"sku"`
 	Source          string                 `json:"source"`
@@ -77,6 +82,11 @@ func pciMapping(o options, profileOnly bool) (pciMapReport, error) {
 		if len(ports) > 0 {
 			attach(bdf, pciEndpoint{Kind: "ib", NUMA: d.NUMA, Ports: ports, Verbs: d.Verbs})
 		}
+	}
+	m.ProfileMatched = m.complete(t)
+	if o.railInventory != "" {
+		err = m.attachRails(o.railInventory, t, time.Now())
+		return m, err
 	}
 	return m, nil
 }

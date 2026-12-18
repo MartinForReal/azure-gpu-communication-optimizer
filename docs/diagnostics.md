@@ -12,6 +12,41 @@ Driver:                  assigned NIC 0104 -> mlx5_ib3:1
 NCCL log:                                 observed mlx5_ib3:1
 ```
 
+## Why correct PCI addresses can still give a poor NCCL path
+
+```text
+NDv5 guest NUMA 0: GPU 0008 and NICs 0101, 0102, 0103, 0104 all qualify
+Azure XML group 04: GPU 0008 ---- synthetic grouping ---- NIC 0104
+```
+
+The guest addresses identify endpoints. The guest CPU/memory domain need not
+be wrong: it is simply too coarse to distinguish these four NICs. Never
+publish the synthetic `ffff:ff:04.0` bridge as a real PCI root. A topology dump
+after XML injection shows NCCL's model, not independent evidence of host wiring.
+
+In the [two-node H200 trial](hardware-validation-ndv5-h200.md), the no-XML
+baseline classified same-NUMA paths as PHB (via a host bridge). In NCCL
+2.30.4 the [GDR check](https://github.com/NVIDIA/nccl/blob/v2.30.4-1/src/graph/paths.cc#L480-L504)
+compares modeled path distance to a cutoff, in addition to checking capabilities.
+A PHB path can fail even with an active IB connection. The same test with XML
+reported 512/512 GDRDMA channels instead of zero. This does not diagnose a
+scheduler failure or promise the same gain from changing affinity.
+
+**Several ports are not necessarily several independent rails.** The built-in
+[IB transport](https://github.com/NVIDIA/nccl/blob/v2.30.4-1/src/transport/net_ib/init.cc#L280-L330)
+enumerates eligible verbs devices and ports. NCCL builds a graph, then picks
+[network endpoints per channel](https://github.com/NVIDIA/nccl/blob/v2.30.4-1/src/graph/search.cc#L1334-L1350).
+In that version the [non-crossing check](https://github.com/NVIDIA/nccl/blob/v2.30.4-1/src/graph/search.cc#L563-L575)
+uses local adapter/port identity in the ordinary case, not a switch map.
+Newer [NCCL 2.32 rail and plane syntax](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2323/user-guide/docs/env.html#nccl-ib-hca)
+is version-specific. Do not infer rail IDs from adapter suffixes.
+
+AGCO delivers the XML, not a global tuning preset. Start with default
+`NCCL_CROSS_NIC=2`, compare `0` on symmetric nodes and test exact HCA lists
+only with confirmed allocations. Never force a higher GDR threshold to hide a
+bad graph. Keep QP count, affinity and PCI relaxed ordering separate experiments.
+Use [port metrics and optional node preferences](node-discovery.md) to verify.
+
 ## 1. Identify the devices
 
 Use a [Linux source build](../README.md#build-and-inspect), not v0.1.0.

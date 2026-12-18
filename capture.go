@@ -24,6 +24,7 @@ type pciObservation struct {
 }
 
 type ibPort struct {
+	Rail    string   `json:"rail,omitempty"`
 	TxBytes *uint64  `json:"txBytes,omitempty"`
 	RxBytes *uint64  `json:"rxBytes,omitempty"`
 	Adapter string   `json:"adapter"`
