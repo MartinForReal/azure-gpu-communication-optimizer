@@ -23,6 +23,18 @@ It never pushes to GHCR. The Markdown check validates
 local file targets, not remote URLs or anchors. See [validation](../VALIDATION.md)
 for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
 
+### Placement checks
+
+1. [Build from source](../README.md#build-and-inspect) and run the
+   [offline example](dra-scheduling.md#try-two-workers-offline) with `jq`.
+   Keep the fixture synthetic. Check the exact selectors, suspended two-worker
+   Job and placement levels together when profile or flag defaults change.
+2. [Chart verification](../test/verify-chart.sh) includes server-side dry runs
+   for exact and driver-attribute requests. This checks API acceptance only.
+3. For allocation changes, run the separate [scheduler test](../VALIDATION.md#scheduler-validation).
+   Preserve the busy-NIC negative control. Do not report the synthetic
+   allocation as a successful Pod start or a hardware benchmark.
+
 ## Maintenance
 
 The [project site](https://martinforreal.github.io/azure-gpu-communication-optimizer/)

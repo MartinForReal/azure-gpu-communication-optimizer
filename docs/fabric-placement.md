@@ -1,8 +1,18 @@
 # Offline fabric placement for Kueue
 
-`agco --placement` (source build only) reads a node snapshot and prints a JSON `v1/List`
+`bin/agent --placement` (source build only) reads a node snapshot and prints a JSON `v1/List`
 with two cluster-scoped `kueue.x-k8s.io/v1beta2` objects. It never contacts
 the cluster, discovers switches, writes labels or creates queues.
+
+Start with the [two-worker example](dra-scheduling.md#try-two-workers-offline).
+The example connects the objects like this after an operator configures the queues:
+
+```text
+Job train → LocalQueue fabric-test → ClusterQueue (operator supplies quota)
+                                          ↓
+                                 ResourceFlavor blue-trial → Topology blue-trial
+                                 Linux + SKU + blue          domain → tier → host
+```
 
 ## Choose existing labels
 
@@ -11,14 +21,15 @@ must already identify a verified group; `--domain` selects **one exact value**.
 Override `--domain-key` if the trusted publisher uses a different key. A raw
 switch label is a locality hint, not proof of connectivity.
 
-For a saved `kubectl get nodes -o json` result (`v1/List`) or API `v1/NodeList`,
-use a complete snapshot up to 64 MiB. This example uses synthetic values and
-an existing Node Feature Discovery (NFD) label:
+For a real trial, replace the [synthetic input](../examples/fabric-nodes.json)
+with a complete `v1/List` or `v1/NodeList` up to 64 MiB. With permission to
+list nodes, set `CTX` to the validation context. Keep live inventory outside
+the repository. This example assumes an existing Node Feature Discovery (NFD) label:
 
 ```sh
-agco --placement --sku Standard_ND96isr_H100_v5 --name blue-trial --domain blue \
-  --tier-key feature.node.kubernetes.io/ib-switch-group \
-  < nodes.json > placement.json
+kubectl --context "${CTX:?set validation context}" get nodes -o json |
+  bin/agent --placement --sku Standard_ND96isr_H100_v5 --name blue-trial --domain blue \
+    --tier-key feature.node.kubernetes.io/ib-switch-group
 ```
 
 The NFD key is an example of a site-defined label, not a built-in feature.

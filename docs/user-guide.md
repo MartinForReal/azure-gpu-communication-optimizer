@@ -2,13 +2,13 @@
 
 This guide is for cluster operators and model owners using Azure NDv4/NDv5
 Linux GPU VMs. AGCO supplies Azure's description of which GPU and InfiniBand
-adapter share a PCIe path. It does **not** enable RDMA, change scheduling, or
+adapter share a PCIe path. The runtime agent does **not** enable RDMA, change scheduling, or
 allocate a network device. A successful adjustment is not a bandwidth result.
 
-To influence allocation **before** container creation, a source build can
-render [DRA claims and example workers](dra-scheduling.md) and
-[Kueue placement objects](fabric-placement.md). Kubernetes consumes these
-only if the operator submits them. This is not part of the v0.1.0 chart.
+**Need a different GPU or adapter?** Try the [offline two-worker example](dra-scheduling.md#try-two-workers-offline).
+It uses a source build to render Dynamic Resource Allocation (DRA) claims and
+[Kueue placement objects](fabric-placement.md). Only an operator submission
+can put these requests into effect. This is not part of the v0.1.0 chart.
 
 **Does performance change when you move a worker to another node?** Keep the
 XML and GPU assignments fixed. Compare the same transfer with different peers

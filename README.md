@@ -10,6 +10,18 @@ No NVIDIA CDI files, GPU Operator settings or training images are edited.
 **Community project, not a managed AKS feature.** See the [spec](SPEC.md),
 [validation record](VALIDATION.md) and [benchmark procedure](docs/aks-infiniband-pilot.md).
 
+**Which decision do you need to change?**
+
+```text
+Placement manifests (source build only)           Runtime agent (v0.1.0)
+Kueue admission → Kubernetes scheduler → drivers → containerd NRI → NCCL
+Which domain?     Which host and pair?   Prepare   Mount XML       Choose paths
+```
+
+Try the [two-worker walkthrough](docs/dra-scheduling.md#try-two-workers-offline)
+without a GPU or cluster. To use the released agent with devices your cluster
+already assigns, go to the [installation guide](docs/user-guide.md).
+
 ## Hardware results: 16 H200 GPUs over InfiniBand
 
 [Kevin Cho (@chokevin)](https://github.com/chokevin) ran the first hardware
@@ -44,7 +56,7 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
 | Map GPU and IB PCI addresses without peer tests | [Read-only PCI map](docs/topology-information-provider.md#map-one-node) (source build) |
 | Request matched GPU and IB devices | [DRA claims and worker Jobs](docs/dra-scheduling.md) (source build) |
-| Keep workers in one IB domain | [Kueue placement](docs/fabric-placement.md) · [Optional Topograph / NFD hint](integrations/nfd/README.md) |
+| Keep workers in one IB domain | [Kueue placement](docs/fabric-placement.md) · [Optional Topograph / NFD hint](integrations/nfd/README.md) (source build) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
 | Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
 
@@ -59,8 +71,10 @@ workflow result before assuming that a chart exists for a binary release.
 
 ## Build and inspect
 
-Use Go 1.25+ and a Linux target. The catalog is embedded at build time; no
-templates are downloaded by the agent. On a Linux development machine:
+For the unreleased commands, use the source revision that contains this guide,
+not the v0.1.0 binary or chart. Use Go 1.25+ and a Linux target.
+The agent uses an embedded catalog and does not download templates.
+On a Linux development machine:
 
 ```sh
 CGO_ENABLED=0 go build -mod=readonly -trimpath -o bin/agent .

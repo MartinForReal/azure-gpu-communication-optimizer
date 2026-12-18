@@ -1,19 +1,70 @@
 # Allocate a GPU and its InfiniBand adapter together
 
-**Source build only.** AGCO prints Kubernetes JSON. It does not submit jobs,
-reserve devices, patch ResourceSlices or install a scheduler. No peer tests
-or vNUMA matching are necessary for local PCI placement.
+**Use Dynamic Resource Allocation (DRA) when each worker needs a specific
+GPU and InfiniBand (IB) adapter.** Use Kueue separately to group workers
+across nodes. If the devices are already assigned and only the NCCL path
+is wrong, start with the [runtime guide](user-guide.md) instead.
+
+## Try two workers offline
+
+**Source build only, not v0.1.0.** Start in the repository root with
+[bin/agent built from this revision](../README.md#build-and-inspect) and `jq`.
+No GPU, cluster credentials, peer tests or NRI installation are needed.
+These commands print JSON. They do not submit a Job or reserve anything.
 
 ```text
-NDv5 profile: GPU 0008 + NIC 0104 → ndv5-04
-       ├─ exact       → require this pair
-       ├─ attribute   → match a group published by both drivers
-       └─ derived     → calculate groups in the claim (alpha)
-                             │
-  Linux + SKU + domain ──→ scheduler → allocated claim per Pod
-                             │
-                     drivers prepare devices → NCCL chooses paths
+                  IB domain: blue (required)
+                switch group: leaf-01 (preferred)
+           ┌───────────────┐       ┌───────────────┐
+           │ worker-a      │       │ worker-b      │
+           │ GPU 0008      │       │ GPU 0008      │
+           │   ↕ ndv5-04   │       │   ↕ ndv5-04   │
+           │ NIC 0104      ├── IB ─┤ NIC 0104      │
+           └───────────────┘       └───────────────┘
+            one local claim         another local claim
 ```
+
+**1. Find the local pair.** The diagram abbreviates each PCI address. Keep
+the full address, including its domain, when comparing it with a driver.
+
+```sh
+bin/agent --profile --pci-map --sku Standard_ND96isr_H100_v5 |
+  jq -r '.devices | to_entries[] | select(.value.localityGroup == "ndv5-04") | "\(.value.kind) \(.key)"'
+```
+
+Expect `gpu 0008:00:00.0` and `ib 0104:00:00.0`. The Azure XML groups these
+endpoints under one bridge. The same addresses on a second VM describe
+**different devices**. The group is not a switch ID or a guest NUMA number.
+
+**2. Request that pair on each host.** The claim reads the same embedded SKU
+profile, not the previous command's output. The class names are examples.
+
+```sh
+bin/agent --sku Standard_ND96isr_H100_v5 --claim exact --groups ndv5-04 \
+  --gpu-class gpu.nvidia.com --nic-class dranet.net --name train \
+  --worker-image registry.k8s.io/pause:3.10 --workers 2 --domain blue \
+  --queue fabric-test --tier-key feature.node.kubernetes.io/ib-switch-group |
+  jq '.items[0].spec.spec.devices.requests[].exactly.selectors[].cel.expression,
+      (.items[1].spec | {parallelism, suspend, nodes: .template.spec.nodeSelector})'
+```
+
+Look for both PCI addresses in the template selectors and a suspended Job
+with two workers in `blue`. Each Pod gets its own claim from one template.
+The pause image does not run NCCL. Omit the pipe and `jq` to see the full JSON.
+
+**3. Inspect the placement policy.** Use the [synthetic two-node snapshot](../examples/fabric-nodes.json),
+not a device map. Both nodes have the same switch hint.
+
+```sh
+bin/agent --placement --sku Standard_ND96isr_H100_v5 --domain blue \
+  --tier-key feature.node.kubernetes.io/ib-switch-group --name blue-trial \
+  < examples/fabric-nodes.json | jq '.items[] | {kind, name: .metadata.name, spec}'
+```
+
+The `Topology` orders domain → switch group → hostname. The `ResourceFlavor`
+selects Linux, the SKU and `blue`. Neither object creates a queue or binds a
+worker. [Connect the flavor to the queue](fabric-placement.md#use-an-opt-in-queue)
+before a trial. To skip Kueue, start with the single-worker example below.
 
 ## Start with one pair
 
@@ -84,18 +135,13 @@ Use the same domain and tier as the [Kueue flavor](fabric-placement.md).
 within that domain. `required` waits for an authoritative tier. The
 [optional NFD hint](../integrations/nfd/README.md) is for preference only.
 
-```sh
-bin/agent --sku Standard_ND96isr_H100_v5 --claim exact --groups ndv5-04 \
-  --gpu-class gpu.nvidia.com --nic-class dranet.net --name train \
-  --worker-image registry.k8s.io/pause:3.10 --workers 2 --domain blue \
-  --queue fabric-test --tier-key feature.node.kubernetes.io/ib-switch-group
-```
-
-`--queue` labels and suspends the Job for an existing LocalQueue. Without a
+In the [two-worker example](#try-two-workers-offline), `--queue` labels
+and suspends the Job for an existing LocalQueue. Without a
 queue, applying a Job can start it immediately. Concurrent workers use separate
 hosts via required Pod anti-affinity. This is not an MPI launcher. Check Kueue
 DRA accounting and feasibility support. Admission does not guarantee device
-allocation or simultaneous startup.
+allocation or simultaneous startup. [Diagnose a waiting worker](operations.md#where-did-the-worker-stop)
+before changing the NCCL configuration.
 
 ## Reproduce the scheduler test
 
