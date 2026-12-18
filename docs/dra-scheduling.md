@@ -83,6 +83,55 @@ Inter-node fabric eligibility is a separate check: where available, a shared
 `azure.dra.net/interconnectSubgroupId` selector can restrict the NICs of all
 workers to a chosen [IB fabric](https://github.com/kubernetes-sigs/dranet/tree/main/examples/azure_aks_examples).
 
+## Override a misleading PCI root constraint
+
+**Replace the comparison, not the device identity.** If you own the rule,
+replace the old `matchAttribute: resource.kubernetes.io/pcieRoot` with
+`derived/localityGroup` and use both mappings above. Do not keep both equality
+constraints: the original would still block the pair.
+
+If the existing constraint must keep its name, **shadow** that key: give
+both requests a derived attribute named `resource.kubernetes.io/pcieRoot`.
+Kubernetes uses the calculated value for that request's constraints, without
+changing the driver's published value. For example, in the synthetic test:
+
+```text
+                    guest root       constraint sees
+GPU 0009:00:00.0    pci0009:00   ->   ndv5-05  ┐
+                                              ├── match
+NIC 0105:00:00.0    pci0105:00   ->   ndv5-05  ┘
+```
+
+Preview this variant locally. The [patch](../examples/ndv5-pcie-root.patch.json)
+only targets this repository's derived example, not arbitrary user manifests:
+
+```sh
+kubectl patch --local -f examples/ndv5-derived.json --type=json \
+  --patch-file examples/ndv5-pcie-root.patch.json -o yaml
+```
+
+This prints a **new template**, `ndv5-shadow`; it submits nothing. In your
+own template source, keep the real device classes, RDMA requirements, SKU
+restriction and driver configuration. Change only the locality rule. Verify
+both derived fields survive a server dry run and test the scheduler before
+use. If the gate is off and fields are dropped, matching the original key
+could silently revert to guest roots. Use the exact example instead.
+
+- **A selector rejects the device:** DeviceClass and request selectors see
+  original attributes. Correct that specific topology filter in the workload
+  or select an appropriate administrator-approved class. Shadowing cannot
+  undo an earlier rejection or bypass eligibility checks.
+- **The template already exists:** its spec is immutable. Deploy a versioned
+  replacement in the same namespace and switch `resourceClaimTemplateName`
+  for new Pods. Do not add another claim or edit an allocated one. Roll back
+  by switching the reference back for replacement Pods.
+- **The grant is right but traffic is wrong:** leave DRA alone. Check the
+  [observed transport and port](diagnostics.md); a derived key does not change
+  guest PCI paths, vNUMA or the topology that NCCL reads.
+
+See the [Kubernetes 1.37 API definitions](https://github.com/kubernetes/kubernetes/blob/v1.37.0/staging/src/k8s.io/api/resource/v1/types.go)
+and the [scheduler controls](../VALIDATION.md#scheduler-validation).
+
 ## Use a template with your workload
 
 1. Inspect `kubectl get deviceclasses` and `kubectl get resourceslices -o yaml`

@@ -12,19 +12,21 @@ from pathlib import Path
 
 IMAGE = "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 SKU = "Standard_ND96isr_H100_v5"
+ROOT = "resource.kubernetes.io/pcieRoot"
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 def fixtures(node):
-    # No common topology attribute. Only groups 04 and 01 can form pairs.
+    # Conflicting guest PCI roots for each local pair; never match them by accident.
     for kind, driver, key, addresses in (
-        ("gpu", "gpu.nvidia.com", "resource.kubernetes.io/pciBusID", {4: "0008", 1: "0001", 2: "0002"}),
-        ("nic", "dra.net", "dra.net/pciAddress", {1: "0101", 4: "0104", 3: "0103"}),
+        ("gpu", "gpu.nvidia.com", "resource.kubernetes.io/pciBusID", {5: "0009", 4: "0008", 1: "0001", 2: "0002"}),
+        ("nic", "dra.net", "dra.net/pciAddress", {1: "0101", 4: "0104", 5: "0105", 3: "0103"}),
     ):
         yield {"apiVersion": "resource.k8s.io/v1", "kind": "DeviceClass",
                "metadata": {"name": "dranet.net" if kind == "nic" else driver},
                "spec": {"selectors": [{"cel": {"expression": f'device.driver == "{driver}"'}}]}}
-        devices = [{"name": f"{kind}-{i:02}", "attributes": {key: {"string": addr + ":00:00.0"}}}
+        devices = [{"name": f"{kind}-{i:02}", "attributes": {key: {"string": addr + ":00:00.0"},
+                    ROOT: {"string": "pci" + addr + ":00"}}}
                    for i, addr in addresses.items()]
         if kind == "nic":
             for dev in devices:
@@ -59,6 +61,9 @@ def check(kubectl, node):
                 if mode == "derived" and (not all(r["exactly"].get("derivedAttributes") for r in spec["requests"])
                                           or spec["constraints"][0]["matchAttribute"] != "derived/localityGroup"):
                     raise RuntimeError("apiserver dropped the derived pairing rule")
+                if mode == "shadow" and not all(r["exactly"]["derivedAttributes"][0]["name"] == ROOT
+                                                for r in spec["requests"]):
+                    raise RuntimeError("missing PCI root override")
                 grant = claim.get("status", {}).get("allocation")
                 bound = pod["spec"].get("nodeName")
                 if not group:
@@ -83,6 +88,41 @@ def check(kubectl, node):
         create(obj)
     for mode in ("exact", "derived"):
         create(json.loads((EXAMPLES / f"ndv5-{mode}.json").read_text()))
+
+    def root_template(name, shadow, filter_root=False):
+        template = json.loads(kubectl("patch", "--local", "-f", str(EXAMPLES / "ndv5-derived.json"),
+                                      "--type=json", "--patch-file", str(EXAMPLES / "ndv5-pcie-root.patch.json"),
+                                      "-o", "json"))
+        if template["metadata"]["name"] != "ndv5-shadow":
+            raise RuntimeError("expected a new template name")
+        template["metadata"]["name"] = "ndv5-" + name
+        devices = template["spec"]["spec"]["devices"]
+        if devices["constraints"][0]["matchAttribute"] != ROOT:
+            raise RuntimeError("override did not target PCI root equality")
+        for request in devices["requests"]:
+            rule = request["exactly"]
+            if not shadow:
+                del rule["derivedAttributes"]
+            # Restrict this comparison to the same two candidates in each trial.
+            domain, key, bdf = ("resource.kubernetes.io", "pciBusID", "0009") if request["name"] == "gpu" else (
+                "dra.net", "pciAddress", "0105")
+            rule["selectors"].append({"cel": {"expression":
+                f'device.attributes["{domain}"]["{key}"] == "{bdf}:00:00.0"'}})
+            if filter_root and request["name"] == "nic":
+                rule["selectors"].append({"cel": {"expression":
+                    'device.attributes["resource.kubernetes.io"]["pcieRoot"] == "pci0009:00"'}})
+        create(template)
+
+    root_template("guest", shadow=False)
+    root_template("filtered", shadow=True, filter_root=True)
+    root_template("shadow", shadow=True)
+    verify("guest", "guest")
+    verify("filtered", "filtered")
+    verify("shadow", "shadow", "05")
+    for driver, device, expected in (("gpu.nvidia.com", "gpu-05", "pci0009:00"), ("dra.net", "nic-05", "pci0105:00")):
+        inventory = json.loads(kubectl("get", "resourceslice", driver, "-o", "json"))["spec"]["devices"]
+        if next(d for d in inventory if d["name"] == device)["attributes"][ROOT]["string"] != expected:
+            raise RuntimeError("driver inventory changed")
     verify("fixed", "exact", "04")
     verify("busy", "exact")  # 01 is still free, but 04 was requested.
     verify("flexible", "derived", "01")

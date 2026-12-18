@@ -18,8 +18,18 @@ The [harness](test/verify-dra.py) creates and deletes a disposable cluster
 using a private kubeconfig. It installs neither AGCO nor real device drivers.
 
 On kind (Kubernetes v1.37.0 node image, `DRADerivedAttributes` enabled), the
-real controller created claims from both [native templates](docs/dra-scheduling.md).
-The scheduler saw synthetic devices with PCI attributes but no shared group:
+real controller created claims from the [native templates](docs/dra-scheduling.md).
+The scheduler saw synthetic GPU and RDMA devices with distinct guest PCI roots.
+For group 05, the test kept the same two candidate devices in all three trials:
+
+```text
+Guest PCI root equality        -> Pending: pci0009:00 differs from pci0105:00
+Override + guest root selector -> Pending: selector still saw pci0105:00
+Override without that selector -> GPU 05 + NIC 05; both roots unchanged in slices
+```
+
+The [override](docs/dra-scheduling.md#override-a-misleading-pci-root-constraint)
+changes only the constraint's view. The normal templates then ran separately:
 
 ```text
 Exact 04         -> GPU 04 + NIC 04
