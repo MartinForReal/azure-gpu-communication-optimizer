@@ -5,18 +5,12 @@ Linux GPU VMs. AGCO supplies Azure's description of which GPU and InfiniBand
 adapter share a PCIe path. The runtime agent does **not** enable RDMA, change scheduling, or
 allocate a network device. A successful adjustment is not a bandwidth result.
 
-**Need a different GPU or adapter?** Try the [offline two-worker example](dra-scheduling.md#try-two-workers-offline).
-It uses a source build to render Dynamic Resource Allocation (DRA) claims and
-[Kueue placement objects](fabric-placement.md). Only an operator submission
-can put these requests into effect. This is not part of the v0.1.0 chart.
+**Wrong device assigned?** Check [native DRA pairing](dra-scheduling.md).
+Keep an existing correct claim. Do not add another request to enable AGCO.
 
-**Does performance change when you move a worker to another node?** Keep the
-XML and GPU assignments fixed. Compare the same transfer with different peers
-and check that NCCL uses InfiniBand for each pair. The XML describes paths
-inside one node. It cannot tell you which nodes share a switch. The
-[read-only topology report](topology-information-provider.md#try-the-report)
-checks inventories and supplied peer tests without enabling a controller.
-It requires a source build. The chart does not publish scheduling labels.
+**Wrong port in use?** [Compare the grant with the observed path](diagnostics.md).
+For a cross-node slowdown, hold the XML and local assignments fixed and
+compare transfers with different peers. XML does not identify remote switches.
 
 For a node-image installation use [the binary guide](agentbaker.md) **instead**
 of installing the DaemonSet. For a no-cluster check, use `agco --profile` there.
@@ -61,7 +55,7 @@ Before installation, confirm these requirements with the node-image owner:
 **Check each device against its own PCI address.** The GPU and network
 adapter are separate PCI functions. Their addresses need not match.
 
-For the [local PCI map](topology-information-provider.md#map-one-node), use
+For the [local PCI map](diagnostics.md), use
 `bin/agent --pci-map --sku Standard_ND96isr_H100_v5` on a matching host.
 Use the node's actual SKU. Neither a peer test nor vNUMA affinity is required.
 
@@ -90,7 +84,7 @@ IB adapter H     -> 0000:42:00.0 -> port 1, GUID A, active
 
 This example describes inventory, not AGCO support for multi-port tuning.
 The current optional NIC hint skips ambiguous mappings. See the
-[reporting rules](topology-information-provider.md#which-adapter-did-the-worker-get).
+[reporting rules](diagnostics.md).
 
 </details>
 

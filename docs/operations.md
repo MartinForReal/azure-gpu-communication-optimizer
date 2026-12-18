@@ -21,12 +21,12 @@ kubectl --context "$CTX" get deviceclasses.resource.k8s.io
 kubectl --context "$CTX" get resourceslices.resource.k8s.io -o yaml
 ```
 
-1. **Suspended Job, no Pods.** With `--queue`, inspect the Kueue Workload's
+1. **Suspended Job, no Pods.** If using Kueue, inspect the Kueue Workload's
    admission conditions, LocalQueue, flavor and quota. A preference for a
    nearby switch does not relax the hard domain or SKU requirements.
 2. **Pending Pod, no allocation.** Check scheduling events and node eligibility.
    For two concurrent workers, check two distinct hostnames. Compare class names
-   and PCI attribute keys and values with the generated selectors. An exact
+   and PCI attribute keys and values with the workload selectors. An exact
    request for `ndv5-04` must wait if `0104:00:00.0` is busy on every eligible host.
 3. **Allocated claim, device preparation failed.** Follow the Pod's claim name
    to `status.allocation.devices.results`. Match each driver, pool and device
@@ -40,9 +40,8 @@ kubectl --context "$CTX" get resourceslices.resource.k8s.io -o yaml
 
 ## Settings
 
-See [local provider operations](local-provider.md) for `provider.enabled`,
-`provider.railInventory`, its private metrics and the `--check-path` diagnostic.
-The agent readiness probe below does not check the provider.
+Use [one-shot diagnostics](diagnostics.md) to check a specific device grant.
+The agent readiness probe does not check which port NCCL used.
 
 | Helm value | Binary equivalent | Default / effect |
 | --- | --- | --- |

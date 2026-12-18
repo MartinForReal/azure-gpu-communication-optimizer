@@ -1,163 +1,129 @@
-# Allocate a GPU and its InfiniBand adapter together
+# Pair a GPU with an InfiniBand adapter without AGCO
 
-**Use Dynamic Resource Allocation (DRA) when each worker needs a specific
-GPU and InfiniBand (IB) adapter.** Use Kueue separately to group workers
-across nodes. If the devices are already assigned and only the NCCL path
-is wrong, start with the [runtime guide](user-guide.md) instead.
+**Already getting the right devices? Keep the existing claim.** Do not add a
+second claim or change the network driver to mount an NCCL file. A second
+request can reserve extra devices or leave the Pod pending.
 
-## Try two workers offline
-
-**Source build only, not v0.1.0.** Start in the repository root with
-[bin/agent built from this revision](../README.md#build-and-inspect) and `jq`.
-No GPU, cluster credentials, peer tests or NRI installation are needed.
-These commands print JSON. They do not submit a Job or reserve anything.
+## Who makes the decision?
 
 ```text
-                  IB domain: blue (required)
-                switch group: leaf-01 (preferred)
-           ┌───────────────┐       ┌───────────────┐
-           │ worker-a      │       │ worker-b      │
-           │ GPU 0008      │       │ GPU 0008      │
-           │   ↕ ndv5-04   │       │   ↕ ndv5-04   │
-           │ NIC 0104      ├── IB ─┤ NIC 0104      │
-           └───────────────┘       └───────────────┘
-            one local claim         another local claim
+Workload owner          Kubernetes                         Device drivers
+Pod -> template ------> controller creates one claim       publish device inventory
+                              |                                 |
+                              v                                 v
+                        scheduler matches requests against ResourceSlices
+                              |
+                        allocated devices ----------------> prepare devices
+                                                                |
+                        NCCL selects paths <--- optional AGCO XML at container start
 ```
 
-**1. Find the local pair.** The diagram abbreviates each PCI address. Keep
-the full address, including its domain, when comparing it with a driver.
+A Pod can also reference an existing ResourceClaim directly. In that case
+there is no template to expand. A derived attribute is a calculation inside
+a request, not a new resource. It changes how the scheduler compares devices,
+not who creates the claim. AGCO does neither job.
 
-```sh
-bin/agent --profile --pci-map --sku Standard_ND96isr_H100_v5 |
-  jq -r '.devices | to_entries[] | select(.value.localityGroup == "ndv5-04") | "\(.value.kind) \(.key)"'
+## Choose a rule only if pairing is missing
+
+For **one exclusive full GPU and one exclusive IB adapter** on a verified
+NDv5 layout, use two requests in **one** claim. Independent claims cannot
+share this constraint. If both drivers expose the same trusted locality key,
+use `matchAttribute` on that key directly. Otherwise:
+
+- **Any compatible pair:** the [derived example](../examples/ndv5-derived.json)
+  maps each driver's guest PCI address to a group with CEL. The scheduler
+  compares `derived/localityGroup` for the two requests. It can pick another
+  free pair, but not a GPU from one group and a NIC from another. This needs
+  `DRADerivedAttributes` (alpha in Kubernetes 1.37). Verify the API server and
+  scheduler support it. Do not infer support from an AKS version alone.
+- **One fixed pair:** the [exact example](../examples/ndv5-exact.json) uses
+  ordinary selectors on both addresses. It needs no derived attributes.
+  It waits when group 04 is busy, even if other pairs are free.
+
+```text
+GPU 0008:00:00.0 -> ndv5-04 <- IB 0104:00:00.0   allow
+GPU 0008:00:00.0 -> ndv5-04     IB 0101:00:00.0   reject (ndv5-01)
 ```
 
-Expect `gpu 0008:00:00.0` and `ib 0104:00:00.0`. The Azure XML groups these
-endpoints under one bridge. The same addresses on a second VM describe
-**different devices**. The group is not a switch ID or a guest NUMA number.
+The group comes from the [NDv5 reference](../profiles/ndv5-topo.xml), not
+vNUMA, an ordinal or a switch ID. The same address on a different VM is a
+different endpoint. Do not reuse this table on NDv4, with shared devices,
+or when a device is represented by multiple allocatable aliases.
 
-**2. Request that pair on each host.** The claim reads the same embedded SKU
-profile, not the previous command's output. The class names are examples.
+## How the association works
 
-```sh
-bin/agent --sku Standard_ND96isr_H100_v5 --claim exact --groups ndv5-04 \
-  --gpu-class gpu.nvidia.com --nic-class dranet.net --name train \
-  --worker-image registry.k8s.io/pause:3.10 --workers 2 --domain blue \
-  --queue fabric-test --tier-key feature.node.kubernetes.io/ib-switch-group |
-  jq '.items[0].spec.spec.devices.requests[].exactly.selectors[].cel.expression,
-      (.items[1].spec | {parallelism, suspend, nodes: .template.spec.nodeSelector})'
+The scheduler evaluates each candidate separately. The two expressions read
+**different** keys. Each maps an address to the same kind of value:
+
+```text
+GPU  device.attributes["resource.kubernetes.io"]["pciBusID"] -> ndv5-04
+NIC  device.attributes["dra.net"]["pciAddress"]              -> ndv5-04
 ```
 
-Look for both PCI addresses in the template selectors and a suspended Job
-with two workers in `blue`. Each Pod gets its own claim from one template.
-The pause image does not run NCCL. Omit the pipe and `jq` to see the full JSON.
+The template guards the lookup, requires an RDMA-capable NIC and joins the
+results with this constraint under `spec.spec.devices`:
 
-**3. Inspect the placement policy.** Use the [synthetic two-node snapshot](../examples/fabric-nodes.json),
-not a device map. Both nodes have the same switch hint.
-
-```sh
-bin/agent --placement --sku Standard_ND96isr_H100_v5 --domain blue \
-  --tier-key feature.node.kubernetes.io/ib-switch-group --name blue-trial \
-  < examples/fabric-nodes.json | jq '.items[] | {kind, name: .metadata.name, spec}'
+```yaml
+constraints:
+- requests: [gpu, nic]
+  matchAttribute: derived/localityGroup
 ```
 
-The `Topology` orders domain → switch group → hostname. The `ResourceFlavor`
-selects Linux, the SKU and `blue`. Neither object creates a queue or binds a
-worker. [Connect the flavor to the queue](fabric-placement.md#use-an-opt-in-queue)
-before a trial. To skip Kueue, start with the single-worker example below.
+The value exists only during scheduling. Neither driver needs to consume
+AGCO data. Do not equate the endpoint addresses, rewrite ResourceSlices or
+use the GPU index to guess `mlx5_N`. The [upstream AKS example](https://github.com/kubernetes-sigs/dranet/tree/main/examples/azure_aks_examples/gb300)
+illustrates the driver keys on GB300, **not** the NDv5 pairing table.
 
-## Start with one pair
+**Multiple pairs:** name each GPU and NIC request separately and use one
+constraint per pair, for example `[gpu-a, nic-a]` and `[gpu-b, nic-b]`.
+Do not put `count: 2` on both sides of one match: that requires all four
+devices to share a group. For a full node with every endpoint already granted,
+let NCCL use the topology to choose paths. DRA does not bind ranks to ports.
+Inter-node fabric eligibility is a separate check: where available, a shared
+`azure.dra.net/interconnectSubgroupId` selector can restrict the NICs of all
+workers to a chosen [IB fabric](https://github.com/kubernetes-sigs/dranet/tree/main/examples/azure_aks_examples).
 
-1. [Build the binary](../README.md#build-and-inspect). Choose a homogeneous
-   NDv5 pool. Both GPU and NIC need DRA classes for **exclusive full devices**.
-   Do not also request these devices through classic extended resources. A
-   classic GPU plugin plus network DRA cannot enforce this joint constraint.
-2. Inspect the installed DeviceClasses and ResourceSlices. Copy class names
-   from the former and the actual PCI attribute names from the latter. The
-   defaults are `resource.kubernetes.io/pciBusID` and `dra.net/pciAddress`.
-   Override with `--gpu-pci-attribute` and `--nic-pci-attribute`. Values must
-   be the same lowercase full addresses as the [map](topology-information-provider.md#map-one-node).
-3. Render the example. Replace both class names and the placeholder image to
-   match your cluster. The pause image is not a benchmark.
+## Use a template with your workload
 
-```sh
-bin/agent --sku Standard_ND96isr_H100_v5 --claim exact --groups ndv5-04 \
-  --gpu-class gpu.nvidia.com --nic-class dranet.net \
-  --name pair04 --worker-image registry.k8s.io/pause:3.10
-```
+1. Inspect `kubectl get deviceclasses` and `kubectl get resourceslices -o yaml`
+   on the validation cluster. Confirm that each class selects only eligible
+   devices and the NIC class selects native IB. Adapt the sample class names
+   `gpu.nvidia.com` and `dranet.net`, PCI keys, string formats, and any required
+   driver-specific configuration. Unknown addresses must not match. These
+   files are examples, not driver installation or network configuration.
+2. Validate the chosen template in the workload namespace. For example:
 
-This prints a `v1/List` containing a `resource.k8s.io/v1` ResourceClaimTemplate
-and a `batch/v1` Job. Selectors require `0008:00:00.0` and `0104:00:00.0`.
-If one is busy, the pair is unavailable even when a different NIC is free.
-`--groups ndv5-04,ndv5-01` requests **both** pairs per worker. NDv4 is
-rejected: its two-GPU/two-NIC bridges do not identify unique pairs.
+   ```sh
+   kubectl --context "${CTX:?}" -n "${NS:?}" create --dry-run=server -o yaml -f examples/ndv5-derived.json
+   ```
 
-Omit `--worker-image` for just the template. Reference it in `spec.resourceClaims`
-and the container's `resources.claims` as in the generated Job. Preserve the
-**Linux and exact instance-type node selectors**: a template alone cannot
-constrain SKU. Its metadata annotations are not filters. Use one namespace for
-the Job and template. Use a new name for changes. Add your command, requests,
-tolerations and framework settings. Check the server-side dry-run result
-before submitting any workload.
+   Confirm both `derivedAttributes` entries and `matchAttribute` survive.
+   A dry run alone does not test scheduling. If the gate is unavailable,
+   use the exact example or a driver-provided common attribute.
+3. Manage the chosen template with your workload deployment. Reference it
+   in the **Pod spec**, for example under `spec.template.spec` of a Job:
 
-## Let the scheduler choose free pairs
+   ```yaml
+   nodeSelector:
+     kubernetes.io/os: linux
+     node.kubernetes.io/instance-type: Standard_ND96isr_H100_v5
+   resourceClaims:
+   - name: pair
+     resourceClaimTemplateName: ndv5-derived  # or ndv5-exact
+   containers:
+   - name: worker
+     image: registry.k8s.io/pause:3.10  # replace with your workload
+     resources:
+       claims:
+       - name: pair
+   ```
 
-`--pairs N` generates N GPU requests, N NIC requests and N independent
-`matchAttribute` constraints. One equality across all devices would incorrectly
-require all pairs to share one bridge. Do not use shared resources, MIG,
-time slicing or multiple logical devices per address.
+   A template alone does not pin the SKU. Keep any trusted inter-node fabric
+   constraints separately. Do not double-request the same hardware as extended
+   resources. Classic device plugins do not evaluate DRA selectors.
+4. Verify the actual [grant and port](diagnostics.md). A valid allocation
+   does not prove GPUDirect RDMA use, switch proximity or bandwidth.
 
-**Driver attributes:** both drivers must publish a dedicated string key whose
-values match `ndv5-01` through `ndv5-08`. The example key is not a built-in
-Azure attribute. Selectors reject values inconsistent with the profile.
-Driver authors can use the [node-local Go adapters](local-provider.md#integrate-a-driver)
-to obtain this attribute. The provider alone does not add it to either driver.
-
-```sh
-bin/agent --sku Standard_ND96isr_H100_v5 --claim attribute --pairs 2 \
-  --gpu-class gpu.nvidia.com --nic-class dranet.net \
-  --locality-attribute gpu-topology.aks.azure.com/localityGroup
-```
-
-**Derived attributes:** compute the locality tables inside the claim in CEL.
-No new driver attribute is needed. `DRADerivedAttributes` is alpha and off by
-default in Kubernetes 1.37. Both API server and scheduler need it. Confirm
-the API retains `derivedAttributes` on every request. Do not assume managed
-cluster support. Use `exact` instead if unsupported.
-
-```sh
-bin/agent --sku Standard_ND96isr_H100_v5 --claim derived --pairs 2 \
-  --gpu-class gpu.nvidia.com --nic-class dranet.net
-```
-
-## Combine with cluster placement
-
-Use the same domain and tier as the [Kueue flavor](fabric-placement.md).
-`--domain` is a hard node selector. `--tier-policy preferred` allows spill
-within that domain. `required` waits for an authoritative tier. The
-[optional NFD hint](../integrations/nfd/README.md) is for preference only.
-
-In the [two-worker example](#try-two-workers-offline), `--queue` labels
-and suspends the Job for an existing LocalQueue. Without a
-queue, applying a Job can start it immediately. Concurrent workers use separate
-hosts via required Pod anti-affinity. This is not an MPI launcher. Check Kueue
-DRA accounting and feasibility support. Admission does not guarantee device
-allocation or simultaneous startup. [Diagnose a waiting worker](operations.md#where-did-the-worker-stop)
-before changing the NCCL configuration.
-
-## Reproduce the scheduler test
-
-`python3 test/verify-dra.py bin/agent` creates and deletes a **new disposable
-kind cluster** (kind, Docker and kubectl required). Kubernetes 1.37.0 receives
-synthetic DeviceClasses and ResourceSlices in deliberately different orders.
-The test checks an exact pair, a busy NIC, two derived pairs, and a driver
-attribute pair. `FailedPrepareDynamicResources` is expected: the test has no
-device drivers. It checks allocation records, not hardware execution. For
-actual GPU tests, see the [pilot](aks-infiniband-pilot.md).
-
-To roll back, stop new submissions, restore the previous workload template
-and retire unused generated objects after their consumers finish.
-
-[DRA API](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-api/)
-· [Azure DRANET sample (different SKU)](https://github.com/kubernetes-sigs/dranet/tree/8cce7acd14067158875212e8c575d42172baee8d/examples/azure_aks_examples/gb300)
-· [Kueue DRA](https://kueue.sigs.k8s.io/docs/concepts/dynamic_resource_allocation/)
+See the [scheduler test](../VALIDATION.md#scheduler-validation),
+[Kubernetes DRA guide](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/)
+and [KEP-6080 status](https://github.com/kubernetes/enhancements/issues/6080).

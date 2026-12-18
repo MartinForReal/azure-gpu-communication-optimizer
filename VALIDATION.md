@@ -1,46 +1,38 @@
 # Validation
 
-**Match the test to the question.** The offline example checks generated JSON.
-The scheduler test checks allocations on synthetic devices. The H200 test
-measures the runtime XML path, **not** the placement tools.
+**Test allocation separately from runtime routing.** The scheduler test runs
+without AGCO. The H200 results below measure XML delivery, not DRA scheduling.
 
-## Local provider validation
+## Local diagnostics
 
-On Linux, run `python3 test/verify-provider.py bin/agent` after the
-[source build](README.md#build-and-inspect). This starts a real provider
-on a Unix socket with synthetic GPU and IB directories, exercises the
-`--check-path` client with an explicitly supplied observation, reads the
-counter endpoint and checks cleanup. No drivers or hardware are required.
-
-The Go suite also exercises atomic replacement, expiry and crash recovery,
-unavailable NICs, mismatched grants, unreadable ports, duplicate GUIDs inside
-and outside the profile, expiring rail hints and counter resets. These tests
-do not establish adoption by third-party drivers or identify traffic by Pod.
+After the [Linux build](README.md#build-and-inspect), run
+`python3 test/verify-diagnostics.py bin/agent`. The test compares both example
+selectors with the embedded profile. Synthetic sysfs tests distinguish a wrong
+allocation from a wrong observed port, check unavailable ports and counter
+overflow, reject malformed input and check the retired CLI flags.
 
 ## Scheduler validation
 
-The [two-worker walkthrough](docs/dra-scheduling.md#try-two-workers-offline)
-uses a synthetic NodeList and the embedded H100 profile. To test allocation
-separately, run the [disposable kind harness](test/verify-dra.py) with
-`python3 test/verify-dra.py bin/agent` from the repository root. See
-[prerequisites](docs/dra-scheduling.md#reproduce-the-scheduler-test).
+Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.
+The [harness](test/verify-dra.py) creates and deletes a disposable cluster
+using a private kubeconfig. It installs neither AGCO nor real device drivers.
 
-Two local runs used the Kubernetes 1.37.0 scheduler, synthetic ResourceSlices
-and the `DRADerivedAttributes` gate enabled. The observed results were:
+On kind (Kubernetes v1.37.0 node image, `DRADerivedAttributes` enabled), the
+real controller created claims from both [native templates](docs/dra-scheduling.md).
+The scheduler saw synthetic devices with PCI attributes but no shared group:
 
-- **Exact:** group `ndv5-04` allocated `gpu-04` and `nic-04`.
-- **Busy NIC:** reserving only `nic-02` left the exact group 02 Pod
-  unschedulable despite other free NICs. The scheduler did not substitute one.
-- **Flexible:** the derived claim received two distinct matched pairs and
-  the driver-attribute claim received a third. The choice of free groups is
-  not an ordering guarantee.
+```text
+Exact 04         -> GPU 04 + NIC 04
+Exact 04 again   -> Pending, even with pair 01 free
+Derived          -> GPU 01 + NIC 01
+Derived again    -> Pending, only GPU 02 and RDMA NIC 03 free
+```
 
-No real node drivers were registered. Device preparation stopped after
-allocation (`FailedPrepareDynamicResources`); no GPU workload ran. Separately,
-server-side dry runs checked Kueue v0.21.2 Topology and ResourceFlavor and
-NFD v0.20.1 NodeFeatureRule schemas. This does not test controller reconciliation,
-AKS support, real fabric connectivity or performance. For a live trial, check
-[each stage](docs/operations.md#where-did-the-worker-stop) before benchmarking.
+A non-RDMA candidate at NIC address 02 did not satisfy the request.
+The test checks claim status, binding and unschedulable conditions. It stops
+before device preparation. It does not establish AKS support, actual driver
+schemas, container start, connectivity or speed. For a live trial, inspect
+[each stage](docs/operations.md#where-did-the-worker-stop).
 
 ## Hardware validation (NDv5 H200, 2026-12-15)
 

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
-	"time"
 )
 
 type pciEndpoint struct {
@@ -18,6 +20,7 @@ type pciEndpoint struct {
 }
 
 type pciMapReport struct {
+	pairs           map[string]string
 	SKU             string                 `json:"sku"`
 	Source          string                 `json:"source"`
 	Digest          string                 `json:"profileSHA256"`
@@ -30,17 +33,17 @@ type pciMapReport struct {
 func pciMapping(o options, profileOnly bool) (pciMapReport, error) {
 	var m pciMapReport
 	if o.sku == "" {
-		return m, fmt.Errorf("--pci-map requires --sku or AZURE_VM_SKU")
+		return m, fmt.Errorf("diagnostics require --sku or AZURE_VM_SKU")
 	}
 	t, err := lookup(o.sku)
 	if err != nil {
 		return m, err
 	}
-	m = pciMapReport{SKU: o.sku, Source: "profile-only", Digest: t.Digest, Devices: make(map[string]pciEndpoint)}
+	m = pciMapReport{pairs: t.Pairs, SKU: t.sku, Source: "profile-only", Digest: t.Digest, Devices: make(map[string]pciEndpoint)}
 	attach := func(bdf string, d pciEndpoint) {
 		if (d.Kind == "gpu" && slices.Contains(t.GPUs, bdf)) || (d.Kind == "ib" && slices.Contains(t.NICs, bdf)) {
-			d.Group = t.Groups[bdf]
-			numa := t.NUMA[bdf]
+			d.Group = t.groups[bdf]
+			numa := t.numa[bdf]
 			d.ProfileNUMA = &numa
 		}
 		m.Devices[bdf] = d
@@ -54,12 +57,12 @@ func pciMapping(o options, profileOnly bool) (pciMapReport, error) {
 		}
 		return m, nil
 	}
-	n, err := capturePCI(o, "", time.Time{})
+	n, err := capturePCI(o)
 	if err != nil {
 		return pciMapReport{}, err
 	}
 	m.Source = "guest+profile"
-	for bdf, d := range n.Devices {
+	for bdf, d := range n {
 		m.IncompletePorts = m.IncompletePorts || d.IncompletePorts
 		if d.Vendor == "0x10de" && strings.HasPrefix(d.Class, "0x03") {
 			attach(bdf, pciEndpoint{Kind: "gpu", NUMA: d.NUMA, UUID: d.UUID})
@@ -76,4 +79,56 @@ func pciMapping(o options, profileOnly bool) (pciMapReport, error) {
 		}
 	}
 	return m, nil
+}
+
+// NVIDIA tools sometimes zero-pad the PCI domain to eight digits.
+func canonicalPCI(address string) string {
+	if len(address) == 16 {
+		address = strings.TrimPrefix(address, "0000")
+	}
+	return strings.ToLower(address)
+}
+
+// Compare one exclusive grant and an optional independently resolved NCCL
+// adapter:port. Port counters cover the whole port, not just this workload.
+func checkLocalPath(s pciMapReport, in io.Reader, out io.Writer) error {
+	var req struct {
+		GPU      string `json:"gpuPCI"`
+		NIC      string `json:"nicPCI"`
+		Observed string `json:"observedPort"`
+	}
+	r := &io.LimitedReader{R: in, N: 4097}
+	dec := json.NewDecoder(r)
+	dec.DisallowUnknownFields()
+	if dec.Decode(&req) != nil || dec.Decode(new(json.RawMessage)) != io.EOF || r.N == 0 {
+		return errors.New("expected one path observation up to 4 KiB")
+	}
+	gpu, nic := canonicalPCI(req.GPU), canonicalPCI(req.NIC)
+	if s.Devices[gpu].Kind != "gpu" || s.Devices[nic].Kind != "ib" {
+		return errors.New("expected assigned GPU and IB guest PCI addresses")
+	}
+	allocation, runtime, reason := "mismatch", "unknown", ""
+	expected := s.pairs[gpu]
+	if expected == "" {
+		allocation, reason = "unknown", "no unique profile pair"
+	} else if s.IncompletePorts || s.Devices[expected].Kind != "ib" {
+		allocation, reason = "unknown", "incomplete guest inventory"
+	} else if ports := s.Devices[expected].Ports; len(ports) != 1 || ports[0].State != "4: ACTIVE" {
+		allocation, reason = "unknown", "expected NIC has no unique active port"
+	} else if nic == expected {
+		allocation = "matched"
+	}
+	if req.Observed != "" && !s.IncompletePorts {
+		runtime = "mismatch"
+		for _, p := range s.Devices[nic].Ports {
+			if fmt.Sprintf("%s:%d", p.Adapter, p.Number) == req.Observed {
+				runtime = "matched"
+			}
+		}
+	}
+	return json.NewEncoder(out).Encode(map[string]any{
+		"sku": s.SKU, "profileSHA256": s.Digest, "gpuPCI": gpu, "nicPCI": nic, "expectedNIC": expected,
+		"localityGroup": s.Devices[gpu].Group, "allocation": allocation, "runtime": runtime,
+		"observedPort": req.Observed, "assignedPorts": s.Devices[nic].Ports, "reason": reason,
+	})
 }

@@ -10,17 +10,21 @@ No NVIDIA CDI files, GPU Operator settings or training images are edited.
 **Community project, not a managed AKS feature.** See the [spec](SPEC.md),
 [validation record](VALIDATION.md) and [benchmark procedure](docs/aks-infiniband-pilot.md).
 
-**Which decision do you need to change?**
+**Already have the right devices? Keep your workload unchanged.** AGCO
+helps NCCL understand the paths between them. It does not choose the devices.
 
 ```text
-Placement manifests (source build only)           Runtime agent (v0.1.0)
-Kueue admission → Kubernetes scheduler → drivers → containerd NRI → NCCL
-Which domain?     Which host and pair?   Prepare   Mount XML       Choose paths
+Before container start                        At container start
+Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
+ requests    allocates     prepare devices         ^          selects paths
+                                                  |
+                                          AGCO supplies XML
 ```
 
-Try the [two-worker walkthrough](docs/dra-scheduling.md#try-two-workers-offline)
-without a GPU or cluster. To use the released agent with devices your cluster
-already assigns, go to the [installation guide](docs/user-guide.md).
+- Wrong GPU or NIC assigned? Check the [workload's DRA rules](docs/dra-scheduling.md).
+  These examples work without AGCO.
+- Right devices, wrong path? [Check the port](docs/diagnostics.md) and
+  [verify the XML mount](docs/user-guide.md).
 
 ## Hardware results: 16 H200 GPUs over InfiniBand
 
@@ -54,10 +58,8 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Pull a released image and OCI chart from GHCR | [GitHub packages](docs/user-guide.md#github-packages) |
 | Enable namespace defaults or tune NIXL/vLLM | [Workload and inference settings](docs/user-guide.md#workload-settings) |
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
-| Map GPU and IB PCI addresses without peer tests | [Read-only PCI map](docs/topology-information-provider.md#map-one-node) (source build) |
-| Share local pairs with drivers or inspect IB traffic | [Local provider and Go adapters](docs/local-provider.md) (source build) |
-| Request matched GPU and IB devices | [DRA claims and worker Jobs](docs/dra-scheduling.md) (source build) |
-| Keep workers in one IB domain | [Kueue placement](docs/fabric-placement.md) · [Optional Topograph / NFD hint](integrations/nfd/README.md) (source build) |
+| Compare expected, assigned and observed paths | [Read-only diagnostics](docs/diagnostics.md) (source build) |
+| Ask Kubernetes for a matched GPU and IB adapter | [Native DRA examples](docs/dra-scheduling.md) (no agent) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
 | Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
 
@@ -92,32 +94,8 @@ Use `--sysfs`, `--gpu-proc` and an isolated absolute `--state` directory to
 replay against a captured inventory. The state path must be identical inside
 the agent and on the host for actual runtime mounts.
 
-For a **read-only** PCI map use `--pci-map --sku <size>` on the node. Add
-`--profile` for the embedded reference only. No peer tests are necessary.
-The optional `--inventory` capture and two-node replay below are separate
-diagnostics. None of these modes join NRI or change node labels.
-Build from this checkout; these flags are not in v0.1.0.
-
-```sh
-bin/agent --topology-report --as-of 2026-01-01T00:03:00Z < examples/topology-evidence.json
-```
-
-## Render placement before a job starts
-
-This is separate from container injection. A source build can print a
-[DRA claim](docs/dra-scheduling.md) for exact NDv5 GPU–NIC pairs or let
-Kubernetes choose compatible pairs with driver attributes or alpha derived
-attributes. For example, with these sample DeviceClass names:
-
-```sh
-bin/agent --claim exact --sku Standard_ND96isr_H100_v5 --groups ndv5-04 \
-  --gpu-class gpu.nvidia.com --nic-class dranet.net
-```
-
-`--placement` renders [Kueue topology and flavor](docs/fabric-placement.md)
-from existing node labels. No command installs a driver, submits objects,
-or changes the default chart. Check the cluster's DRA classes and attributes
-and constrain workers to the selected SKU before using the output.
+For a read-only comparison, use [the diagnostics guide](docs/diagnostics.md).
+`--pci-map` and `--check-path` require this source build, not v0.1.0.
 
 ## Install on a dedicated validation pool
 
@@ -225,7 +203,6 @@ before enabling on real jobs. Do not set both strategies in one container.
 The trusted agent runs as UID 0 with capabilities dropped, no service-account
 token and a read-only root filesystem. NRI socket access remains highly privileged.
 Only the state directory is a writable host mount by default. Reserve it for this agent.
-The optional provider sidecar instead writes its own private host directory.
 Do not co-install with another injector managing the same paths. Full GPUs
 with standard NVIDIA device nodes visible during NRI creation are the target;
 MIG, time slicing, legacy late device injection and network namespace remapping

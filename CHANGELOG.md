@@ -2,18 +2,17 @@
 
 ## Unreleased
 
-- [Share live GPU–NIC topology](docs/local-provider.md) with trusted local
-  consumers via an opt-in provider, Go adapters and a private Unix socket.
-  Inspect an assigned pair, external rail hints and cumulative port traffic.
-- [Map GPU and InfiniBand PCI addresses](docs/topology-information-provider.md#map-one-node)
-  from a supported SKU profile or compare it with guest inventory. Peer
-  evidence replay is optional.
-- [Render paired NDv5 DRA claims and worker Jobs](docs/dra-scheduling.md#try-two-workers-offline)
-  and [Kueue placement objects](docs/fabric-placement.md). An optional
-  [NFD rule](integrations/nfd/README.md) supplies a switch preference.
+- [Check a GPU and IB path](docs/diagnostics.md) directly on the node with
+  `--pci-map` and `--check-path`. No background service is required.
+- [Native DRA examples](docs/dra-scheduling.md) demonstrate one matched pair
+  without installing the agent. See the [scheduler test](VALIDATION.md#scheduler-validation).
 
-These tools require a source checkout. The default installation is unchanged.
-See [what the scheduler test covers](VALIDATION.md#scheduler-validation).
+**Migration from earlier source builds only:** the claim, Job and placement
+renderers, NFD rule, peer replay, local provider and Go adapters are removed.
+Keep working manifests under workload ownership. Retire any socket consumers
+before upgrading; remove provider values and review independently installed
+objects with their owners. This change does not delete cluster resources or
+change the v0.1.0 runtime defaults.
 
 ## v0.1.0
 

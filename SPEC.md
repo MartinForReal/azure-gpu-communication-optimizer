@@ -69,56 +69,27 @@ and recreating affected workloads. Preserve old files until no consumers remain.
 Non-goals: per-rank XML rewriting, custom scheduler/InferencePool controller,
 guaranteed injection, MIG/time-slice qualification, firmware or runtime changes.
 
-## Placement tools (unreleased)
+## One-shot diagnostics (source only)
 
-These are **standalone commands**, not a new mode of the DaemonSet.
-The inputs are independent. No command below registers with NRI, reads a
-kubeconfig, patches driver inventory or submits Kubernetes resources.
+[Inspect the path](docs/diagnostics.md) without an agent installation, NRI
+socket, kubeconfig, peer service or host writes. Require an explicit SKU.
 
-```text
-SKU profile + optional guest PCI inventory → --pci-map → device groups
-SKU profile + driver class and key names   → --claim   → template [+ Job]
-Node snapshot + trusted domain labels      → --placement → topology + flavor
-```
+- `--pci-map --profile` shows the reference. `--pci-map` joins local devices
+  to it by kind and guest PCI address. Keep guest NUMA separate from profile
+  NUMA. Never invent physical addresses, rails or switch membership.
+- `--check-path` compares one supplied exclusive GPU and NIC grant against
+  the profile, then a supplied adapter and port against the assigned NIC.
+  An unknown result is not a match. Counter values are cumulative per port.
 
-- [Device identity](docs/topology-information-provider.md#map-one-node): keep
-  the guest address and device kind. Group by profile bridge on one node,
-  never by vNUMA, device ordinal or an inferred physical host address.
-  `--profile` gives the model only. Inventory and peer replay are optional
-  diagnostics, not prerequisites for placement.
-- [Device selection](docs/dra-scheduling.md): require exclusive full devices
-  from two DRA classes. Exact selectors require both endpoints of each named
-  pair. Flexible modes match a driver-published or derived group per pair.
-  Reject ambiguous NDv4 groups. A standalone claim template cannot enforce
-  the SKU; the consuming Pod must constrain placement.
-- [Node selection](docs/fabric-placement.md): require the configured fabric
-  domain on matching Linux nodes. A switch hint from the optional NFD rule is
-  a preference, not a connectivity guarantee. The operator owns the labels,
-  queues and quotas. A snapshot does not reserve nodes or prove capacity.
+## Ownership and roadmap
 
-Classic device plugins can still supply devices to the runtime agent. They
-do not consume these DRA constraints. Neither rendering nor scheduling proves
-driver preparation, GPUDirect RDMA use or higher bandwidth.
-
-## Local driver interface (unreleased)
-
-The [optional Linux provider](docs/local-provider.md) runs independently of
-NRI. It must never require a service account, open a TCP listener or write
-driver-owned objects. The chart must leave it off by default and scope the
-opt-in sidecar to the existing supported GPU nodes. The provider can publish
-only a complete profile-matched guest GPU and native IB inventory.
-
-1. Publish a versioned, expiring JSON snapshot atomically to a private host
-   directory and serve the same data on a read-only Unix socket. Prevent
-   competing writers. Withdraw on inventory failure and orderly shutdown.
-   Consumers must reject expired data, including files left by a crash.
-2. The Go library must retain real PCI domains and plugin IDs. For a unique
-   active pair, expose the same group to both DRA drivers, return only an
-   available NIC ID to a classic plugin with a known GPU grant, or check the
-   actual pair before CNI setup. Never fabricate NUMA, substitute a grant,
-   or treat this library as an atomic classic allocator.
-3. Report cumulative port traffic when available. Use only fresh external
-   inventory bound to an active port's BDF and unique GUID for rail and switch
-   information. If rejected, omit all such hints without losing local mapping.
-   Compare an explicitly supplied allocation and observed port separately.
-   Counters do not establish per-workload attribution or a bandwidth gain.
+1. Keep existing workload allocations when correct. For new pairing requirements,
+   [use native DRA](docs/dra-scheduling.md). The workload owns the template;
+   Kubernetes owns claim generation and allocation. Drivers own inventory and
+   device preparation. No AGCO admission hook for claims, driver SDK, node
+   label publisher, queue configuration or second topology daemon.
+2. Validate the reference against real driver attributes, then compare the
+   allocation with the observed port on the same host. Verify alpha feature
+   availability separately. Keep classic device plugin support at runtime.
+3. Benchmark XML delivery with identical grants before attributing any change
+   to scheduling. Measure inter-node placement separately under operator policy.
