@@ -134,7 +134,17 @@ func main() {
 	report := flag.Bool("topology-report", false, "evaluate offline inventory and peer evidence from stdin")
 	asOf := flag.String("as-of", "", "RFC3339 replay clock for --topology-report (default: now)")
 	maxAge := flag.Duration("max-age", time.Hour, "inventory and test lifetime for --topology-report")
+	m := manifestFlags(flag.CommandLine)
 	flag.Parse()
+	if requested, err := m.requested(flag.CommandLine); err != nil {
+		log.Fatal(err)
+	} else if requested {
+		m.SKU = o.sku
+		if err := m.render(os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "node-name", "node-uid":

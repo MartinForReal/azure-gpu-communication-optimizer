@@ -4,6 +4,10 @@
 test, a Kubernetes connection or vNUMA affinity. The separate offline replay
 is optional. AGCO does not probe the network, publish labels or change placement.
 
+To make Kubernetes use these relationships, render [paired DRA claims](dra-scheduling.md)
+and [Kueue placement objects](fabric-placement.md) for operator review. These
+commands do not depend on the offline evidence report or its NFD preview.
+
 ## Map one node
 
 Build `bin/agent` as in the [README](../README.md#build-and-inspect).
@@ -128,15 +132,11 @@ nonzero `fe80::/64` GID at index 0; it does not substitute the node GUID.
 ```text
 Before placement: Which nodes can work together?
 
-  Adapter inventory + switch information + peer tests
-                         |
-             Read-only report (implemented)
-                         |
-             Proposed: NodeFeature -> NFD -> node labels
-                                             |
-                             Queue and scheduler choose nodes
-                                             |
-                             Device allocation supplies GPUs and NICs
+  Trusted domain + optional switch tier → --placement → Kueue flavor
+  Azure profile + DRA PCI attributes   → --claim     → claim template
+                                                          |
+                           Operator submits manifests     |
+                           Queue and scheduler choose nodes and devices
 
 At container creation: Which local paths can NCCL use?
 
@@ -144,7 +144,7 @@ At container creation: Which local paths can NCCL use?
 ```
 
 Node Feature Discovery (NFD) can publish labels. It cannot establish remote
-connectivity from a local PCI device. Both one-shot modes run separately
+connectivity from a local PCI device. All CLI modes run separately
 from the [AGCO runtime](../SPEC.md). They work without XML injection and
 do not give the runtime Kubernetes credentials. They do not provision VMs,
 allocate devices, edit Pods or DRA ResourceSlices, or change network routes.
@@ -269,7 +269,10 @@ tie between adapters or to claim that traffic staged through CPU memory.
 
 </details>
 
-## What the provider would publish
+## What a future evidence controller would publish
+
+This is distinct from the optional [Topograph NFD rule](../integrations/nfd/README.md),
+which projects an existing switch observation only as a preference.
 
 1. **Inventory:** reuse existing observations where available. Record the
    node UID, adapter and port identifiers, link state, partition, source and
@@ -328,21 +331,25 @@ over raw features instead of weakening the policy.
   expired evidence and a replacement with the same name. No cluster writes or
   automatic traffic generation. If extra inventory is needed, restrict any
   collector to explicitly selected Linux NVIDIA GPU nodes with IB.
-- [ ] **2. Publish in a disposable NFD cluster.** Use a separate identity with
+- [x] **2. Render paired claims.** Exact selectors, independent driver or
+  derived constraints per pair. Exercise scheduling with synthetic devices.
+- [x] **3. Render fabric placement.** Support existing topology labels and an
+  optional NFD switch hint. Render a scoped Kueue topology, flavor and worker.
+- [ ] **Hardware pilot: publish evidence in a disposable NFD cluster.** Use a separate identity with
   no Node patch permission. Verify that two eligible nodes receive the same
   label and an unverified third node does not. Revoke evidence and verify
   removal on the actual Node, not just deletion of the `NodeFeature`. Preserve
   unrelated labels. Test restart, denied writes and a stopped controller.
   Labels have no automatic expiry: until an independent freshness check can
   block stale placements, use the output for observation only.
-- [ ] **3. Test placement.** On an opt-in queue, constrain the worker set to
+- [ ] **Hardware pilot: test placement.** On an opt-in queue, constrain the worker set to
   one verified domain. With [Kueue topology-aware scheduling](https://kueue.sigs.k8s.io/docs/concepts/topology_aware_scheduling/),
   configure the corresponding `Topology` and `ResourceFlavor`. Prefer a single
   switch set *inside* that domain. Test the four- and six-worker cases above,
   missing labels and insufficient capacity. Check actual Pod placement and
   [DRA device allocation](https://kueue.sigs.k8s.io/docs/concepts/dynamic_resource_allocation/)
   separately. Admission does not prove that every worker got its devices.
-- [ ] **4. Measure before enabling a preference.** On reserved hardware,
+- [ ] **Hardware pilot: measure before enabling a preference.** On reserved hardware,
   alternate equal-size packed and mixed runs. Hold the SKU, image, rank map,
   GPU and NIC assignments, XML and message sizes constant. Verify IB transport
   and per-port traffic. Compare median throughput, p95 step time and elapsed

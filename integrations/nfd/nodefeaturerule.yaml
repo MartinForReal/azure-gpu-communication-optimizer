@@ -1,0 +1,20 @@
+# Optional, cluster-wide. Scope Topograph first. This hint has no expiry.
+apiVersion: nfd.k8s-sigs.io/v1alpha1
+kind: NodeFeatureRule
+metadata:
+  name: topograph-ib-switch-hint
+spec:
+  rules:
+    - name: topograph-ib-switch-hint
+      matchFeatures:
+        - feature: topograph.network
+          matchExpressions:
+            fabric-tier-0:
+              op: InRegexp
+              value: ['^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$']
+      labelsTemplate: |
+        {{ range .topograph.network }}
+        {{ if not (regexMatch "(?i)^(unknown|no-topology|none|null|unset|unavailable)$" .Value) }}
+        feature.node.kubernetes.io/ib-switch-group={{ .Value }}
+        {{ end }}
+        {{ end }}

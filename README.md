@@ -43,6 +43,8 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Enable namespace defaults or tune NIXL/vLLM | [Workload and inference settings](docs/user-guide.md#workload-settings) |
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
 | Map GPU and IB PCI addresses without peer tests | [Read-only PCI map](docs/topology-information-provider.md#map-one-node) (source build) |
+| Request matched GPU and IB devices | [DRA claims and worker Jobs](docs/dra-scheduling.md) (source build) |
+| Keep workers in one IB domain | [Kueue placement](docs/fabric-placement.md) · [Optional Topograph / NFD hint](integrations/nfd/README.md) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
 | Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
 
@@ -84,6 +86,23 @@ Build from this checkout; these flags are not in v0.1.0.
 ```sh
 bin/agent --topology-report --as-of 2026-01-01T00:03:00Z < examples/topology-evidence.json
 ```
+
+## Render placement before a job starts
+
+This is separate from container injection. A source build can print a
+[DRA claim](docs/dra-scheduling.md) for exact NDv5 GPU–NIC pairs or let
+Kubernetes choose compatible pairs with driver attributes or alpha derived
+attributes. For example, with these sample DeviceClass names:
+
+```sh
+bin/agent --claim exact --sku Standard_ND96isr_H100_v5 --groups ndv5-04 \
+  --gpu-class gpu.nvidia.com --nic-class dranet.net
+```
+
+`--placement` renders [Kueue topology and flavor](docs/fabric-placement.md)
+from existing node labels. No command installs a driver, submits objects,
+or changes the default chart. Check the cluster's DRA classes and attributes
+and constrain workers to the selected SKU before using the output.
 
 ## Install on a dedicated validation pool
 

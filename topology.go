@@ -35,6 +35,7 @@ type pci struct {
 }
 
 type topology struct {
+	sku            string
 	Family, Digest string
 	XML            []byte
 	GPUs, NICs     []string
@@ -76,6 +77,7 @@ func lookup(sku string) (*topology, error) {
 			}
 			t := &topology{Family: name, Digest: p.SHA256, XML: b, Pairs: make(map[string]string), candidates: make(map[string][]string)}
 			t.numa = make(map[string]int)
+			t.sku = candidate
 			t.groups = make(map[string]string)
 			bridgeIndex := 0
 			for _, cpu := range doc.CPUs {

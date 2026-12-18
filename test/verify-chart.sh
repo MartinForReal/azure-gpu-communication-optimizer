@@ -40,6 +40,14 @@ helm upgrade agco "$chart" -n agco-system --reset-values --wait
 check_agent_only opt-in
 helm uninstall agco -n agco-system --wait
 
+# Stable allocation manifests must survive validation by the actual apiserver.
+# No hardware, synthetic Nodes, controllers or submitted Jobs are required.
+render=(docker run --rm --network none --read-only --cap-drop ALL "$expected" --sku Standard_ND96isr_H100_v5
+  --gpu-class agco-gpu.test --nic-class agco-nic.test --worker-image registry.k8s.io/pause:3.10)
+"${render[@]}" --claim exact --groups ndv5-04 | kubectl create --dry-run=server -f - -o name
+"${render[@]}" --claim attribute --pairs 2 --locality-attribute gpu-topology.aks.azure.com/localityGroup |
+  kubectl create --dry-run=server -f - -o name
+
 # Direct CRI sandboxes have no Kubernetes Pod. Kubelet would garbage-collect
 # them between runp and create. Only do this on the node we just created,
 # after the Kubernetes checks; the EXIT trap then deletes the whole cluster.
