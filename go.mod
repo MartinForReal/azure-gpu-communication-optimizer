@@ -1,4 +1,4 @@
-module azure-gpu-communication-optimizer
+module github.com/MartinForReal/azure-gpu-communication-optimizer
 
 go 1.25.0
 

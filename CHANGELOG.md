@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [Share live GPU–NIC topology](docs/local-provider.md) with trusted local
+  consumers via an opt-in provider, Go adapters and a private Unix socket.
+  Inspect an assigned pair, external rail hints and cumulative port traffic.
 - [Map GPU and InfiniBand PCI addresses](docs/topology-information-provider.md#map-one-node)
   from a supported SKU profile or compare it with guest inventory. Peer
   evidence replay is optional.

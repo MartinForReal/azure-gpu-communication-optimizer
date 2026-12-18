@@ -26,7 +26,7 @@ jobs:
           go-version: '1.27.4'
       - name: Format, module hygiene, vet and race tests
         run: |
-          unformatted=$(gofmt -l ./*.go)
+          unformatted=$(gofmt -l ./*.go chart/*.go profiles/*.go topology/*.go)
           if [[ -n "$unformatted" ]]; then echo "$unformatted"; exit 1; fi
           go mod tidy -diff
           go vet ./...
@@ -50,6 +50,8 @@ jobs:
           if ./agco-linux-amd64 --injection-policy=invalid --profile --sku Standard_ND96isr_H100_v5 2>error.log; then exit 1; fi
           grep -F 'injection-policy must be opt-in or auto' error.log
           ./agco-linux-amd64 --profile --sku Standard_ND96isr_H100_v5 | jq -e '.Family == "ndv5" and (.Pairs | length == 8)'
+      - name: Exercise topology provider and client without hardware
+        run: python3 test/verify-provider.py bin/release/v0.0.0-ci/agco-linux-amd64
 
   chart:
     name: Helm configuration and policy validation

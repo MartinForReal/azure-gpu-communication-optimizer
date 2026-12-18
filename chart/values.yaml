@@ -7,6 +7,11 @@ injection:
   # auto applies to all non-excluded namespaces on matching nodes, not just labeled ones.
   policy: opt-in
 inference: false
+provider:
+  # Local topology sidecar for trusted host drivers. No Kubernetes API access.
+  enabled: false
+  # Optional host-supplied /etc/agco/rails.json (never inferred from PCI).
+  railInventory: false
 nriIndex: "80"
 admission:
   # Optional namespace defaulting via native policy. No webhook server is installed.

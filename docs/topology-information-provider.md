@@ -8,6 +8,11 @@ To make Kubernetes use these relationships, render [paired DRA claims](dra-sched
 and [Kueue placement objects](fabric-placement.md) for operator review. These
 commands do not depend on the offline evidence report or its NFD preview.
 
+**Need continuous updates instead of a one-time map?** The opt-in
+[local provider](local-provider.md) refreshes a private snapshot for drivers
+and exports IB counters over a Unix socket. It does not distribute the
+offline preview or patch a Node or ResourceSlice.
+
 ## Map one node
 
 Build `bin/agent` as in the [README](../README.md#build-and-inspect).

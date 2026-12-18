@@ -99,3 +99,26 @@ Node snapshot + trusted domain labels      → --placement → topology + flavor
 Classic device plugins can still supply devices to the runtime agent. They
 do not consume these DRA constraints. Neither rendering nor scheduling proves
 driver preparation, GPUDirect RDMA use or higher bandwidth.
+
+## Local driver interface (unreleased)
+
+The [optional Linux provider](docs/local-provider.md) runs independently of
+NRI. It must never require a service account, open a TCP listener or write
+driver-owned objects. The chart must leave it off by default and scope the
+opt-in sidecar to the existing supported GPU nodes. The provider can publish
+only a complete profile-matched guest GPU and native IB inventory.
+
+1. Publish a versioned, expiring JSON snapshot atomically to a private host
+   directory and serve the same data on a read-only Unix socket. Prevent
+   competing writers. Withdraw on inventory failure and orderly shutdown.
+   Consumers must reject expired data, including files left by a crash.
+2. The Go library must retain real PCI domains and plugin IDs. For a unique
+   active pair, expose the same group to both DRA drivers, return only an
+   available NIC ID to a classic plugin with a known GPU grant, or check the
+   actual pair before CNI setup. Never fabricate NUMA, substitute a grant,
+   or treat this library as an atomic classic allocator.
+3. Report cumulative port traffic when available. Use only fresh external
+   inventory bound to an active port's BDF and unique GUID for rail and switch
+   information. If rejected, omit all such hints without losing local mapping.
+   Compare an explicitly supplied allocation and observed port separately.
+   Counters do not establish per-workload attribution or a bandwidth gain.

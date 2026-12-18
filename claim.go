@@ -113,7 +113,7 @@ func (o claimOptions) template() (map[string]any, error) {
 	}
 	// Shared bridges express a set, not a pair. Do not silently assign by
 	// GPU index or order when the profile does not imply a unique pair.
-	if o.SKU != t.sku {
+	if o.SKU != t.SKU {
 		return nil, fmt.Errorf("use the canonical SKU spelling in the profile catalog")
 	}
 	if len(t.Pairs) != len(t.GPUs) {
@@ -121,8 +121,8 @@ func (o claimOptions) template() (map[string]any, error) {
 	}
 	gpu, nic := map[string]string{}, map[string]string{}
 	for g, n := range t.Pairs {
-		gpu[t.groups[g]] = g
-		nic[t.groups[n]] = n
+		gpu[t.Groups[g]] = g
+		nic[t.Groups[n]] = n
 	}
 	var groups []string
 	constraintKey := ""

@@ -134,8 +134,27 @@ func main() {
 	report := flag.Bool("topology-report", false, "evaluate offline inventory and peer evidence from stdin")
 	asOf := flag.String("as-of", "", "RFC3339 replay clock for --topology-report (default: now)")
 	maxAge := flag.Duration("max-age", time.Hour, "inventory and test lifetime for --topology-report")
+	provider := flag.Bool("topology-provider", false, "serve fresh topology and IB counters locally without NRI")
+	dir := flag.String("provider-dir", "/run/agco/provider", "private directory for the local topology file and Unix socket")
+	railFile := flag.String("rail-file", "", "optional trusted IB switch and rail inventory for --topology-provider")
+	checkPath := flag.Bool("check-path", false, "compare one assigned GPU and NIC and optional runtime port on stdin with live local topology")
 	m := manifestFlags(flag.CommandLine)
 	flag.Parse()
+	if requested, err := localMode(flag.CommandLine, *provider, *checkPath); err != nil {
+		log.Fatal(err)
+	} else if requested {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		if *provider {
+			err = serveLocal(ctx, o, *dir, *railFile)
+		} else {
+			err = checkLocalPath(ctx, *dir, os.Stdin, os.Stdout)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if requested, err := m.requested(flag.CommandLine); err != nil {
 		log.Fatal(err)
 	} else if requested {

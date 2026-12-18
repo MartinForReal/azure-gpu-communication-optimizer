@@ -24,6 +24,17 @@ function Assert-Render([string]$version, [string[]]$options, [string]$expected, 
             if ($manifest.Contains('gpu-topology.example.com')) { throw 'Unexpected legacy admission key' }
         }
         $policy = if ($options -contains 'injection.policy=auto') { 'auto' } else { 'opt-in' }
+        $local = $options -contains 'provider.enabled=true'
+        $rails = $options -contains 'provider.railInventory=true'
+        if ($rails -and (!($output -join "`n").Contains('path: /etc/agco, type: DirectoryOrCreate') -or
+                         !($output -join "`n").Contains('mountPath: /etc/agco, readOnly: true'))) {
+            throw 'Missing rail inventory must not prevent startup or require sidecar write access'
+        }
+        if (($output -join "`n").Contains('--topology-provider') -ne $local -or
+            ($output -join "`n").Contains('path: /run/agco') -ne $local -or
+            ($output -join "`n").Contains('--rail-file=') -ne ($options -contains 'provider.railInventory=true')) {
+            throw "Unexpected provider settings: $options"
+        }
         $flags = @($output -match '^\s*- --injection-policy=')
         if ($flags.Count -ne 1 -or $flags[0].Trim() -cne "- --injection-policy=$policy") {
             throw "Expected exactly one --injection-policy=$policy argument for $version $options"
@@ -34,6 +45,10 @@ function Assert-Render([string]$version, [string[]]$options, [string]$expected, 
 
 $agent = 'DaemonSet'
 $withPolicy = 'DaemonSet,MutatingAdmissionPolicy,MutatingAdmissionPolicyBinding'
+Assert-Render '1.36.4' @('--set','provider.enabled=true') $agent
+Assert-Render '1.36.4' @('--set','provider.enabled=true','--set','provider.railInventory=true') $agent
+Assert-Render '1.36.4' @('--set','provider.railInventory=true') '' 'requires provider.enabled'
+Assert-Render '1.36.4' @('--set-string','provider.enabled=typo') '' 'provider settings must be boolean'
 foreach ($version in '1.35.0', '1.36.4') {
     Assert-Render $version @() $agent
     Assert-Render $version @('--set', 'admission.enabled=false') $agent

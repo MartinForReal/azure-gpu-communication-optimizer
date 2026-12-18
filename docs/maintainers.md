@@ -6,7 +6,7 @@ Use a clean Linux checkout, Go (CI pins 1.27.4), PowerShell 7.3+, Helm (CI
 pins 4.3.2), Python 3.10+, Docker and actionlint.
 
 ```sh
-gofmt -l ./*.go       # expect no output
+gofmt -l ./*.go chart/*.go profiles/*.go topology/*.go  # expect no output
 go mod tidy -diff
 go vet ./...
 go test -race -shuffle=on -cover ./...
@@ -24,6 +24,10 @@ local file targets, not remote URLs or anchors. See [validation](../VALIDATION.m
 for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
 
 ### Placement checks
+
+Run the [provider smoke test](../VALIDATION.md#local-provider-validation)
+with the same binary that you intend to package. Keep the chart's SKU list,
+profile parser and driver SDK in sync; they share the embedded catalog.
 
 1. [Build from source](../README.md#build-and-inspect) and run the
    [offline example](dra-scheduling.md#try-two-workers-offline) with `jq`.

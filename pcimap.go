@@ -18,10 +18,11 @@ type pciEndpoint struct {
 }
 
 type pciMapReport struct {
-	SKU     string                 `json:"sku"`
-	Source  string                 `json:"source"`
-	Digest  string                 `json:"profileSHA256"`
-	Devices map[string]pciEndpoint `json:"devices"`
+	SKU             string                 `json:"sku"`
+	Source          string                 `json:"source"`
+	Digest          string                 `json:"profileSHA256"`
+	Devices         map[string]pciEndpoint `json:"devices"`
+	IncompletePorts bool                   `json:"incompletePorts,omitempty"`
 }
 
 // Endpoint identity comes from the guest. Only group membership comes from
@@ -38,8 +39,8 @@ func pciMapping(o options, profileOnly bool) (pciMapReport, error) {
 	m = pciMapReport{SKU: o.sku, Source: "profile-only", Digest: t.Digest, Devices: make(map[string]pciEndpoint)}
 	attach := func(bdf string, d pciEndpoint) {
 		if (d.Kind == "gpu" && slices.Contains(t.GPUs, bdf)) || (d.Kind == "ib" && slices.Contains(t.NICs, bdf)) {
-			d.Group = t.groups[bdf]
-			numa := t.numa[bdf]
+			d.Group = t.Groups[bdf]
+			numa := t.NUMA[bdf]
 			d.ProfileNUMA = &numa
 		}
 		m.Devices[bdf] = d
@@ -59,6 +60,7 @@ func pciMapping(o options, profileOnly bool) (pciMapReport, error) {
 	}
 	m.Source = "guest+profile"
 	for bdf, d := range n.Devices {
+		m.IncompletePorts = m.IncompletePorts || d.IncompletePorts
 		if d.Vendor == "0x10de" && strings.HasPrefix(d.Class, "0x03") {
 			attach(bdf, pciEndpoint{Kind: "gpu", NUMA: d.NUMA, UUID: d.UUID})
 			continue

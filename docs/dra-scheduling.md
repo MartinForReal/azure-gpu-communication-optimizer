@@ -110,6 +110,8 @@ time slicing or multiple logical devices per address.
 **Driver attributes:** both drivers must publish a dedicated string key whose
 values match `ndv5-01` through `ndv5-08`. The example key is not a built-in
 Azure attribute. Selectors reject values inconsistent with the profile.
+Driver authors can use the [node-local Go adapters](local-provider.md#integrate-a-driver)
+to obtain this attribute. The provider alone does not add it to either driver.
 
 ```sh
 bin/agent --sku Standard_ND96isr_H100_v5 --claim attribute --pairs 2 \

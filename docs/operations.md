@@ -40,6 +40,10 @@ kubectl --context "$CTX" get resourceslices.resource.k8s.io -o yaml
 
 ## Settings
 
+See [local provider operations](local-provider.md) for `provider.enabled`,
+`provider.railInventory`, its private metrics and the `--check-path` diagnostic.
+The agent readiness probe below does not check the provider.
+
 | Helm value | Binary equivalent | Default / effect |
 | --- | --- | --- |
 | `image` | — | Required from source; releases pin a digest. |

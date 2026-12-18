@@ -89,7 +89,7 @@ func (m *manifests) render(in io.Reader, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if t.sku != m.SKU {
+		if t.SKU != m.SKU {
 			return fmt.Errorf("use canonical --sku spelling")
 		}
 		return renderPlacement(in, out, m.SKU, m.Name, m.domain, m.domainKey, m.tierKey)

@@ -7,10 +7,11 @@ import (
 	"net/netip"
 	"os"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	sdk "github.com/MartinForReal/azure-gpu-communication-optimizer/topology"
 )
 
 // These are observations, not the runtime's validated, immutable mount snapshot.
@@ -24,15 +25,16 @@ type nodeCapture struct {
 }
 
 type pciObservation struct {
-	Vendor     string   `json:"vendor"`
-	Class      string   `json:"class"`
-	DeviceID   string   `json:"deviceID,omitempty"`
-	Path       string   `json:"path,omitempty"`
-	NUMA       *int     `json:"numa,omitempty"`
-	UUID       string   `json:"uuid,omitempty"`
-	Verbs      []string `json:"verbs,omitempty"`
-	Interfaces []string `json:"interfaces,omitempty"`
-	Ports      []ibPort `json:"ports,omitempty"`
+	Vendor          string   `json:"vendor"`
+	Class           string   `json:"class"`
+	DeviceID        string   `json:"deviceID,omitempty"`
+	Path            string   `json:"path,omitempty"`
+	NUMA            *int     `json:"numa,omitempty"`
+	UUID            string   `json:"uuid,omitempty"`
+	Verbs           []string `json:"verbs,omitempty"`
+	Interfaces      []string `json:"interfaces,omitempty"`
+	Ports           []ibPort `json:"ports,omitempty"`
+	IncompletePorts bool     `json:"incompletePorts,omitempty"`
 }
 
 type ibPort struct {
@@ -94,7 +96,35 @@ func (s deviceTree) readPort(dir, adapter string, number int) ibPort {
 	return p
 }
 
-var bdfPattern = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$`)
+// An unknown link layer must not be filtered as if it were confirmed
+// Ethernet: the remaining active port could falsely appear unique.
+func (s deviceTree) observePorts(dir string, d *pciObservation) {
+	adapters, err := fs.ReadDir(s, dir+"/infiniband")
+	if err != nil {
+		d.IncompletePorts = !os.IsNotExist(err)
+		return
+	}
+	for _, a := range adapters {
+		path := dir + "/infiniband/" + a.Name() + "/ports"
+		ports, err := fs.ReadDir(s, path)
+		if err != nil || len(ports) == 0 {
+			d.IncompletePorts = true
+			continue
+		}
+		for _, entry := range ports {
+			num, err := strconv.Atoi(entry.Name())
+			if err != nil || num < 1 || num > 255 {
+				d.IncompletePorts = true
+				continue
+			}
+			p := s.readPort(path+"/"+entry.Name(), a.Name(), num)
+			if p.Layer != "InfiniBand" && p.Layer != "Ethernet" {
+				d.IncompletePorts = true
+			}
+			d.Ports = append(d.Ports, p)
+		}
+	}
+}
 
 // captureNode never looks up metadata, contacts Kubernetes, or publishes XML.
 func captureNode(o options, uid string, at time.Time) (nodeCapture, error) {
@@ -131,7 +161,7 @@ func capturePCI(o options, uid string, at time.Time) (nodeCapture, error) {
 	}
 	for _, entry := range devices {
 		bdf := entry.Name()
-		if !bdfPattern.MatchString(bdf) {
+		if !sdk.ValidBDF(bdf) {
 			continue
 		}
 		dir := base + "/" + bdf
@@ -150,14 +180,7 @@ func capturePCI(o options, uid string, at time.Time) (nodeCapture, error) {
 		case d.Vendor == "0x15b3" && strings.HasPrefix(d.Class, "0x02"):
 			d.Interfaces = s.entries(dir + "/net")
 			d.Verbs = s.entries(dir + "/infiniband_verbs")
-			for _, adapter := range s.entries(dir + "/infiniband") {
-				ports := dir + "/infiniband/" + adapter + "/ports"
-				for _, num := range s.entries(ports) {
-					if i, e := strconv.Atoi(num); e == nil && i > 0 {
-						d.Ports = append(d.Ports, s.readPort(ports+"/"+num, adapter, i))
-					}
-				}
-			}
+			s.observePorts(dir, &d)
 		default:
 			continue
 		}

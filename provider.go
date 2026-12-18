@@ -3,9 +3,10 @@ package main
 import (
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
+
+	sdk "github.com/MartinForReal/azure-gpu-communication-optimizer/topology"
 )
 
 type nodeReport struct {
@@ -19,16 +20,6 @@ type nodeReport struct {
 	Issues          []string            `json:"issues"`
 }
 
-var guidPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
-
-func normalizedPCI(id string) string {
-	id = strings.ToLower(id)
-	if len(id) == 16 {
-		id = strings.TrimPrefix(id, "0000")
-	}
-	return id
-}
-
 // Consider every identifier together. Multiple ports on one PCI function
 // are fine; multiple matching functions or a conflicting ID are not.
 func resolveGrant(g grant, devices map[string]pciObservation) string {
@@ -40,7 +31,7 @@ func resolveGrant(g grant, devices map[string]pciObservation) string {
 	}
 	found := ""
 	for bdf, d := range devices {
-		if g.PCI != "" && normalizedPCI(g.PCI) != bdf || g.DRAPCI != "" && normalizedPCI(g.DRAPCI) != bdf || g.UUID != "" && d.UUID != g.UUID {
+		if g.PCI != "" && sdk.CanonicalBDF(g.PCI) != bdf || g.DRAPCI != "" && sdk.CanonicalBDF(g.DRAPCI) != bdf || g.UUID != "" && d.UUID != g.UUID {
 			continue
 		}
 		if g.Adapter != "" && !slices.ContainsFunc(d.Ports, func(p ibPort) bool { return p.Adapter == g.Adapter }) {
@@ -62,8 +53,8 @@ func inspect(n nodeCapture) (nodeReport, error) {
 	if err != nil {
 		return nodeReport{}, err
 	}
-	r := nodeReport{Inventory: n, ProfileDigest: t.Digest, Candidates: t.candidates, Grants: map[string]string{}, Active: map[string]string{}, Issues: []string{}}
-	r.ProfileNUMA = t.numa
+	r := nodeReport{Inventory: n, ProfileDigest: t.Digest, Candidates: t.Candidates, Grants: map[string]string{}, Active: map[string]string{}, Issues: []string{}}
+	r.ProfileNUMA = t.NUMA
 	for _, gpu := range t.GPUs {
 		d := n.Devices[gpu]
 		if d.Vendor != "0x10de" || !strings.HasPrefix(d.Class, "0x03") {
@@ -80,11 +71,14 @@ func inspect(n nodeCapture) (nodeReport, error) {
 	}
 	seen := map[string]bool{}
 	for _, bdf := range slices.Sorted(maps.Keys(n.Devices)) {
-		if !bdfPattern.MatchString(bdf) {
+		if !sdk.ValidBDF(bdf) {
 			return nodeReport{}, fmt.Errorf("invalid inventory BDF %q", bdf)
 		}
 		d := n.Devices[bdf]
-		if expected, ok := t.numa[bdf]; ok && d.NUMA != nil && *d.NUMA >= 0 && *d.NUMA != expected {
+		if d.IncompletePorts {
+			r.Issues = append(r.Issues, "incomplete port discovery at "+bdf)
+		}
+		if expected, ok := t.NUMA[bdf]; ok && d.NUMA != nil && *d.NUMA >= 0 && *d.NUMA != expected {
 			r.NUMADifferences = append(r.NUMADifferences, bdf)
 		}
 		if d.UUID != "" {
@@ -100,7 +94,7 @@ func inspect(n nodeCapture) (nodeReport, error) {
 				continue
 			}
 			seen[key] = true
-			if p.Layer != "InfiniBand" || !guidPattern.MatchString(p.GUID) || p.GUID == "0000000000000000" {
+			if p.Layer != "InfiniBand" || !sdk.ValidPortGUID(p.GUID) {
 				continue
 			}
 			if seen[p.GUID] {
