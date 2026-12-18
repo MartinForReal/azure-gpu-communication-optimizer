@@ -1,5 +1,47 @@
 # Validation
 
+**Match the test to the question.** The offline example checks generated JSON.
+The scheduler test checks allocations on synthetic devices. The H200 test
+measures the runtime XML path, **not** the placement tools.
+
+## Local provider validation
+
+On Linux, run `python3 test/verify-provider.py bin/agent` after the
+[source build](README.md#build-and-inspect). This starts a real provider
+on a Unix socket with synthetic GPU and IB directories, exercises the
+`--check-path` client with an explicitly supplied observation, reads the
+counter endpoint and checks cleanup. No drivers or hardware are required.
+
+The Go suite also exercises atomic replacement, expiry and crash recovery,
+unavailable NICs, mismatched grants, unreadable ports, duplicate GUIDs inside
+and outside the profile, expiring rail hints and counter resets. These tests
+do not establish adoption by third-party drivers or identify traffic by Pod.
+
+## Scheduler validation
+
+The [two-worker walkthrough](docs/dra-scheduling.md#try-two-workers-offline)
+uses a synthetic NodeList and the embedded H100 profile. To test allocation
+separately, run the [disposable kind harness](test/verify-dra.py) with
+`python3 test/verify-dra.py bin/agent` from the repository root. See
+[prerequisites](docs/dra-scheduling.md#reproduce-the-scheduler-test).
+
+Two local runs used the Kubernetes 1.37.0 scheduler, synthetic ResourceSlices
+and the `DRADerivedAttributes` gate enabled. The observed results were:
+
+- **Exact:** group `ndv5-04` allocated `gpu-04` and `nic-04`.
+- **Busy NIC:** reserving only `nic-02` left the exact group 02 Pod
+  unschedulable despite other free NICs. The scheduler did not substitute one.
+- **Flexible:** the derived claim received two distinct matched pairs and
+  the driver-attribute claim received a third. The choice of free groups is
+  not an ordering guarantee.
+
+No real node drivers were registered. Device preparation stopped after
+allocation (`FailedPrepareDynamicResources`); no GPU workload ran. Separately,
+server-side dry runs checked Kueue v0.21.2 Topology and ResourceFlavor and
+NFD v0.20.1 NodeFeatureRule schemas. This does not test controller reconciliation,
+AKS support, real fabric connectivity or performance. For a live trial, check
+[each stage](docs/operations.md#where-did-the-worker-stop) before benchmarking.
+
 ## Hardware validation (NDv5 H200, 2026-12-15)
 
 [Kevin Cho (@chokevin)](https://github.com/chokevin) tested `v0.1.0-alpha.4`

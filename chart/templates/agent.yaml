@@ -1,4 +1,6 @@
 {{- $skus := list -}}
+{{- if or (not (kindIs "bool" .Values.provider.enabled)) (not (kindIs "bool" .Values.provider.railInventory)) }}{{ fail "provider settings must be boolean" }}{{ end -}}
+{{- if and .Values.provider.railInventory (not .Values.provider.enabled) }}{{ fail "railInventory requires provider.enabled" }}{{ end -}}
 {{- range $family, $profile := .Files.Get "profiles.json" | fromJson -}}
   {{- $skus = concat $skus $profile.skus -}}
 {{- end -}}
@@ -76,7 +78,42 @@ spec:
             - {name: sys, mountPath: /host-sys, readOnly: true}
             - {name: gpus, mountPath: /host-gpus, readOnly: true}
             - {name: state, mountPath: /var/lib/azure-gpu-topology}
+        {{- if .Values.provider.enabled }}
+        - name: topology-provider
+          image: {{ .Values.image | quote }}
+          args:
+            - --topology-provider
+            - --sysfs=/host-sys
+            - --sku={{ .Values.sku }}
+            {{- if .Values.provider.railInventory }}
+            - --rail-file=/etc/agco/rails.json
+            {{- end }}
+          securityContext:
+            runAsUser: 0
+            privileged: false
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          volumeMounts:
+            - {name: sys, mountPath: /host-sys, readOnly: true}
+            - {name: provider, mountPath: /run/agco}
+            {{- if .Values.provider.railInventory }}
+            - {name: rails, mountPath: /etc/agco, readOnly: true}
+            {{- end }}
+        {{- end }}
       volumes:
+        {{- if .Values.provider.enabled }}
+        - name: provider
+          hostPath: {path: /run/agco, type: DirectoryOrCreate}
+        {{- if .Values.provider.railInventory }}
+        - name: rails
+          hostPath: {path: /etc/agco, type: DirectoryOrCreate}
+        {{- end }}
+        {{- end }}
         - name: nri
           hostPath: {path: /var/run/nri, type: Directory}
         - name: sys

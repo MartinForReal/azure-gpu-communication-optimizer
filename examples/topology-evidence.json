@@ -1,0 +1,57 @@
+{
+  "previewDomain": "demo-one-path",
+  "nodes": [
+    {
+      "uid": "uid-a", "name": "demo-a", "sku": "Standard_ND96isr_H100_v5",
+      "observedAt": "2026-01-01T00:00:00Z",
+      "grants": [{"id":"test-nic","pciAddress":"0104:00:00.0","rdmaDevice":"mlx5_7"}],
+      "devices": {
+        "0001:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "0002:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "0003:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "0008:00:00.0": {"vendor":"0x10de","class":"0x030200","uuid":"GPU-demo-a","numa":0},
+        "0009:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "000a:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "000b:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "000c:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "0101:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0102:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0103:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0104:00:00.0": {"vendor":"0x15b3","class":"0x020700","numa":0,"verbs":["uverbs6"],
+          "ports":[{"adapter":"mlx5_7","number":1,"guid":"1111111111111111","layer":"InfiniBand","state":"4: ACTIVE"}]},
+        "0105:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0106:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0107:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0108:00:00.0": {"vendor":"0x15b3","class":"0x020700"}
+      }
+    },
+    {
+      "uid": "uid-b", "name": "demo-b", "sku": "Standard_ND96isr_H100_v5",
+      "observedAt": "2026-01-01T00:00:00Z",
+      "devices": {
+        "0001:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "0002:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "0003:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "0008:00:00.0": {"vendor":"0x10de","class":"0x030200","uuid":"GPU-demo-b","numa":0},
+        "0009:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "000a:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "000b:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "000c:00:00.0": {"vendor":"0x10de","class":"0x030200"},
+        "0101:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0102:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0103:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0104:00:00.0": {"vendor":"0x15b3","class":"0x020700","numa":0,
+          "ports":[{"adapter":"mlx5_1","number":1,"guid":"2222222222222222","layer":"InfiniBand","state":"4: ACTIVE"}]},
+        "0105:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0106:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0107:00:00.0": {"vendor":"0x15b3","class":"0x020700"},
+        "0108:00:00.0": {"vendor":"0x15b3","class":"0x020700"}
+      }
+    }
+  ],
+  "paths": {"demo-path":{"uid-a":"1111111111111111","uid-b":"2222222222222222"}},
+  "tests": [
+    {"from":"uid-a","to":"uid-b","fromGUID":"1111111111111111","toGUID":"2222222222222222","at":"2026-01-01T00:01:00Z","passed":true},
+    {"from":"uid-b","to":"uid-a","fromGUID":"2222222222222222","toGUID":"1111111111111111","at":"2026-01-01T00:02:00Z","passed":true}
+  ]
+}

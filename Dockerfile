@@ -4,7 +4,10 @@ COPY go.mod go.sum ./
 RUN go mod download && go mod verify
 COPY *.go ./
 COPY profiles/ profiles/
+COPY topology/ topology/
+COPY chart/catalog.go chart/catalog.go
 COPY chart/profiles.json chart/profiles.json
+COPY examples/topology-evidence.json examples/topology-evidence.json
 ARG VERSION=dev
 ARG REVISION=unknown
 RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false \

@@ -5,7 +5,44 @@ the `agco` release in `agco-system` and an explicit validation context `CTX`.
 Do not run the host service alongside the DaemonSet. The agent is optional:
 containers created while it is absent may start without any adjustment.
 
+## Where did the worker stop?
+
+For a [paired DRA workload](dra-scheduling.md), start with the **first missing
+result**. The runtime agent cannot repair a queue or change a device grant.
+Set `CTX`, `NS` and `JOB` to the validation context, namespace and Job name.
+Use read access to that namespace and, for driver inventory, cluster-wide
+list access to DeviceClasses and ResourceSlices. The offline CLI needs neither.
+
+```sh
+kubectl --context "${CTX:?}" -n "${NS:?}" describe job "${JOB:?}"
+kubectl --context "$CTX" -n "$NS" describe pods -l "batch.kubernetes.io/job-name=$JOB"
+kubectl --context "$CTX" -n "$NS" get resourceclaims.resource.k8s.io -o yaml
+kubectl --context "$CTX" get deviceclasses.resource.k8s.io
+kubectl --context "$CTX" get resourceslices.resource.k8s.io -o yaml
+```
+
+1. **Suspended Job, no Pods.** With `--queue`, inspect the Kueue Workload's
+   admission conditions, LocalQueue, flavor and quota. A preference for a
+   nearby switch does not relax the hard domain or SKU requirements.
+2. **Pending Pod, no allocation.** Check scheduling events and node eligibility.
+   For two concurrent workers, check two distinct hostnames. Compare class names
+   and PCI attribute keys and values with the generated selectors. An exact
+   request for `ndv5-04` must wait if `0104:00:00.0` is busy on every eligible host.
+3. **Allocated claim, device preparation failed.** Follow the Pod's claim name
+   to `status.allocation.devices.results`. Match each driver, pool and device
+   against its ResourceSlice on the selected node. For `FailedPrepareDynamicResources`,
+   inspect kubelet events and the respective node driver. Missing drivers are
+   intentional **only** in the [synthetic scheduler test](../VALIDATION.md#scheduler-validation).
+4. **Worker running, wrong path or slow traffic.** Check the [mount](#missing-mount-or-nic-hint),
+   then compare NCCL's selected transport and per-port traffic with the
+   [allocated devices](user-guide.md#inspect-gpu-and-ib-device-identity).
+   A matched pair does not prove that the application used it.
+
 ## Settings
+
+See [local provider operations](local-provider.md) for `provider.enabled`,
+`provider.railInventory`, its private metrics and the `--check-path` diagnostic.
+The agent readiness probe below does not check the provider.
 
 | Helm value | Binary equivalent | Default / effect |
 | --- | --- | --- |

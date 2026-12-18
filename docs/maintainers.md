@@ -6,7 +6,7 @@ Use a clean Linux checkout, Go (CI pins 1.27.4), PowerShell 7.3+, Helm (CI
 pins 4.3.2), Python 3.10+, Docker and actionlint.
 
 ```sh
-gofmt -l ./*.go       # expect no output
+gofmt -l ./*.go chart/*.go profiles/*.go topology/*.go  # expect no output
 go mod tidy -diff
 go vet ./...
 go test -race -shuffle=on -cover ./...
@@ -22,6 +22,22 @@ uses the image executable in the [containerd test](../VALIDATION.md#containerd-c
 It never pushes to GHCR. The Markdown check validates
 local file targets, not remote URLs or anchors. See [validation](../VALIDATION.md)
 for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
+
+### Placement checks
+
+Run the [provider smoke test](../VALIDATION.md#local-provider-validation)
+with the same binary that you intend to package. Keep the chart's SKU list,
+profile parser and driver SDK in sync; they share the embedded catalog.
+
+1. [Build from source](../README.md#build-and-inspect) and run the
+   [offline example](dra-scheduling.md#try-two-workers-offline) with `jq`.
+   Keep the fixture synthetic. Check the exact selectors, suspended two-worker
+   Job and placement levels together when profile or flag defaults change.
+2. [Chart verification](../test/verify-chart.sh) includes server-side dry runs
+   for exact and driver-attribute requests. This checks API acceptance only.
+3. For allocation changes, run the separate [scheduler test](../VALIDATION.md#scheduler-validation).
+   Preserve the busy-NIC negative control. Do not report the synthetic
+   allocation as a successful Pod start or a hardware benchmark.
 
 ## Maintenance
 

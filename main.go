@@ -127,7 +127,96 @@ func main() {
 	plan := flag.Bool("plan", false, "read one NRI CreateContainerRequest JSON from stdin; print decision, do not connect to NRI")
 	show := flag.Bool("profile", false, "show selected topology inventory without writing files or connecting")
 	showVersion := flag.Bool("version", false, "print build version and revision, then exit")
+	pciMap := flag.Bool("pci-map", false, "map guest GPU and IB PCI addresses to SKU groups; add --profile for the offline reference")
+	capture := flag.Bool("inventory", false, "report the local GPU and IB inventory without NRI, IMDS or writes")
+	uid := flag.String("node-uid", "", "node UID for --inventory")
+	name := flag.String("node-name", "", "optional Kubernetes node name for --inventory")
+	report := flag.Bool("topology-report", false, "evaluate offline inventory and peer evidence from stdin")
+	asOf := flag.String("as-of", "", "RFC3339 replay clock for --topology-report (default: now)")
+	maxAge := flag.Duration("max-age", time.Hour, "inventory and test lifetime for --topology-report")
+	provider := flag.Bool("topology-provider", false, "serve fresh topology and IB counters locally without NRI")
+	dir := flag.String("provider-dir", "/run/agco/provider", "private directory for the local topology file and Unix socket")
+	railFile := flag.String("rail-file", "", "optional trusted IB switch and rail inventory for --topology-provider")
+	checkPath := flag.Bool("check-path", false, "compare one assigned GPU and NIC and optional runtime port on stdin with live local topology")
+	m := manifestFlags(flag.CommandLine)
 	flag.Parse()
+	if requested, err := localMode(flag.CommandLine, *provider, *checkPath); err != nil {
+		log.Fatal(err)
+	} else if requested {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		if *provider {
+			err = serveLocal(ctx, o, *dir, *railFile)
+		} else {
+			err = checkLocalPath(ctx, *dir, os.Stdin, os.Stdout)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if requested, err := m.requested(flag.CommandLine); err != nil {
+		log.Fatal(err)
+	} else if requested {
+		m.SKU = o.sku
+		if err := m.render(os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "node-name", "node-uid":
+			if !*capture {
+				log.Fatalf("--%s requires --inventory", f.Name)
+			}
+		case "as-of", "max-age":
+			if !*report {
+				log.Fatalf("--%s requires --topology-report", f.Name)
+			}
+		}
+	})
+	if *pciMap {
+		if *capture || *report || *plan || *showVersion || flag.NArg() != 0 {
+			log.Fatal("--pci-map is a standalone mode; only --profile can be combined with it")
+		}
+		m, err := pciMapping(o, *show)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err = json.NewEncoder(os.Stdout).Encode(m); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *capture || *report {
+		if *capture && *report || *plan || *show || *showVersion || flag.NArg() != 0 {
+			log.Fatal("choose exactly one reporting mode")
+		}
+		now := time.Now().UTC()
+		if *capture {
+			n, err := captureNode(o, *uid, now)
+			if err != nil {
+				log.Fatal(err)
+			}
+			n.Name = *name
+			if err = json.NewEncoder(os.Stdout).Encode(n); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		if *asOf != "" {
+			var err error
+			now, err = time.Parse(time.RFC3339, *asOf)
+			if err != nil {
+				log.Fatal(err)
+			}
+		}
+		if err := replay(os.Stdin, os.Stdout, now, *maxAge); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if *showVersion {
 		fmt.Printf("agco %s %s\n", version, revision)
 		return

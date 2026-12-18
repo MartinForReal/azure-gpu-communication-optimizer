@@ -1,5 +1,20 @@
 # Release notes
 
+## Unreleased
+
+- [Share live GPU–NIC topology](docs/local-provider.md) with trusted local
+  consumers via an opt-in provider, Go adapters and a private Unix socket.
+  Inspect an assigned pair, external rail hints and cumulative port traffic.
+- [Map GPU and InfiniBand PCI addresses](docs/topology-information-provider.md#map-one-node)
+  from a supported SKU profile or compare it with guest inventory. Peer
+  evidence replay is optional.
+- [Render paired NDv5 DRA claims and worker Jobs](docs/dra-scheduling.md#try-two-workers-offline)
+  and [Kueue placement objects](docs/fabric-placement.md). An optional
+  [NFD rule](integrations/nfd/README.md) supplies a switch preference.
+
+These tools require a source checkout. The default installation is unchanged.
+See [what the scheduler test covers](VALIDATION.md#scheduler-validation).
+
 ## v0.1.0
 
 The first stable AGCO release ships a Linux amd64 node agent, a container
