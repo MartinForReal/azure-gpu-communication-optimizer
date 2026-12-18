@@ -217,6 +217,58 @@ with that release. The prefix identifies AGCO settings, not a managed AKS featur
 
 ## Workload settings
 
+### Choose how to set the topology path
+
+**Use one owner.** Update the worker Pod template, not the launcher alone.
+Recreate workers for a change to take effect. A running container's environment
+cannot be updated by changing a Pod annotation.
+
+- **Agent-managed:** set Helm `mode: explicit` on the agent, then put
+  `gpu-topology.aks.azure.com/inject: "true"` on the Pod template's metadata.
+  Keep `NCCL_TOPO_FILE` and `NCCL_CONF_FILE` unset. The NRI adjustment mounts
+  `/run/azure-gpu-topology/topology.xml` read-only and sets `NCCL_TOPO_FILE`
+  inside eligible containers only. Check inside the container, not the API's
+  Pod YAML. Default `mode: native` instead mounts the NCCL fallback file at
+  `/var/run/nvidia-topologyd/virtualTopology.xml` without adding that variable.
+- **Workload-managed:** to use a custom path visible in the Pod spec, create a
+  versioned ConfigMap from the right XML in the workload namespace. Example
+  for a dedicated H100 NDv5 pool from the repository root:
+
+```sh
+kubectl --context "${CTX:?}" -n "${NS:?}" create configmap ndv5-topology-v1 --from-file=topo.xml=profiles/ndv5-topo.xml
+```
+
+Merge this fragment into your worker template. Preserve the image, GPU/NIC
+requests and other settings. Reserve an unused mount directory.
+
+```yaml
+metadata:
+  annotations:
+    gpu-topology.aks.azure.com/inject: "false"
+spec:
+  nodeSelector:
+    node.kubernetes.io/instance-type: Standard_ND96isr_H100_v5
+  containers:
+  - name: worker
+    env:
+    - name: NCCL_TOPO_FILE
+      value: /opt/worker-topology/topo.xml
+    volumeMounts:
+    - name: topology
+      mountPath: /opt/worker-topology
+      readOnly: true
+  volumes:
+  - name: topology
+    configMap:
+      name: ndv5-topology-v1
+```
+
+For either explicit path, check `printenv NCCL_TOPO_FILE` and `test -r
+"$NCCL_TOPO_FILE"` inside the actual worker. Verify NCCL loaded that file in
+its initialization logs. If a launcher filters environment variables, pass
+the setting through to each rank. This selects an XML model, not an IB route.
+
+
 Put annotations on the **Pod template**. In a Deployment that is
 `spec.template.metadata.annotations`. For LeaderWorkerSet check both leader
 and worker Pod templates. For disaggregated serving check both prefill and

@@ -50,12 +50,14 @@ def check(agent, root, export):
     if [devices[bdf + ':00:00.0']['localityGroup'] for bdf in ('0008', '0101', '0104')] != [
             'ndv5-04', 'ndv5-01', 'ndv5-04']:
         raise RuntimeError('same-NUMA endpoints lost their distinct XML groups')
+    # Entirely synthetic PCI addresses, port IDs and rail names in a private fixture.
     inventory = root / 'rails.json'
+    inventory.touch(mode=0o600, exist_ok=False)
     now = datetime.now(timezone.utc)
-    trusted = {'sku': SKU, 'fabric': 'lab', 'expiresAt': (now + timedelta(minutes=2)).isoformat(),
+    sample_layout = {'sku': SKU, 'fabric': 'lab', 'expiresAt': (now + timedelta(minutes=2)).isoformat(),
                'ports': [{'pci': f'{0x101 + i:04x}:00:00.0', 'guid': f'{i+1:016x}', 'rail': f'r{7-i}'}
                          for i in range(8)]}
-    inventory.write_text(json.dumps(trusted))
+    inventory.write_text(json.dumps(sample_layout))
     args += ['--rail-inventory', inventory]
     report = json.loads(subprocess.check_output([*args, '--pci-map']))
     if not report.get('railProfile') or report.get('fabric') != 'lab':
@@ -64,12 +66,12 @@ def check(agent, root, export):
     if not report['profileMatched'] or nic['ports'][0]['rail'] != 'r4' or nic['localityGroup'] != 'ndv5-04':
         raise RuntimeError('failed to resolve independently supplied rail')
     for key, bad in [('expiresAt', now.isoformat()), ('sku', 'wrong'), ('fabric', 'x\nunsafe=true'),
-                     ('ports', trusted['ports'][:-1]), ('ports', trusted['ports'][1:] + [trusted['ports'][1]]),
-                     ('ports', [dict(p, guid='0000000000000001') for p in trusted['ports']])]:
-        inventory.write_text(json.dumps({**trusted, key: bad}))
+                     ('ports', sample_layout['ports'][:-1]), ('ports', sample_layout['ports'][1:] + [sample_layout['ports'][1]]),
+                     ('ports', [dict(p, guid='0000000000000001') for p in sample_layout['ports']])]:
+        inventory.write_text(json.dumps({**sample_layout, key: bad}))
         if subprocess.run([*args, '--pci-map'], capture_output=True, timeout=5).returncode == 0:
             raise RuntimeError(f'accepted invalid rail inventory: {key}')
-    inventory.write_text(json.dumps(trusted))
+    inventory.write_text(json.dumps(sample_layout))
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         addr = '127.0.0.1:' + str(sock.getsockname()[1])
