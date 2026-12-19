@@ -1,12 +1,30 @@
 """Join private benchmark evidence without returning host or device identifiers."""
 
+from datetime import timedelta
+import hashlib
+import io
+from pathlib import Path
 import re
+from typing import NamedTuple
 
-from nccl_channels import parse_rank
+from nccl_channels import NCCL_VERSION, connector_key, parse_rank
 from nccl_results import parse_results
-from trial_input import MAX_INPUT_BYTES
-from trial_profile import PROFILE, counter_delta, timestamp, valid_id
-from trial_worker import MODES, Withheld, check_plan, check_snapshot, load, require
+from trial_input import read_input
+from trial_profile import MODES, PROFILE, Withheld, check_plan, counter_delta, require, timestamp, valid_id
+from trial_worker import check_snapshot, evidence_bytes, load
+
+
+class RankCapture(NamedTuple):
+    worker: int
+    folder: Path
+    record: dict
+
+
+class Analysis(NamedTuple):
+    report: dict
+    workload: str
+    communicator: str
+    inputs: dict
 
 
 def roster(roots):
@@ -20,26 +38,38 @@ def roster(roots):
             require(type(rank) is int and folder.name == f'rank-{rank}' and rank not in ranks
                     and type(record['localRank']) is int and len(ranks) < 16, 'invalid_rank')
             local.add(record['localRank'])
-            ranks[rank] = (index, folder, record)
-        count = sum(worker == index for worker, _, _ in ranks.values())
-        require(1 <= count <= 8 and local == set(range(count)), 'incomplete_ranks')
+            ranks[rank] = RankCapture(index, folder, record)
+        records = [r.record for r in ranks.values() if r.worker == index]
+        count = len(records)
+        require(1 <= count <= 8 and local == set(range(count))
+                and all(r['localSize'] == count for r in records), 'incomplete_ranks')
     require(len(ranks) >= 2 and set(ranks) == set(range(len(ranks))) and all(
         type(rec['world']) is int and rec['world'] == len(ranks)
         and type(rec['localSize']) is int and rec['localSize'] * len(roots) == len(ranks)
         for _, _, rec in ranks.values()), 'incomplete_ranks')
+    # Even the last starter must have participated before the first rank exited.
+    starts, ends = [], []
+    for _, _, rec in ranks.values():
+        start, end = timestamp(rec['startedAt']), timestamp(rec['endedAt'])
+        require(start < end, 'invalid_interval')
+        if rec['plan'] is not None:
+            expiry = timestamp(rec['plan']['expiresAt'])
+            require(start < expiry <= start + timedelta(minutes=3), 'invalid_window')
+        starts.append(start)
+        ends.append(end)
+    require(max(starts) < min(ends), 'disjoint_ranks')
     return ranks
 
 
-def read_text(path):
-    with path.open('rb') as f:
-        raw = f.read(MAX_INPUT_BYTES + 1)
-    require(len(raw) <= MAX_INPUT_BYTES, 'oversized_log')
-    return raw.decode('utf-8')
+def evidence(path, record):
+    raw = evidence_bytes(path)
+    require(hashlib.sha256(raw).hexdigest() == record['files'][path.name], 'changed_capture')
+    return raw
 
 
 def read_rank(folder, record):
     try:
-        raw = read_text(folder / 'nccl.log')
+        raw = evidence(folder / 'nccl.log', record).decode('utf-8')
         log = parse_rank(raw)
     except (OSError, ValueError):
         raise Withheld('invalid_rank_log') from None
@@ -53,7 +83,8 @@ def read_rank(folder, record):
 
 
 def inventory(folder, record, seen, used_gpus):
-    before, after = (load(folder / name) for name in ('before.json', 'after.json'))
+    before, after = (read_input(io.BytesIO(evidence(folder / name, record)))
+                     for name in ('before.json', 'after.json'))
     plan = record['plan']
     local_only = record['world'] == record['localSize']
     for snapshot in (before, after):
@@ -93,21 +124,23 @@ def inventory(folder, record, seen, used_gpus):
 
 
 def transport(ranks, logs, inventories, mode, reasons):
-    counts = dict(ib=0, socket=0, other=0, gdr=0, proxy=0, crossRail=0)
-    counts['nonlocal'] = 0
+    counts = {key: 0 for key in ('ib', 'socket', 'roce', 'other', 'gdr', 'proxy', 'crossRail', 'nonlocal')}
     edges = {}
     paths = [[] for _ in inventories]
     for rank in sorted(logs):
         log = logs[rank]
-        worker = ranks[rank][0]
+        worker = ranks[rank].worker
         gpus, ports = inventories[worker]
         selected = {'send': set(), 'receive': set()}
         for ch in log['channels']:
             direction = ch['direction']
-            key = (ch['channel'], ch['connection'], ch['sender'], ch['receiver'])
-            if ranks[ch['sender']][0] == ranks[ch['receiver']][0]:
+            key = connector_key(ch)
+            peer = ch['receiver'] if direction == 'send' else ch['sender']
+            require(logs[peer]['nvml'] == ch['peerNvml'], 'peer_gpu_mismatch')
+            if ranks[ch['sender']].worker == ranks[ch['receiver']].worker:
                 reasons.add('intra_worker_net')
             edge = edges.setdefault(key, {})
+            edge[direction] = None  # Observed, even if the port or rail cannot be resolved.
             counts[ch['transport']] += 1
             if ch['transport'] != 'ib':
                 reasons.add('non_ib_channel')
@@ -129,7 +162,7 @@ def transport(ranks, logs, inventories, mode, reasons):
                 counts['nonlocal'] += 1
                 reasons.add('nonlocal_port')
             rail = port['railIndex']
-            if mode != 'baseline' and ch['rail'] != (rail if mode == 'rail-candidate' else None):
+            if mode != 'baseline' and ch['rail'] != (rail if MODES[mode].tagged else None):
                 reasons.add('rail_tag_mismatch')
             edge[direction] = rail
         paths[worker].append(dict(rank=rank, gpuSlot=gpus[log['gpu']],
@@ -168,15 +201,15 @@ def transport(ranks, logs, inventories, mode, reasons):
 
 def analyze(roots):
     ranks = roster(roots)
-    base = ranks[0][2]
+    base = ranks[0].record
     mode = base['mode']
     require(mode in MODES and (base['plan'] is None) == (mode == 'baseline'), 'invalid_mode')
     require(mode == 'baseline' or len(roots) == 2, 'unsupported_layout')
     try:
-        result = parse_results(read_text(ranks[0][1] / 'stdout.txt'))
+        result = parse_results(evidence(ranks[0].folder / 'stdout.txt', base).decode('utf-8'))
     except (OSError, ValueError):
         raise Withheld('invalid_results') from None
-    require(result['nccl'] == '2.32.7' and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
+    require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
     reasons = set()
     logs, inventories, seen = {}, [], set()
     targets, inputs = [], {}
@@ -190,58 +223,68 @@ def analyze(roots):
                         for t in targets), 'mixed_workers')
         targets.append(target)
         if base['plan'] is not None:
-            require(first['plan']['cohort'] == base['plan']['cohort'], 'mixed_cohort')
+            require(all(first['plan'][k] == base['plan'][k] for k in ('cohort', 'placement', 'crossNic')),
+                    'mixed_cohort')
         used_gpus = {result['gpus'][rec['rank']] for _, rec in local}
         gpus, ports, identities = inventory(leader, first, seen, used_gpus)
         inventories.append((gpus, ports))
-        used = set()
+        used, pids = set(), set()
+        host = result['processes'][first['rank']].host
         for folder, record in local:
             require(record['target'] == target and record['plan'] == first['plan'] and
                     all(record[key] == base[key] for key in ('mode', 'sku', 'xmlSha256')), 'mixed_attempt')
-            start, end = timestamp(record['startedAt']), timestamp(record['endedAt'])
-            require(start < end, 'invalid_interval')
+            end = timestamp(record['endedAt'])
             if record['plan'] is not None and end >= timestamp(record['plan']['expiresAt']):
                 reasons.add('expired_during_run')
             if type(record['exitCode']) is not int or record['exitCode'] != 0:
                 reasons.add('failed_process')
             rank = record['rank']
             log = logs[rank] = read_rank(folder, record)
+            process = result['processes'][rank]
+            require(process.host == host and process.pid not in pids
+                    and log['process'] == f'{host}:{process.pid}'
+                    and log['cuda'] == process.cuda == record['localRank'], 'wrong_rank_process')
+            pids.add(process.pid)
             gpu = log['gpu']
             require(gpu in gpus and gpu not in used and result['gpus'][rank] == gpu, 'gpu_mismatch')
             used.add(gpu)
             plan = record['plan']
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
+            selection = (plan['crossNic'], plan['nics'], plan['placement']) if plan else log['filter']
             inputs[rank] = (target['instance'], record['localRank'], record['sku'], gpu, identities,
-                            record['setupSha256'], (plan['crossNic'], plan['nics']) if plan else None)
+                            record['setupSha256'], selection)
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
     if not result['correct']:
         reasons.add('incorrect_result')
     counts, workers = transport(ranks, logs, inventories, mode, reasons)
     digest = base['xmlSha256']
-    report = dict(kind='nccl_trial_capture', mode=mode, ranks=len(ranks), nccl=result['nccl'],
-                scope='one_worker' if len(roots) == 1 else 'two_workers',
-                topology='absent' if digest is None else 'reference' if digest == PROFILE['sha256'] else 'other',
-                status='diagnostic_only' if reasons else 'observed', reasons=sorted(reasons),
-                correct=result['correct'], rows=result['rows'], channels=counts, workers=workers)
-    return report, base['target']['workload'], logs[0]['comm'], inputs
+    report = dict(
+        kind='nccl_trial_capture', mode=mode, ranks=len(ranks), nccl=result['nccl'],
+        scope='one_worker' if len(roots) == 1 else 'two_workers',
+        topology='absent' if digest is None else 'reference' if digest == PROFILE['sha256'] else 'other',
+        status='diagnostic_only' if reasons else 'observed', reasons=sorted(reasons),
+        correct=result['correct'], rows=result['rows'], channels=counts, workers=workers,
+    )
+    return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs)
 
 
 def inspect(roots):
-    return analyze(roots)[0]
+    return analyze(roots).report
 
 
 def pair(control, candidate):
-    a, a_job, a_comm, a_inputs = analyze(control)
-    b, b_job, b_comm, b_inputs = analyze(candidate)
-    require(a_job != b_job and a_comm != b_comm, 'reused_attempt')
-    experiments = {('rail-control', 'rail-candidate'): 'rail',
-                   ('prune-control', 'prune-candidate'): 'prune'}
-    mode = experiments.get((a['mode'], b['mode']))
-    if (a['mode'] == b['mode'] == 'baseline' and a['topology'] == 'absent'
-            and b['topology'] == 'reference'):
-        mode = 'xml'
-    require(mode and a['ranks'] == b['ranks'], 'unmatched_arms')
-    require(a_inputs == b_inputs, 'unmatched_inputs')
+    before, after = analyze(control), analyze(candidate)
+    require(before.workload != after.workload and before.communicator != after.communicator,
+            'reused_attempt')
+    a, b = before.report, after.report
+    control_mode, candidate_mode = MODES[a['mode']], MODES[b['mode']]
+    mode = control_mode.experiment
+    if mode == 'xml':
+        matched = a['topology'] == 'absent' and b['topology'] == 'reference'
+    else:
+        matched = (control_mode.arm, candidate_mode.arm) == ('control', 'candidate')
+    require(matched and mode == candidate_mode.experiment and a['ranks'] == b['ranks'], 'unmatched_arms')
+    require(before.inputs == after.inputs, 'unmatched_inputs')
 
     def rank_ports(run):
         return {path['rank']: path for worker in run['workers'] for path in worker['paths']}

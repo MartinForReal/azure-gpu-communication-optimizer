@@ -9,8 +9,9 @@ import re
 import sys
 
 from locality_plan import attested_nccl_settings, trial_plan, valid_rails
+from nccl_channels import NCCL_VERSION
 from trial_input import read_input
-from trial_profile import PROFILE, counter_delta, reference_devices, timestamp, valid_id
+from trial_profile import PROFILE, Withheld, check_plan, counter_delta, reference_devices, timestamp, valid_id
 
 
 def interval(observation, expiry, now):
@@ -210,6 +211,26 @@ def select_worker(request, result):
     return None
 
 
+def arm_filter(advice, arm):
+    return advice['hcaFilter'] if arm == 'candidate' else advice.get('controlHcaFilter')
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def placement_id(request):
+    # Stable across attempt IDs, Pod replacement and timestamps. Do not compare
+    # leaf names outside the same authority, fabric, inventory generation and rail.
+    scope = {k: request[k] for k in ('authority', 'generation', 'fabric', 'requiredRails')}
+    scope['leaves'] = {
+        w['instance']: {p['rail']: (p['pci'], p['guid'], p['number'], p['leaf'])
+                        for p in w['evidence']['ports'] if p['rail'] in request['requiredRails']}
+        for w in request['workers']
+    }
+    return fingerprint(scope)
+
+
 def worker_plan(request, result, target, arm, tag_rails):
     # Send just this target's grant to the benchmark. Keep peer records and
     # fabric inventory at the operator. A digest detects mixed input snapshots.
@@ -217,25 +238,37 @@ def worker_plan(request, result, target, arm, tag_rails):
     if len(request['workers']) != 2 or len(settings) != 1 or None in settings:
         sys.exit('benchmark plan withheld')
     version, cross_nic = settings.pop()
-    if version != '2.32.7':
+    if version != NCCL_VERSION:
         sys.exit('benchmark plan withheld')
-    worker, advice = target
+    mode = ('rail-' if tag_rails else 'prune-') + arm
+    common = dict(schema=1, crossNic=cross_nic, mode=mode, expiresAt=result['expiresAt'],
+                  cohort=fingerprint(request), placement=placement_id(request))
+    # Do not distribute a partial plan if even an extra granted port on a peer
+    # would fail the worker's benchmark preflight on the *same* evidence.
+    plans = {}
+    try:
+        for worker, advice in zip(request['workers'], result['trial']['workers'], strict=True):
+            local = local_grant(worker, request['requiredRails'])
+            plan = dict(common, **local, hcaFilter=arm_filter(advice, arm))
+            check_plan(plan, mode, plan['target'], len(plan['gpus']), worker['pciMap'], datetime.now(timezone.utc))
+            plans[worker['instance']] = plan
+    except (Withheld, KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        sys.exit('benchmark plan withheld')
+    return plans[target[0]['instance']]
+
+
+def local_grant(worker, rails):
     grant = worker['grant']
     devices = worker['pciMap']['devices']
-    rails = request['requiredRails']
     nics = {}
     for pci in grant['nicPCI']:
         port, = devices[pci]['ports']
         nics[pci] = {'port': port['adapter'] + ':1', 'guid': port['guid'],
                      'rail': rails.index(port['rail']) if port['rail'] in rails else None}
     return {
-        'schema': 1, 'crossNic': cross_nic,
-        'mode': ('rail-' if tag_rails else 'prune-') + arm,
         'target': {key: grant[key] for key in ('workload', 'instance', 'podUID')},
-        'cohort': hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest(),
-        'sku': worker['pciMap']['sku'], 'expiresAt': result['expiresAt'],
+        'sku': worker['pciMap']['sku'],
         'gpus': dict(zip(grant['gpuPCI'], grant['gpuUUIDs'], strict=True)), 'nics': nics,
-        'hcaFilter': advice['hcaFilter'] if arm == 'candidate' else advice.get('controlHcaFilter'),
     }
 
 
@@ -283,7 +316,7 @@ if __name__ == '__main__':
         if not target:
             sys.exit('worker filter withheld')
         if args.worker_filter:
-            print(target[1]['controlHcaFilter' if selection[0] == 'control' else 'hcaFilter'])
+            print(arm_filter(target[1], selection[0]))
         else:
             print(json.dumps(worker_plan(request, result, target, selection[0], args.suggest_rail_ids)))
     else:

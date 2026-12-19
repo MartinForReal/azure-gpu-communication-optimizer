@@ -28,8 +28,9 @@ planner, worker wrapper and report commands with simulated rank processes and
 PCI reports from the synthetic agent fixture. It exercises one-worker controls,
 XML A/B, swapped IB wiring, explicit rail IDs, pruning and wrong-path diagnostics.
 `--mpi` adds a real localhost two-rank CPU Allreduce with Open MPI and verifies
-that it cannot count as NCCL evidence. The rehearsal does **not** load CUDA or
-NCCL. Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
+that it cannot count as NCCL evidence. The rehearsal checks concurrent rank
+lifetimes, process identity, both endpoint ordinals and file digests. It does
+**not** load CUDA or NCCL. Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
 
 ## Scheduler validation
 

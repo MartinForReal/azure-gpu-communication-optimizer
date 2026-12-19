@@ -47,13 +47,14 @@ class RankLogTest(unittest.TestCase):
         ])
         self.assertEqual(parse_rank(log), {
             'rank': 2, 'world': 4, 'gpu': '000c:00:00.0', 'comm': '0xabc',
+            'process': 'worker:102', 'cuda': 0, 'nvml': 0,
             'filter': '=mlx5_ib0:1:0,mlx5_ib1:1:1',
             'channels': [
-                dict(channel=0, connection=0, sender=2, receiver=0, direction='send',
+                dict(channel=0, connection=0, sender=2, receiver=0, direction='send', peerNvml=6,
                      transport='ib', port='mlx5_ib1:1', rail=1, gdr=True, proxy=None),
-                dict(channel=0, connection=1, sender=1, receiver=2, direction='receive',
+                dict(channel=0, connection=1, sender=1, receiver=2, direction='receive', peerNvml=3,
                      transport='ib', port='mlx5_ib0:1', rail=0, gdr=True, proxy=None),
-                dict(channel=1, connection=1, sender=2, receiver=3, direction='send',
+                dict(channel=1, connection=1, sender=2, receiver=3, direction='send', peerNvml=1,
                      transport='ib', port='mlx5_ib1:1', rail=1, gdr=False, proxy=1),
             ],
         })
@@ -74,8 +75,9 @@ node:41:44 [2] NCCL INFO Channel 03/0 : 0[1] -> 1[5] [receive] via NET/IB/0/GDRD
 """
         self.assertEqual(parse_rank(log), {
             'rank': 1, 'world': 4, 'gpu': '0000:af:1f.7', 'comm': '0xdef',
+            'process': 'node:41', 'cuda': 2, 'nvml': 5,
             'filter': '=mlx5_ib7:2',
-            'channels': [dict(channel=3, connection=0, sender=0, receiver=1, direction='receive',
+            'channels': [dict(channel=3, connection=0, sender=0, receiver=1, direction='receive', peerNvml=1,
                               transport='ib', port='mlx5_ib7:2', rail=None, gdr=True, proxy=None)],
         })
 
@@ -116,6 +118,7 @@ node:41:44 [2] NCCL INFO Channel 03/0 : 0[1] -> 1[5] [receive] via NET/IB/0/GDRD
             with self.subTest(messages=messages):
                 log = sample_log(0, 4, _GPU, None, devices, messages)
                 self.assertEqual(parse_rank(log), dict(rank=0, world=4, gpu=_GPU, comm='0xabc',
+                                                       process='worker:100', cuda=0, nvml=0,
                                                        filter=None, channels=[]))
 
     def test_socket_and_other_plugins_do_not_borrow_ib_device_numbers(self):
@@ -126,9 +129,9 @@ node:41:44 [2] NCCL INFO Channel 03/0 : 0[1] -> 1[5] [receive] via NET/IB/0/GDRD
                 message = _SEND.replace('IB/0/GDRDMA', path)
                 log = sample_log(0, 4, _GPU, None, ['mlx5_ib7:1:3'], [message, receive])
                 self.assertEqual(parse_rank(log)['channels'], [
-                    dict(channel=0, connection=0, sender=0, receiver=2, direction='send',
+                    dict(channel=0, connection=0, sender=0, receiver=2, direction='send', peerNvml=0,
                          transport=transport, port=None, rail=None, gdr=gdr, proxy=None),
-                    dict(channel=0, connection=0, sender=2, receiver=0, direction='receive',
+                    dict(channel=0, connection=0, sender=2, receiver=0, direction='receive', peerNvml=0,
                          transport='ib', port='mlx5_ib7:1', rail=3, gdr=True, proxy=None),
                 ])
 
@@ -151,12 +154,20 @@ node:41:44 [2] NCCL INFO Channel 03/0 : 0[1] -> 1[5] [receive] via NET/IB/0/GDRD
                 log = sample_log(0, 4, _GPU, None, ['mlx5_ib7:1:3'], [record, _SEND])
                 self.assert_rejected(log)
 
+    def test_unused_roce_does_not_renumber_ib_or_qualify_as_ib_when_selected(self):
+        message = 'NET/IB : Using [0]mlx5_eth0:1/RoCE [1]mlx5_ib7:1/IB ; OOB eth0:192.0.2.1<0>'
+        log = sample_log(0, 4, _GPU, None, [], [message, _SEND.replace('IB/0', 'IB/1')])
+        channel, = parse_rank(log)['channels']
+        self.assertEqual((channel['transport'], channel['port']), ('ib', 'mlx5_ib7:1'))
+        other, = parse_rank(log.replace('IB/1', 'IB/0'))['channels']
+        self.assertEqual((other['transport'], other['port']), ('roce', None))
+
     def test_rejects_incomplete_or_ambiguous_numbered_summaries(self):
         log = sample_log(0, 4, _GPU, None, ['mlx5_ib7:1:3'], [_SEND])
         for entries in [
             'mlx5_ib7:1/IB', '[1]mlx5_ib7:1/IB', '[0]mlx5_ib7:1/IB [0]mlx5_ib8:1/IB',
             '[0]mlx5_ib7:1/IB [1]mlx5_ib7:1/IB', '[0]mlx5_ib7+mlx5_ib8:1/IB',
-            '[0]mlx5_ib7:1:3:0/IB', '[0]mlx5_ib7:1::1/IB', '[0]mlx5_ib7:1/RoCE',
+            '[0]mlx5_ib7:1:3:0/IB', '[0]mlx5_ib7:1::1/IB', '[0]mlx5_ib7:1/UNSPECIFIED',
             '[0]mlx5_ib7:0/IB', '[0]mlx5_ib7:1:32768/IB', '[0]mlx5_ib7:1/IB [1]PRIVATE',
         ]:
             with self.subTest(entries=entries):

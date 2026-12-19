@@ -1,15 +1,41 @@
 """Pinned NDv5 device groups and shared offline/worker input checks."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
 import re
+from typing import NamedTuple
 from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = json.loads((ROOT / 'chart/profiles.json').read_text(encoding='utf-8'))['ndv5']
+
+
+class Mode(NamedTuple):
+    experiment: str
+    arm: str | None
+    filtered: bool
+    tagged: bool = False
+
+
+MODES = {
+    'baseline': Mode('xml', None, False),
+    'prune-control': Mode('prune', 'control', False),
+    'prune-candidate': Mode('prune', 'candidate', True),
+    'rail-control': Mode('rail', 'control', True),
+    'rail-candidate': Mode('rail', 'candidate', True, tagged=True),
+}
+
+
+class Withheld(Exception):
+    """Only static diagnostic codes may cross the private capture boundary."""
+
+
+def require(condition, code):
+    if not condition:
+        raise Withheld(code)
 
 
 def reference_devices():
@@ -48,3 +74,38 @@ def counter_delta(device, current):
             return None
         delta[key] = end - start
     return delta
+
+
+def check_plan(plan, mode, identity, size, snapshot, start):
+    require(type(plan['schema']) is int and plan['schema'] == 1
+            and all(re.fullmatch('[a-f0-9]{64}', plan[k]) for k in ('cohort', 'placement'))
+            and plan['target'] == identity and plan['mode'] == mode, 'wrong_target_or_arm')
+    require(start < timestamp(plan['expiresAt']) <= start + timedelta(minutes=3), 'invalid_window')
+    gpus, nics = plan['gpus'], plan['nics']
+    devices, reference = snapshot['devices'], reference_devices()
+    require(len(gpus) == size and 1 <= size <= len(nics) <= 8, 'wrong_grant_size')
+    groups = set()
+    for pci, uuid in gpus.items():
+        kind, group = reference[pci]
+        require(kind == 'gpu' and devices[pci]['uuid'] == uuid and uuid, 'gpu_changed')
+        groups.add(group)
+    by_rail = {}
+    for pci, nic in nics.items():
+        kind, group = reference[pci]
+        port, = devices[pci]['ports']
+        name = port['adapter'] + ':1'
+        require(kind == 'ib' and port['state'] == '4: ACTIVE' and port['layer'] == 'InfiniBand'
+                and port['number'] == 1 and port['guid'] == nic['guid'] and nic['guid']
+                and name == nic['port'] and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,14}:1', name),
+                'port_changed')
+        index = nic['rail']
+        if group in groups:
+            require(type(index) is int and index not in by_rail, 'ambiguous_rail')
+            by_rail[index] = name
+        else:
+            require(index is None, 'nonlocal_rail')
+    require(set(by_rail) == set(range(size)) and len(set(by_rail.values())) == size, 'missing_local_port')
+    policy = MODES[mode]
+    ports = [f'{by_rail[i]}:{i}' if policy.tagged else by_rail[i] for i in range(size)]
+    expected = '=' + ','.join(ports) if policy.filtered else None
+    require(plan['hcaFilter'] == expected and (policy.experiment != 'rail' or size >= 2), 'wrong_filter')

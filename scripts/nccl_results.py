@@ -1,5 +1,6 @@
 """Read one NDv5 all_reduce_perf stdout report from NVIDIA/nccl-tests v2.22.0."""
 
+from dataclasses import dataclass
 import io
 import math
 import re
@@ -8,11 +9,20 @@ import re
 _REVISION = '826b3e67e00e479cba37196806a5e310bf1adb20'
 _VERSION = re.compile(r'# nccl-tests version 2\.22\.0 \(([0-9a-f]{7,40})\) '
                       r'nccl-headers=(2\d{4}) nccl-library=(2\d{4})')
-_RANK = re.compile(r'# Rank (\d+) Group 0 Pid [1-9]\d{0,9} on ([\w.-]+) device [0-7] '
+_RANK = re.compile(r'# Rank (\d+) Group 0 Pid ([1-9]\d{0,9}) on ([\w.-]+) device ([0-7]) '
                    r'\[([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f])\] [\w .()+/-]+')
 # util.cu prints int64 wrong-element counts with %g, exponential above six digits.
 _WRONG = re.compile(r'0|[1-9]\d{0,5}|[1-9](?:\.\d{1,5})?e\+(?:0[6-9]|1[0-8])')
 _FAILURE = re.compile(r'\.\. ([\w.-]+ pid [1-9]\d{0,9}): Test failure (?:\S*[/\\])?common\.cu:1530')
+
+
+@dataclass(frozen=True, repr=False)
+class RankProcess:
+    """Private join keys, never part of the operator's summary."""
+
+    host: str
+    pid: int
+    cuda: int
 
 
 def _require(condition):
@@ -33,19 +43,20 @@ def _expect(lines, *expected):
 
 
 def _devices(lines):
-    gpus = {}
+    gpus, processes = {}, {}
     seen = set()
     while (line := next(lines, '')) != '#':
         rank = _RANK.fullmatch(line)
         # MPI_Gather prints the global ranks in order, starting at zero.
         _require(rank and rank[1] == str(len(gpus)))
-        device = (rank[2].lower(), rank[3])
+        processes[len(gpus)] = RankProcess(rank[3], int(rank[2]), int(rank[4]))
+        device = (rank[3].lower(), rank[5])
         _require(device not in seen)
         seen.add(device)
         # CUDA reports only domain:bus:device. Function zero is NDv5-specific.
-        gpus[len(gpus)] = rank[3] + '.0'
+        gpus[len(gpus)] = rank[5] + '.0'
     _require(gpus)
-    return gpus
+    return gpus, processes
 
 
 def _metric(word, *, zero=False):
@@ -112,10 +123,10 @@ def parse_results(text: str) -> dict:
             '# nThread 1 nGpus 1 minBytes 16777216 maxBytes 1073741824 step: 4(factor) '
             'warmup iters: 5 iters: 20 agg iters: 1 validation: 1 graph: 0 unalign: 0',
             '#', '# Using devices')
-    gpus = _devices(lines)
+    gpus, processes = _devices(lines)
     _expect(lines, '# out-of-place in-place',
             '# size count type redop root time algbw busbw #wrong time algbw busbw #wrong',
             '# (B) (elements) (us) (GB/s) (GB/s) (us) (GB/s) (GB/s)')
     rows, correct = _rows(lines, len(gpus))
     footer_ok = _footer(lines, len(gpus))
-    return {'nccl': nccl, 'gpus': gpus, 'rows': rows, 'correct': correct and footer_ok}
+    return {'nccl': nccl, 'gpus': gpus, 'processes': processes, 'rows': rows, 'correct': correct and footer_ok}

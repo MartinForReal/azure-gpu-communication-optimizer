@@ -53,7 +53,7 @@ inspection. Neither command needs a cluster, GPU, RDMA device or live inventory.
   `bin/agent` at `/opt/agco` in each worker. Verify the binary and test image
   independently. The wrapper runs the supplied executables, not a shell string.
   The agent needs the guest PCI sysfs and NVIDIA GPU UUIDs. Verify read access
-  to IB GID 0 and TX/RX counters for network tests. Keep the normal device
+  to IB GID 0 and TX/RX counters for network tests. Synchronize clocks across workers. Keep the normal device
   permissions. Do not mount the NRI socket or grant cluster access.
 - Use one MPI process per GPU. On each worker all ranks must see the **same**
   ordered list of granted GPUs. Match the hostfile slots, actual grants and
@@ -119,7 +119,10 @@ all_reduce_perf -b 16M -e 1G -f 4 -g 1 -t 1 -w 5 -n 20 -c 1 -d float -o sum
 
 The process checks both buffer modes at 16, 64, 256 and 1,024 MiB. Local rank
 zero takes the before/after snapshots using `--pci-map`. Each `rank-N/` has
-private stdout, stderr, an NCCL log and an exit record. No overwrite. A failed
+private stdout, stderr, an NCCL log and an exit record. Preserve the bytes:
+per-file digests detect accidental file swaps. The inspector checks overlapping
+rank lifetimes and joins each reported host, process, GPU and connector peer
+before it shows a result. No overwrite. A failed
 rank, an MPI timeout or a missing record is not a successful sample.
 
 Repeat with `nodes=2`, `per=1` and the two-worker hostfile. Then try `per=2`
@@ -145,7 +148,8 @@ Name common rails?   --suggest-rail-ids   rail-control         rail-candidate
 ```
 
 On the **operator** side select one plan per live target, using independent
-identity values and the same immutable cohort input. This example selects the
+identity values and the same immutable cohort input. Every granted port on **both** workers
+must be active, including extra grants. This example selects the
 rail candidate. Use `control` for A. Keep the output in a fresh private directory.
 
 ```bash
@@ -192,7 +196,9 @@ rank 0   GPU slot 8  -> send slot 7    nonlocal_port
 `slot` is the NDv5 reference group (1–8), **not** the CUDA index, HCA suffix,
 physical bridge or switch. `railIndex` is zero-based in the operator's requested
 order. A baseline cannot identify a physical rail. `crossRail: null` means
-unknown. Compare the [per-rank device list](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net_ib/init.cc#L638-L678)
+unknown. A discovered RoCE port is not an IB connector. `roce` counts only
+selected RoCE endpoints. A socket fallback can have complete logs and still
+fail the IB check. Compare the [per-rank device list](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net_ib/init.cc#L638-L678)
 with [send and receive connectors](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net.cc#L314-L399).
 Counts are connector **endpoints**, except `crossRail`, which counts paired
 directed edges. `gdr` means GDRDMA setup, not proof of bytes bypassing the CPU.
@@ -210,8 +216,10 @@ independent transport evidence. Never attribute a collective to a single counter
   review even aggregate results before sharing.
 
 `pair` compares separate attempts on the same machines and rank-local devices.
-It checks the executable and NCCL/CUDA settings, not the driver, actual load or
-queue policy. Percent changes use `(B/A - 1) × 100` on **out-of-place** time and
+It compares the executable and recorded NCCL/CUDA settings, not the driver,
+actual load or queue policy. For XML it also compares the observed HCA filters.
+For pruning and rail IDs it requires the same authority, fabric, generation and
+leaf assignments on all requested rails. A placement change is a separate test. Percent changes use `(B/A - 1) × 100` on **out-of-place** time and
 bus bandwidth at each size. Negative time change is faster. `rankPortsChanged`
 compares observed local port sets per direction, not physical routes. A known
 bad path in A can still show diagnostic deltas with exit 1. Incorrect results,

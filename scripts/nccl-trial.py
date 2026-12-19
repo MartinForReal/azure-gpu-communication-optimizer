@@ -6,7 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from trial_worker import MODES, Withheld, run
+from trial_profile import MODES, Withheld
+from trial_worker import run
 
 
 class Parser(argparse.ArgumentParser):

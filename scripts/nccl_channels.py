@@ -7,11 +7,14 @@ connector setup, not traffic, and cannot attest to the loaded binary or XML.
 import re
 
 
+NCCL_VERSION = '2.32.7'
+
+
 # src/debug.cc:358-393 samples the logging thread's CUDA device. Proxy threads
 # log before cudaSetDevice (src/proxy.cc:959-960,1798-1800). Only host:PID is
 # process-wide; the communicator supplies the rank and NVML index.
 _INFO = re.compile(r'(?:\[[^]]+\] )?([^:\s]+:\d+):\d+ \[(-1|\d+)\] NCCL INFO (.*)', re.ASCII)
-_VERSION = re.compile(r'NCCL version 2\.32\.7(?:-1)?(?:\+cuda\d+\.\d+)?', re.ASCII)
+_VERSION = re.compile('NCCL version ' + re.escape(NCCL_VERSION) + r'(?:-1)?(?:\+cuda\d+\.\d+)?', re.ASCII)
 # src/init.cc:2244,2310-2312,2352-2353
 _INIT = re.compile(
     r'(?:\[Rank (?P<tag>\d+)\] )?(?P<identity>ncclCommInit(?:Rank(?:Config|Scalable)?|All) '
@@ -19,8 +22,8 @@ _INIT = re.compile(
     r'cudaDev (?P<cuda>\d+) nvmlDev (?P<nvml>\d+) busId (?P<bus>[0-9a-fA-F]{1,9}) '
     r'commId (?P<comm>0x[0-9a-fA-F]{1,16})) - Init (?P<phase>START|COMPLETE)', re.ASCII)
 
-# src/transport/net_ib/init.cc:276-278,638-678. Only native IB, no plane IDs.
-_DEVICE = re.compile(r'\[(\d+)\]([A-Za-z0-9_.-]+):([1-9]\d*)(?::(\d+))?/IB', re.ASCII)
+# src/transport/net_ib/init.cc:276-278,638-678. Keep discovery indexes, even for RoCE.
+_DEVICE = re.compile(r'\[(\d+)\]([A-Za-z0-9_.-]+):([1-9]\d*)(?::(\d+))?/(IB|RoCE)', re.ASCII)
 _VIRTUAL = re.compile(r'NET/IB : Made virtual device \[(\d+)\] name=([A-Za-z0-9_.-]+) '
                       r'speed=\d+ ndevs=1 rail=(-1|\d+) plane=-1', re.ASCII)
 
@@ -68,12 +71,12 @@ def _ib_ports(summary, virtual):
         device = _DEVICE.fullmatch(token)
         if not device:
             raise ValueError('unsupported IB device')
-        index, name, port, rail = device.groups()
+        index, name, port, rail, link = device.groups()
         index = _number(index, 31)
         if index in ports or name in names:
             raise ValueError('ambiguous IB device')
         names.add(name)
-        ports[index] = (name, _number(port, 255), None if rail is None else _number(rail, 32767))
+        ports[index] = (name, _number(port, 255), None if rail is None else _number(rail, 32767), link)
 
     # Made records omit the physical port: they can corroborate but cannot
     # supply a missing name:port. Reject merged or contradictory evidence.
@@ -90,11 +93,15 @@ def _ib_ports(summary, virtual):
         if index in seen or index not in ports:
             raise ValueError('ambiguous virtual device')
         seen.add(index)
-        expected, _, tag = ports[index]
+        expected, _, tag, _ = ports[index]
         rail = None if rail == '-1' else _number(rail, 32767)
         if name != expected or rail != tag:
             raise ValueError('inconsistent virtual device')
     return ports
+
+
+def connector_key(channel):
+    return (channel['channel'], channel['connection'], channel['sender'], channel['receiver'])
 
 
 def _channel(record, rank, world, nvml, ports):
@@ -122,11 +129,15 @@ def _channel(record, rank, world, nvml, ports):
     if transport == 'ib':
         if index not in ports:
             raise ValueError('unmapped IB channel')
-        name, number, rail = ports[index]
-        port = f'{name}:{number}'
+        name, number, tag, link = ports[index]
+        if link == 'IB':
+            port, rail = f'{name}:{number}', tag
+        else:
+            transport = 'roce'
     # src/include/device.h:80,210: 64 channels and two connection indices.
     return dict(channel=_number(record['channel'], 63), connection=int(record['connection']),
                 sender=sender, receiver=receiver, direction=record['direction'],
+                peerNvml=dst if sending else src,
                 transport=transport, port=port, rail=rail, gdr=gdr, proxy=proxy)
 
 
@@ -146,7 +157,7 @@ def _messages(text):
         owner = process
         if message.startswith('NCCL version ') and not _VERSION.fullmatch(message):
             raise ValueError('unsupported NCCL version')
-        yield cuda, message
+        yield process, cuda, message
 
 
 def parse_rank(text: str) -> dict:
@@ -159,7 +170,7 @@ def parse_rank(text: str) -> dict:
     virtual = []
     selected = set()
     records = []
-    for cuda, message in _messages(text):
+    for owner, cuda, message in _messages(text):
         if ' - Init ' in message:
             match = _INIT.fullmatch(message)
             if (not match or init or match['cuda'] != cuda
@@ -172,6 +183,7 @@ def parse_rank(text: str) -> dict:
                 start = match['identity']
             else:
                 init = match
+                process = owner
         elif message.startswith('NCCL_IB_HCA set by environment to '):
             # Generic ENV traces aren't the native plugin's once-only read
             # (src/transport/net_ib/init.cc:464-465).
@@ -215,10 +227,11 @@ def parse_rank(text: str) -> dict:
     seen = set()
     for record in records:
         channel = _channel(record, rank, world, nvml, ports)
-        key = (channel['channel'], channel['connection'], channel['sender'], channel['receiver'])
+        key = connector_key(channel)
         if key in seen:
             raise ValueError('duplicate NET channel')
         seen.add(key)
         channels.append(channel)
     return dict(rank=rank, world=world, gpu=_gpu(init['bus']), comm=init['comm'],
+                process=process, cuda=_number(init['cuda']), nvml=_number(init['nvml']),
                 filter=hca_filter, channels=channels)

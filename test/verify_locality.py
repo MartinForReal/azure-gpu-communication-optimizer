@@ -74,12 +74,23 @@ def check_worker_filters(bundle):
             raise RuntimeError('conflicting arms or private identifiers passed argument validation')
     select('control', '=mlx5_ib6:1,mlx5_ib7:1')
     select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1')
-    plan = subprocess.run(COMMAND + ['--suggest-rail-ids', '--worker-plan', 'candidate'],
-                          text=True, input=json.dumps(bundle), env=env, capture_output=True, timeout=10)
-    if (plan.returncode or plan.stderr or 'worker-1' in plan.stdout or 'private-leaf' in plan.stdout
-            or json.loads(plan.stdout)['hcaFilter'] != '=mlx5_ib6:1:0,mlx5_ib7:1:1'):
-        raise RuntimeError('missing or over-broad per-worker launch plan')
+    def select_plan(request, launch=env, *, withheld=False):
+        output = subprocess.run(COMMAND + ['--suggest-rail-ids', '--worker-plan', 'candidate'],
+                                text=True, input=json.dumps(request), env=launch, capture_output=True, timeout=10)
+        if withheld:
+            if output.returncode != 1 or output.stdout:
+                raise RuntimeError('stale worker got a launch plan')
+            return
+        if output.returncode or output.stderr or 'worker-1' in output.stdout or 'private-leaf' in output.stdout:
+            raise RuntimeError('missing or over-broad per-worker launch plan')
+        plan = json.loads(output.stdout)
+        if (plan['target']['podUID'] != launch['AGCO_TRIAL_POD_UID'] or
+                plan['target']['instance'] != 'worker-2' or plan['hcaFilter'] != '=mlx5_ib6:1:0,mlx5_ib7:1:1'):
+            raise RuntimeError('wrong plan after reordering or replacement')
+
     reverse = bundle | {'workers': bundle['workers'][::-1]}
+    select_plan(bundle)
+    select_plan(reverse)
     select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1', request=reverse)
     select('candidate', '=mlx5_ib7:1:0,mlx5_ib6:1:1', request=reverse,
            launch=env | {'AGCO_TRIAL_INSTANCE': 'worker-1', 'AGCO_TRIAL_POD_UID': 'pod-worker-1'})
@@ -101,7 +112,10 @@ def check_worker_filters(bundle):
     replacement['workers'][0]['grant']['podUID'] = 'pod-replacement'
     launch = env | {'AGCO_TRIAL_POD_UID': 'pod-replacement'}
     select('candidate', None, request=replacement, launch=launch)
+    select_plan(replacement, launch, withheld=True)
     replacement['workers'][1]['grant']['peerPodUIDs'] = ['pod-replacement']
+    select_plan(replacement, withheld=True)
+    select_plan(replacement, launch)
     select('candidate', None, request=replacement)  # Original Pod UID must not be reused.
     select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1', request=replacement, launch=launch)
     for field, value in [('podUID', None), ('podUID', 'unknown'), ('podUID', 'bad/uid'),

@@ -162,7 +162,7 @@ class NcclResults(unittest.TestCase):
                        text + ' .. worker-000 pid 1000: Test failure common.cu:1530\n'):
             result = parse_results(failed)
             self.assertIs(result['correct'], False)
-            self.assertEqual(set(result), {'nccl', 'gpus', 'rows', 'correct'})
+            self.assertEqual(set(result), {'nccl', 'gpus', 'processes', 'rows', 'correct'})
             self.assertNotIn('synthetic-detail', repr(result))
             self.assertNotIn('worker-000', repr(result))
         with self.assertRaises(ValueError) as exc:

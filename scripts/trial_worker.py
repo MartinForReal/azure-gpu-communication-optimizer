@@ -1,28 +1,17 @@
 """Opt-in Open MPI rank wrapper. Work on private files in the worker only."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 
-from trial_input import read_input
-from trial_profile import PROFILE, reference_devices, timestamp, valid_id
+from trial_input import MAX_INPUT_BYTES, read_input
+from trial_profile import PROFILE, check_plan, reference_devices, require, timestamp, valid_id
 
 
-MODES = ('baseline', 'prune-control', 'prune-candidate', 'rail-control', 'rail-candidate')
 ARGS = '-b 16M -e 1G -f 4 -g 1 -t 1 -w 5 -n 20 -c 1 -d float -o sum'.split()
-
-
-class Withheld(Exception):
-    """Only static diagnostic codes may cross the private capture boundary."""
-
-
-def require(condition, code):
-    if not condition:
-        raise Withheld(code)
 
 
 def load(path):
@@ -52,13 +41,14 @@ def capture(agent, sku):
 
 def xml_info():
     default = '/var/run/nvidia-topologyd/virtualTopology.xml'
-    path = Path(os.environ.get('NCCL_TOPO_FILE', default))
+    configured = os.environ.get('NCCL_TOPO_FILE', default)
+    path = Path(configured)
     if 'NCCL_TOPO_FILE' not in os.environ and not path.exists():
         return None, None
     with path.open('rb') as f:
         raw = f.read(1024 * 1024 + 1)
     require(len(raw) <= 1024 * 1024, 'topology_too_large')
-    return str(path), hashlib.sha256(raw).hexdigest()
+    return configured, hashlib.sha256(raw).hexdigest()
 
 
 def check_snapshot(snapshot, sku, local_only=False):
@@ -69,41 +59,6 @@ def check_snapshot(snapshot, sku, local_only=False):
     devices, reference = snapshot['devices'], reference_devices()
     require(devices and all(reference[pci] == (device['kind'], device['localityGroup'])
                             for pci, device in devices.items()), 'wrong_profile')
-
-
-def check_plan(plan, mode, identity, size, snapshot, start):
-    require(type(plan['schema']) is int and plan['schema'] == 1
-            and re.fullmatch('[a-f0-9]{64}', plan['cohort'])
-            and plan['target'] == identity and plan['mode'] == mode, 'wrong_target_or_arm')
-    require(start < timestamp(plan['expiresAt']) <= start + timedelta(minutes=3), 'invalid_window')
-    gpus, nics = plan['gpus'], plan['nics']
-    devices, reference = snapshot['devices'], reference_devices()
-    require(len(gpus) == size and 1 <= size <= len(nics) <= 8, 'wrong_grant_size')
-    groups = set()
-    for pci, uuid in gpus.items():
-        kind, group = reference[pci]
-        require(kind == 'gpu' and devices[pci]['uuid'] == uuid and uuid, 'gpu_changed')
-        groups.add(group)
-    by_rail = {}
-    for pci, nic in nics.items():
-        kind, group = reference[pci]
-        port, = devices[pci]['ports']
-        name = port['adapter'] + ':1'
-        require(kind == 'ib' and port['state'] == '4: ACTIVE' and port['layer'] == 'InfiniBand'
-                and port['number'] == 1 and port['guid'] == nic['guid'] and nic['guid']
-                and name == nic['port'] and re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,14}:1', name),
-                'port_changed')
-        index = nic['rail']
-        if group in groups:
-            require(type(index) is int and index not in by_rail, 'ambiguous_rail')
-            by_rail[index] = name
-        else:
-            require(index is None, 'nonlocal_rail')
-    require(set(by_rail) == set(range(size)) and len(set(by_rail.values())) == size, 'missing_local_port')
-    tagged = mode == 'rail-candidate'
-    ports = [f'{by_rail[i]}:{i}' if tagged else by_rail[i] for i in range(size)]
-    expected = None if mode == 'prune-control' else '=' + ','.join(ports)
-    require(plan['hcaFilter'] == expected and (not mode.startswith('rail-') or size >= 2), 'wrong_filter')
 
 
 def environment(folder, plan):
@@ -142,6 +97,13 @@ def environment(folder, plan):
     return env, setup
 
 
+def evidence_bytes(path):
+    with path.open('rb') as f:
+        raw = f.read(MAX_INPUT_BYTES + 1)
+    require(len(raw) <= MAX_INPUT_BYTES, 'oversized_capture')
+    return raw
+
+
 def run(args):
     require((args.mode == 'baseline') == (args.plan is None), 'wrong_input_for_mode')
     plan = load(args.plan) if args.plan else None
@@ -163,11 +125,11 @@ def run(args):
             setup.update(chunk)
     xml_path, digest = xml_info()
     require(plan is None or digest == PROFILE['sha256'], 'wrong_topology')
-    before = capture(args.agent.resolve(strict=True), sku)
+    agent = args.agent.resolve(strict=True)
+    before = capture(agent, sku)
     check_snapshot(before, sku, world == size)
-    start = datetime.now(timezone.utc)
     if plan is not None:
-        check_plan(plan, args.mode, identity, size, before, start)
+        check_plan(plan, args.mode, identity, size, before, datetime.now(timezone.utc))
     if args.action == 'check':
         return 0
     os.umask(0o077)
@@ -175,12 +137,20 @@ def run(args):
     if local == 0:
         (folder / 'before.json').write_text(json.dumps(before))
     with (folder / 'stdout.txt').open('xb') as out, (folder / 'stderr.txt').open('xb') as err:
+        start = datetime.now(timezone.utc)
+        if plan is not None:
+            require(start < timestamp(plan['expiresAt']), 'invalid_window')
         result = subprocess.run([args.binary.resolve(), *ARGS], env=env, stdout=out, stderr=err)
     end = datetime.now(timezone.utc)
     if local == 0:
-        (folder / 'after.json').write_text(json.dumps(capture(args.agent.resolve(strict=True), sku)))
-    record = dict(setupSha256=setup.hexdigest(), xmlPath=xml_path, xmlSha256=digest, target=identity, plan=plan,
-                  mode=args.mode, sku=sku, rank=rank, world=world,
+        (folder / 'after.json').write_text(json.dumps(capture(agent, sku)))
+    # Bind each file to the completed attempt. PIDs can repeat after a Pod
+    # restart; file digests detect accidental substitutions, not forgery.
+    files = {name: hashlib.sha256(evidence_bytes(folder / name)).hexdigest()
+             for name in ('stdout.txt', 'nccl.log', 'before.json', 'after.json')
+             if (folder / name).is_file()}
+    record = dict(files=files, setupSha256=setup.hexdigest(), xmlPath=xml_path, xmlSha256=digest,
+                  target=identity, plan=plan, mode=args.mode, sku=sku, rank=rank, world=world,
                   localRank=local, localSize=size, startedAt=start.isoformat(), endedAt=end.isoformat(),
                   exitCode=result.returncode)
     (folder / 'record.json').write_text(json.dumps(record))

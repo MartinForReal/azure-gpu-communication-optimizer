@@ -41,7 +41,9 @@ for performance claims.
 Run [the rank rehearsal](nccl-trial.md#rehearse-before-reserving-gpus) as well as
 Python test discovery. Pin fixture changes to the producer's output, including
 its final lines. Exercise a nonlocal send with a local receive, a reset counter
-and a job that exits cleanly but reports wrong values. A complete diagnostic is
+and a job that exits cleanly but reports wrong values. Swap only the result
+file, then change just a remote GPU ordinal in a coherent fixture: neither can
+qualify. Rehearse both matching inputs and a changed generation. A complete diagnostic is
 not a clean pair. Never put worker captures or real identifiers in fixtures.
 
 ### Check the agent and examples separately

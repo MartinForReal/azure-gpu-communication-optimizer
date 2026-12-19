@@ -1,7 +1,10 @@
 """Rehearse the benchmark CLI on Linux using synthetic devices and ranks only."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,13 @@ from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+try:
+    from test_nccl_channels import sample_log
+    from test_nccl_results import sample_output
+finally:
+    sys.path.pop(0)
+
 PYTHON = [sys.executable, '-B']
 PLANNER = PYTHON + [ROOT / 'scripts/compare-rails.py']
 TRIAL = PYTHON + [ROOT / 'scripts/nccl-trial.py']
@@ -40,22 +50,69 @@ def executable(path, body):
 def rank_env(worker, rank, size=4):
     return dict(target(worker), OMPI_COMM_WORLD_RANK=str(rank), OMPI_COMM_WORLD_SIZE=str(size),
                 OMPI_COMM_WORLD_LOCAL_RANK=str(rank % 2), OMPI_COMM_WORLD_LOCAL_SIZE='2',
-                NCCL_TOPO_FILE=str(ROOT / 'profiles/ndv5-topo.xml'))
+                NCCL_TOPO_FILE=str(ROOT) + '/./profiles/ndv5-topo.xml')
+
+
+def rank_evidence(gpus, rank, log, control=False):
+    # Both producers see the same host, process and CUDA ordinal. PCI slots
+    # and CUDA ordinals can repeat across workers, and PIDs can repeat too.
+    base = 2000 if control else 1000
+    owner = f'worker-{rank // 2:03}:{base + rank}'
+    log = log.replace(f'worker:{100 + rank}:123 [0]', f'{owner}:123 [{rank % 2}]')
+    log = log.replace('cudaDev 0', f'cudaDev {rank % 2}')
+    ordinals = [7 if pci == '000c:00:00.0' else 6 for pci in gpus]
+    log = log.replace('nvmlDev 0', f'nvmlDev {ordinals[rank]}')
+    for peer, nvml in enumerate(ordinals):
+        log = log.replace(f'{peer}[0]', f'{peer}[{nvml}]')
+    if rank:
+        return log, ''
+    table = sample_output(gpus)
+    for index in range(len(gpus)):
+        table = table.replace(f'Pid   {1000 + index} on worker-{index:03} device  0',
+                              f'Pid   {base + index} on worker-{index // 2:03} device  {index % 2}')
+    return log, table
+
+
+def stand_in(folder, rank, log, results, expected=None):
+    # Real overlapping worker processes. Do not synthesize timestamps in good runs.
+    (folder / f'input-{rank}.json').write_text(json.dumps([expected, log, results]))
+    return executable(folder / 'all_reduce_perf', """import json, os, time
+from pathlib import Path
+rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
+world = int(os.environ['OMPI_COMM_WORLD_SIZE'])
+folder = Path(__file__).parent
+expected, log, results = json.loads((folder / f'input-{rank}.json').read_text())
+assert os.getenv('NCCL_IB_HCA') == expected
+barrier = Path(os.environ['FIXTURE_WORLD'])
+(barrier / f'ready-{rank}').touch()
+for _ in range(500):
+    if all((barrier / f'ready-{r}').exists() for r in range(world)):
+        break
+    time.sleep(0.01)
+else:
+    raise RuntimeError('synthetic rendezvous failed')
+Path(os.environ['NCCL_DEBUG_FILE']).write_text(log)
+(folder / 'completed').touch()
+print(results, end='')
+""")
+
+
+def concurrent(jobs):
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        running = [pool.submit(call, cmd, job) for cmd, job in jobs]
+        for proc in running:
+            proc.result()
 
 
 def rehearse(root, bundle, env, mode):
     """Create private captures through the public commands, with swapped wiring."""
-    sys.path.insert(0, str(ROOT))
-    from test_nccl_channels import sample_log
-    from test_nccl_results import sample_output
-
     bundle = deepcopy(bundle)
     workers = bundle['workers']
     baseline = mode.startswith('xml-')
     for worker in workers:
         worker['grant']['workload'] = bundle['workload'] = 'try-' + mode
     gpu = ['000c:00:00.0', '000b:00:00.0', '000b:00:00.0', '000c:00:00.0']
-    outputs = []
+    outputs, jobs = [], []
     for index, worker in enumerate(workers):
         folder = root / mode / str(index)
         folder.mkdir(parents=True)
@@ -97,26 +154,16 @@ print(json.dumps(snapshot))
             ])
             if arm == 'control':
                 log = log.replace('commId 0xabc', 'commId 0xdef')
-            results = sample_output(gpu) if rank == 0 else ''
-            (folder / 'input.json').write_text(json.dumps([expected, log, results]))
-            bench = executable(folder / 'all_reduce_perf', """import json, os
-from pathlib import Path
-expected, log, results = json.loads(Path(__file__).with_name('input.json').read_text())
-assert os.getenv('NCCL_IB_HCA') == expected
-Path(os.environ['NCCL_DEBUG_FILE']).write_text(log)
-Path(__file__).with_name('completed').touch()
-print(results, end='')
-""")
-            call(TRIAL + ['run', *source, '--agent', probe, '--binary', bench,
-                          '--output', outputs[index]], job)
+            log, results = rank_evidence(gpu, rank, log, arm == 'control')
+            bench = stand_in(folder, rank, log, results, expected)
+            job['FIXTURE_WORLD'] = str(root / mode)
+            cmd = TRIAL + ['run', *source, '--agent', probe, '--binary', bench, '--output', outputs[index]]
+            jobs.append((cmd, job))
+    concurrent(jobs)
     return outputs
 
 
 def check_local(root, worker, env):
-    sys.path.insert(0, str(ROOT))
-    from test_nccl_channels import sample_log
-    from test_nccl_results import sample_output
-
     gpu = ['000c:00:00.0', '000b:00:00.0']
     ids = root / 'identity'
     ids.mkdir()
@@ -130,18 +177,16 @@ def check_local(root, worker, env):
         if device['kind'] == 'ib':
             device['ports'][0]['state'] = '1: DOWN'
     (root / 'snapshot.json').write_text(json.dumps(snapshot))
+    jobs = []
     for rank in range(2):
-        log = sample_log(rank, 2, gpu[rank], None, [], [])
-        bench = executable(root / 'all_reduce_perf', f"""import os
-from pathlib import Path
-Path(os.environ['NCCL_DEBUG_FILE']).write_text({log!r})
-print({sample_output(gpu) if not rank else ''!r}, end='')
-""")
+        log, results = rank_evidence(gpu, rank, sample_log(rank, 2, gpu[rank], None, [], []))
+        bench = stand_in(root, rank, log, results)
         job = env | {k: v for k, v in rank_env(worker, rank, 2).items() if k.startswith('OMPI_')}
         run = TRIAL + ['run', 'baseline', '--sku', worker['pciMap']['sku'], '--identity-dir', ids,
                        '--agent', root / 'agent', '--binary', bench, '--output', root / 'gpu-only']
         call(run, job | {'AGCO_TRIAL_POD_UID': 'retired'}, 1)
-        call(run, job)
+        jobs.append((run, job | {'FIXTURE_WORLD': str(root)}))
+    concurrent(jobs)
     summary = json.loads(call(TRIAL + ['inspect', root / 'gpu-only'], env).stdout)
     if (summary['scope'] != 'one_worker' or summary['topology'] != 'absent'
             or summary['channels']['ib'] or summary['channels']['crossRail'] is not None
@@ -182,9 +227,26 @@ int main(int argc, char **argv) {
     print('PASS: real CPU Open MPI Allreduce through the rank wrapper (no NCCL)')
 
 
+def fixture_file(path, content):
+    """Model an originally captured failure, as distinct from a later file swap."""
+    path.write_text(content)
+    if path.name != 'record.json':
+        manifest = path.with_name('record.json')
+        record = json.loads(manifest.read_text())
+        record['files'][path.name] = hashlib.sha256(content.encode()).hexdigest()
+        manifest.write_text(json.dumps(record))
+
+
 def check(agent, root, mpi):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
     bundle = json.loads(call(PYTHON + [ROOT / 'test/verify-reporting.py', agent, '--example'], env).stdout)
+    check_launch(root, bundle, env, mpi)
+    workers = rehearse(root, bundle, env, 'rail-candidate')
+    check_inspection(root, workers, env)
+    check_pairs(root, workers, bundle, env)
+
+
+def check_launch(root, bundle, env, mpi):
     first, second = bundle['workers']
     launch = env | target(second)
     cmd = PLANNER + ['--suggest-hcas', '--worker-plan', 'control']
@@ -196,7 +258,17 @@ def check(agent, root, mpi):
         mixed['workers'][0]['grant']['nccl'].update(change)
         if call(cmd, launch, 1, mixed).stdout:
             raise RuntimeError('mixed runtime generated a benchmark plan')
-    doc = call(PLANNER + ['--suggest-rail-ids', '--worker-plan', 'candidate'], launch, data=bundle)
+    candidate = PLANNER + ['--suggest-rail-ids', '--worker-plan', 'candidate']
+    older = deepcopy(bundle)
+    for worker in older['workers']:
+        worker['grant']['nccl']['version'] = '2.32.6'
+    if call(candidate, launch, 1, older).stdout:
+        raise RuntimeError('advisory runtime was accepted by pinned benchmark')
+    down = deepcopy(bundle)
+    down['workers'][0]['pciMap']['devices']['0101:00:00.0']['ports'][0]['state'] = '1: DOWN'
+    if call(candidate, launch, 1, down).stdout:
+        raise RuntimeError('one bad extra grant let another worker start a partial trial')
+    doc = call(candidate, launch, data=bundle)
     private = root / 'worker.json'
     private.write_text(doc.stdout)
     # Only the two external binaries are substituted. Never read physical devices.
@@ -275,7 +347,9 @@ print('local baseline')
         check_mpi(root, second, env)
     check_local(root, second, env)
     print('PASS: synthetic benchmark handoff, preflight, private rank and unmodified local baseline')
-    workers = rehearse(root, bundle, env, 'rail-candidate')
+
+
+def check_inspection(root, workers, env):
     report = call(TRIAL + ['inspect', *workers], env)
     observed = json.loads(report.stdout)
     if (observed['status'] != 'observed' or observed['ranks'] != 4 or not observed['correct']
@@ -293,39 +367,63 @@ print('local baseline')
     original = {name: (folder / name).read_text() for name in
                 ('record.json', 'after.json', 'nccl.log', 'stdout.txt')}
 
+    for name, replacement in [('stdout.txt', original['stdout.txt'].replace('128.00', '127.00', 1)),
+                              ('nccl.log', original['nccl.log'] + '\n'), ('after.json', original['after.json'] + ' ')]:
+        path = folder / name
+        path.write_text(replacement)
+        if 'changed_capture' not in call(TRIAL + ['inspect', *workers], env, 1).stdout:
+            raise RuntimeError('substituted evidence accepted')
+        path.write_text(original[name])
+
     def reject(file, replacement, reason):
         if replacement == original[file]:
             raise RuntimeError('ineffective negative fixture')
         path = folder / file
         try:
-            path.write_text(replacement)
+            fixture_file(path, replacement)
             response = call(TRIAL + ['inspect', *workers], env, 1)
             if reason not in json.loads(response.stdout)['reasons'] or response.stderr:
                 raise RuntimeError(f'{reason} not diagnosed: {response.stdout[:200]}')
             if any(k in response.stdout for k in ('worker-', 'pod-', 'GPU-', 'mlx5', 'private', ':00:00')):
                 raise RuntimeError('private data in report')
         finally:
-            path.write_text(original[file])
+            fixture_file(path, original[file])
 
     stdout = original['stdout.txt']
+    reject('stdout.txt', stdout.replace('Pid   1000', 'Pid   9999', 1), 'wrong_rank_process')
     reject('stdout.txt', stdout.replace('validation: 1', 'validation: 0'), 'invalid_results')
     reject('stdout.txt', stdout.replace('0 OK', '1 FAILED'), 'incorrect_result')
     log = original['nccl.log']
-    for before, after, reason in [('/GDRDMA', '', 'non_gdr_channel'),
+    endpoints = {p: p.read_text() for root in workers for p in root.glob('rank-*/nccl.log')}
+    for path, content in endpoints.items():
+        for index in (0, 1):
+            content = content.replace(f'NET/IB/{index}/GDRDMA', 'NET/Socket/0')
+        fixture_file(path, content.replace('/flush=Always', ''))
+    fallback = json.loads(call(TRIAL + ['inspect', *workers], env, 1).stdout)
+    if (fallback['channels']['socket'] != 8 or 'non_ib_channel' not in fallback['reasons']
+            or 'unpaired_channel' in fallback['reasons']):
+        raise RuntimeError('complete socket fallback mistaken for missing evidence')
+    for path, content in endpoints.items():
+        fixture_file(path, content)
+    for before, after, reason in [('2[6]', '2[7]', 'peer_gpu_mismatch'),
+                                  ('/GDRDMA', '', 'non_gdr_channel'),
                                   ('NET/IB/1/GDRDMA', 'NET/Socket/0', 'non_ib_channel'),
+                                  ('NET/IB/1/', 'NET/IB/1(1)/', 'proxy_path'),
+                                  ('mlx5_ib7:1:0/IB', 'mlx5_ib7:1:1/IB', 'rail_tag_mismatch'),
+                                  ('mlx5_ib7:1:0/IB', 'mlx5_ib8:1:0/IB', 'unassigned_port'),
                                   ('NET/IB/1', 'NET/IB/0', 'nonlocal_port'),
                                   ('NET/IB/1', 'NET/IB/0', 'different_rail_endpoints'),
                                   ('0xabc', '0xcafe', 'mixed_communicators'),
                                   ('Loading topology file', 'No topology file', 'topology_load_mismatch'),
                                   ('set to =', 'set to =private', 'wrong_effective_filter')]:
         reject('nccl.log', log.replace(before, after, 1), reason)
-    (folder / 'nccl.log').write_text(log.replace('NET/IB/1', 'NET/IB/0', 1))
+    fixture_file(folder / 'nccl.log', log.replace('NET/IB/1', 'NET/IB/0', 1))
     bad_path = json.loads(call(TRIAL + ['inspect', *workers[::-1]], env, 1).stdout)
     if (bad_path['workers'][1]['paths'][0]['sendSlots'] != [7]
             or bad_path['workers'][1]['paths'][0]['receiveSlots'] != [8]
             or bad_path['channels']['crossRail'] != 1):
         raise RuntimeError('directional mispairing lost after reordering workers')
-    (folder / 'nccl.log').write_text(log)
+    fixture_file(folder / 'nccl.log', log)
     reject('nccl.log', '\n'.join(line for line in log.splitlines() if '[send]' not in line),
            'unpaired_channel')
     for tx, reason in ((0, 'invalid_counter_interval'), (None, 'invalid_counter_interval'),
@@ -335,12 +433,28 @@ print('local baseline')
         reject('after.json', json.dumps(after), reason)
     record = json.loads(original['record.json'])
     reject('record.json', json.dumps(record | {'exitCode': 1}), 'failed_process')
+    start = datetime.fromisoformat(record['startedAt'])
+    disjoint = dict(startedAt=(start - timedelta(seconds=3)).isoformat(),
+                    endedAt=(start - timedelta(seconds=2)).isoformat())
+    reject('record.json', json.dumps(record | disjoint), 'disjoint_ranks')
+    bad_roster = [root / 'three', root / 'one']
+    for rank in range(4):
+        path = bad_roster[int(rank == 3)] / f'rank-{rank}'
+        path.mkdir(parents=True)
+        fake = record | {'rank': rank, 'localRank': rank % 3}
+        (path / 'record.json').write_text(json.dumps(fake))
+    wrong = call(TRIAL + ['inspect', *bad_roster], env, 1)
+    if json.loads(wrong.stdout)['reasons'] != ['incomplete_ranks']:
+        raise RuntimeError('3+1 capture accepted as a 2+2 roster')
     reject('record.json', json.dumps(record | {'endedAt': record['plan']['expiresAt']}), 'expired_during_run')
     # A quiet extra port is expected, but unexplained traffic is not a clean interval.
     noisy = json.loads(original['after.json'])
     noisy['devices']['0101:00:00.0']['ports'][0]['txBytes'] += 4096
     reject('after.json', json.dumps(noisy), 'unexplained_port_activity')
     print('PASS: bad paths, mixed evidence, idle/reset ports, stale and incorrect results withheld')
+
+
+def check_pairs(root, workers, bundle, env):
     control = rehearse(root, bundle, env, 'rail-control')
     pair = TRIAL + ['pair', '--control', *control[::-1], '--candidate', *workers]
     comparison = json.loads(call(pair, env).stdout)
@@ -348,16 +462,38 @@ print('local baseline')
             or comparison['rows'][0]['timeChangePct'] != 0 or comparison['rows'][-1]['busBwChangePct'] != 0):
         raise RuntimeError('unchanged rank-local paths presented as a gain')
     call(TRIAL + ['pair', '--control', *workers, '--candidate', *control], env, 1)
-    path = folder / 'stdout.txt'
-    path.write_text(stdout.replace('0 OK', '3 FAILED'))
+    if 'reused_attempt' not in call(TRIAL + ['pair', '--control', *workers, '--candidate', *workers], env, 1).stdout:
+        raise RuntimeError('repeated attempt was not diagnosed')
+    changed = deepcopy(bundle)
+    for worker in changed['workers']:
+        worker['evidence']['generation'] = changed['generation'] = 'next'
+        for port in worker['evidence']['ports']:
+            port['leaf'] += '-other'
+    moved = rehearse(root / 'change', changed, env, 'rail-control')
+    cohort = json.loads((moved[1] / 'rank-2/record.json').read_text())['plan']['cohort']
+    originals = {p: p.read_text() for p in control[1].glob('rank-*/record.json')}
+    for rec, raw in originals.items():
+        data = json.loads(raw)
+        data['plan']['cohort'] = cohort
+        rec.write_text(json.dumps(data))
+    if 'mixed_cohort' not in call(TRIAL + ['inspect', *control], env, 1).stdout:
+        raise RuntimeError('mixed placement within one attempt was not diagnosed')
+    for rec, raw in originals.items():
+        rec.write_text(raw)
+    retired = call(TRIAL + ['pair', '--control', *moved, '--candidate', *workers], env, 1)
+    if 'unmatched_inputs' not in retired.stdout:
+        raise RuntimeError('a different generation or leaf placement reached a comparison')
+    path = workers[0] / 'rank-0/stdout.txt'
+    stdout = path.read_text()
+    fixture_file(path, stdout.replace('0 OK', '3 FAILED'))
     if json.loads(call(pair, env, 1).stdout)['rows']:
         raise RuntimeError('timing delta published for an incorrect result')
-    path.write_text(stdout)
+    fixture_file(path, stdout)
     for local in (0, 1):
         path = workers[0] / f'rank-{local}' / 'record.json'
         fields = json.loads(path.read_text())
         fields['target']['instance'] = fields['plan']['target']['instance'] = 'replacement'
-        path.write_text(json.dumps(fields))
+        fixture_file(path, json.dumps(fields))
     if json.loads(call(pair, env, 1).stdout)['reasons'] != ['unmatched_inputs']:
         raise RuntimeError('replacement worker was not rejected')
     left = rehearse(root, bundle, env | {'NCCL_ALGO': 'Ring'}, 'prune-control')
@@ -365,6 +501,10 @@ print('local baseline')
     mismatched = call(TRIAL + ['pair', '--control', *left, '--candidate', *right], env, 1)
     if json.loads(mismatched.stdout)['reasons'] != ['unmatched_inputs']:
         raise RuntimeError('changed NCCL settings passed as a controlled comparison')
+    matching = rehearse(root / 'match', bundle, env, 'prune-control')
+    valid = call(TRIAL + ['pair', '--control', *matching, '--candidate', *right], env)
+    if json.loads(valid.stdout)['experiment'] != 'prune':
+        raise RuntimeError('matched default vs restricted set lost its pruning comparison')
     left = rehearse(root, bundle, env, 'xml-control')
     right = rehearse(root, bundle, env, 'xml-candidate')
     unfiltered = TRIAL + ['pair', '--control', *left, '--candidate', *right]
@@ -372,11 +512,17 @@ print('local baseline')
     if (comparison['experiment'] != 'xml' or comparison['candidate']['crossRail'] is not None
             or len(comparison['rows']) != 4):
         raise RuntimeError('unfiltered XML comparison asserted rail identity')
+    log_file = right[0] / 'rank-0/nccl.log'
+    initial = log_file.read_text()
+    fixture_file(log_file, 'worker-000:1000:123 [0] NCCL INFO NCCL_IB_HCA set to =mlx5_ib7:1\n' + initial)
+    if 'unmatched_inputs' not in call(unfiltered, env, 1).stdout:
+        raise RuntimeError('different effective HCA filters were not rejected')
+    fixture_file(log_file, initial)
     # A complete, correct but non-GDR control can explain a diagnostic delta.
     trace = left[0] / 'rank-0/nccl.log'
-    trace.write_text(trace.read_text().replace('/GDRDMA', '', 1))
+    fixture_file(trace, trace.read_text().replace('/GDRDMA', '', 1))
     table = left[0] / 'rank-0/stdout.txt'
-    table.write_text(table.read_text().replace('128.00', '256.00', 1)
+    fixture_file(table, table.read_text().replace('128.00', '256.00', 1)
                      .replace('131.07', '65.54', 1).replace('196.61', '98.30', 1))
     diagnostic = json.loads(call(unfiltered, env, 1).stdout)
     if (diagnostic['status'] != 'diagnostic_only' or diagnostic['controlReasons'] != ['non_gdr_channel']
@@ -386,7 +532,7 @@ print('local baseline')
         path = right[0] / 'rank-0' / name
         guest = json.loads(path.read_text())
         guest['devices']['000c:00:00.0']['uuid'] = 'GPU-90000001-0000-4000-8000-000000000000'
-        path.write_text(json.dumps(guest))
+        fixture_file(path, json.dumps(guest))
     if json.loads(call(unfiltered, env, 1).stdout)['reasons'] != ['unmatched_inputs']:
         raise RuntimeError('replacement device passed as a matched XML pair')
     print('PASS: matched A/B diagnostics without a speedup claim')
