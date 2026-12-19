@@ -51,6 +51,18 @@ class TrialPlanTest(unittest.TestCase):
         })
         self.assertEqual((workers, rails), before)
 
+    def test_filter_needs_at_least_one_active_nonlocal_grant_to_exclude(self):
+        workers = workers_for_trial()
+        for worker in workers:
+            worker['grant']['nicPCI'].remove(EXTRA_NIC)
+        self.assert_withheld(workers, 'no_active_hca_excluded')
+        workers[0]['grant']['nicPCI'].append(EXTRA_NIC)
+        extra = workers[0]['pciMap']['devices'][EXTRA_NIC]['ports'][0]
+        extra['state'] = '1: DOWN'
+        self.assert_withheld(workers, 'no_active_hca_excluded')
+        extra['state'] = '4: ACTIVE'
+        self.assertEqual(trial_plan(workers, ['r8', 'r4'])['status'], 'candidate')
+
     def test_explicit_worker_attestations_are_required(self):
         for field in ('hcaFilterUnset', 'hostNamesVerified'):
             for value in (False, None, 1, 'true'):

@@ -11,7 +11,7 @@ import sys
 COMMAND = [sys.executable, '-B', str(Path(__file__).resolve().parents[1] / 'scripts/compare-rails.py')]
 
 
-def worker(report, index):
+def make_worker(report, index):
     snapshot = deepcopy(report)
     observed = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
     instance = f'worker-{index}'
@@ -33,8 +33,13 @@ def ib_port(worker, pci='0108:00:00.0'):
     return worker['pciMap']['devices'][pci]['ports'][0]
 
 
-def check_comparison(report, example):
-    a, b = worker(report, 1), worker(report, 2)
+def nccl_runtime():
+    return dict(version='2.32.7', net='built-in-ib', crossNic=2,
+                unmerged=True, singlePlaneVerified=True)
+
+
+def check_comparison(report, other_report, example):
+    a, b = make_worker(report, 1), make_worker(report, 2)
     b['evidence']['ports'].reverse()
     request = dict(workload='job-a', fabric='lab', authority='operator', generation='g1',
                    requiredRails=['r0', 'r1'], workers=[a, b])
@@ -50,12 +55,17 @@ def check_comparison(report, example):
         grant, devices = w['grant'], w['pciMap']['devices']
         grant['gpuUUIDs'] = [devices[pci]['uuid'] for pci in grant['gpuPCI']]
         grant['nicGUIDs'] = [devices[pci]['ports'][0]['guid'] for pci in grant['nicPCI']]
+    switched = make_worker(other_report, 2)
+    switched['grant'] = deepcopy(b['grant'])
+    switched['grant']['nccl'] = nccl_runtime()
     if example:
+        a['grant']['nccl'] = nccl_runtime()
+        request['workers'][1] = switched
         print(json.dumps(request))
         return
 
-    def compare(status, suggest=False, **changes):
-        cmd = COMMAND + (['--suggest-hcas'] if suggest else [])
+    def compare(status, suggest=False, tag_rails=False, **changes):
+        cmd = COMMAND + (['--suggest-rail-ids'] if tag_rails else ['--suggest-hcas'] if suggest else [])
         result = subprocess.run(cmd, input=json.dumps(request | changes),
                                 capture_output=True, text=True, timeout=10)
         if result.returncode or result.stderr:
@@ -69,7 +79,7 @@ def check_comparison(report, example):
 
     if 'trial' in compare('match'):
         raise RuntimeError('unexpected opt-in plan')
-    c = worker(report, 3)
+    c = make_worker(report, 3)
     row = next(p for p in c['evidence']['ports'] if p['rail'] == 'r1')
     row['leaf'] = 'other'
     different = compare('different', workers=[a, b, c])
@@ -242,4 +252,75 @@ def check_comparison(report, example):
             bad['grant'][field] = value
         if compare('match', workers=[a, bad], suggest=True)['trial']['status'] != 'withheld':
             raise RuntimeError(f'grant guard failed for {field}')
-    print('PASS: AGCO required rails, counter intervals and local grants')
+    # Same authorized adapters in control and treatment. Only the rail tags differ.
+    same_set = deepcopy([a, b])
+    for worker in same_set:
+        worker['grant']['nicPCI'].pop()
+        worker['grant']['nicGUIDs'].pop()
+    simple = compare('match', suggest=True, workers=same_set)['trial']
+    if simple != {'status': 'withheld', 'reason': 'no_active_hca_excluded'}:
+        raise RuntimeError('unchanged allowed set is not a pruning experiment')
+    for worker in same_set:
+        worker['grant']['nccl'] = nccl_runtime()
+    ib_port(same_set[1])['adapter'] = 'mlx5_10'
+    ib_port(same_set[1], '0107:00:00.0')['adapter'] = 'mlx5_1'
+    tagged = compare('match', tag_rails=True, workers=same_set)['trial']
+    if tagged != {'status': 'candidate', 'workers': [
+            {'controlHcaFilter': '=mlx5_ib7:1,mlx5_ib6:1', 'hcaFilter': '=mlx5_ib7:1:0,mlx5_ib6:1:1'},
+            {'controlHcaFilter': '=mlx5_10:1,mlx5_1:1', 'hcaFilter': '=mlx5_10:1:0,mlx5_1:1:1'}]}:
+        raise RuntimeError('rail identities must follow the verified join, not the local HCA name')
+    for field, value in [('version', '2.30.4'), ('version', '2.32.3'), ('version', '2.32.8'),
+                         ('net', 'plugin'), ('singlePlaneVerified', False), ('unmerged', 1),
+                         ('crossNic', 1), ('crossNic', 0), ('crossNic', False), ('crossNic', None)]:
+        invalid = deepcopy(same_set)
+        invalid[1]['grant']['nccl'][field] = value
+        refusal = compare('match', tag_rails=True, workers=invalid)['trial']
+        if refusal != {'status': 'withheld', 'reason': 'unverified_nccl_rail_support'}:
+            raise RuntimeError(f'unsafe rail assignment accepted: {field}')
+    if compare('match', tag_rails=True)['trial']['status'] != 'withheld':
+        raise RuntimeError('missing NCCL attestations did not prevent rail assignment')
+    for version in ('2.32.3', '2.32.6', '2.32.7'):
+        for worker in same_set:
+            worker['grant']['nccl'].update(version=version, crossNic=0)
+        if compare('match', tag_rails=True, workers=same_set)['trial'] != tagged:
+            raise RuntimeError('matching supported workers lost rail identity')
+    single = deepcopy(same_set)
+    for worker in single:
+        worker['grant']['gpuPCI'].pop()
+        worker['grant']['gpuUUIDs'].pop()
+    if compare('match', tag_rails=True, workers=single, requiredRails=['r0'])['trial']['status'] != 'withheld':
+        raise RuntimeError('a single rail cannot demonstrate rail alignment')
+    # PCI-to-rail permutations across hosts must not reorder rail identity.
+    first = deepcopy(a)
+    first['grant']['nccl'] = nccl_runtime()
+    swap = compare('match', tag_rails=True, workers=[first, switched])['trial']
+    if swap['workers'][1] != {'controlHcaFilter': '=mlx5_ib6:1,mlx5_ib7:1',
+                              'hcaFilter': '=mlx5_ib6:1:0,mlx5_ib7:1:1'}:
+        raise RuntimeError('rail tags followed the PCI slot instead of the trusted port mapping')
+    stale_peer = deepcopy(switched)
+    stale_peer['evidence']['generation'] = 'old'
+    for status, peer in [('different', c), ('ineligible', down), ('unknown', stale_peer)]:
+        if compare(status, tag_rails=True, workers=[first, peer])['trial']['status'] != 'withheld':
+            raise RuntimeError('invalid comparison authorized a rail identity experiment')
+    # The full-node control already grants all eight local HCAs. Use an independent
+    # literal for the reversed layout; never derive expected IDs from the planner.
+    full = deepcopy([first, switched])
+    for worker in full:
+        grant, devices = worker['grant'], worker['pciMap']['devices']
+        for kind in ('gpu', 'nic'):
+            grant[kind + 'PCI'] = [pci for pci, d in devices.items()
+                                   if d['kind'] == ('ib' if kind == 'nic' else 'gpu')]
+        grant['gpuUUIDs'] = [devices[p]['uuid'] for p in grant['gpuPCI']]
+        grant['nicGUIDs'] = [devices[p]['ports'][0]['guid'] for p in grant['nicPCI']]
+    all_rails = [f'r{i}' for i in range(8)]
+    if compare('match', suggest=True, workers=full, requiredRails=all_rails)['trial'] != {
+            'status': 'withheld', 'reason': 'no_active_hca_excluded'}:
+        raise RuntimeError('a full-node filter alone should not change eligibility')
+    tagged = compare('match', tag_rails=True, workers=full, requiredRails=all_rails)['trial']
+    if tagged['workers'][1]['hcaFilter'] != ('=mlx5_ib6:1:0,mlx5_ib7:1:1,mlx5_ib5:1:2,mlx5_ib4:1:3,'
+                                             'mlx5_ib3:1:4,mlx5_ib2:1:5,mlx5_ib1:1:6,mlx5_ib0:1:7'):
+        raise RuntimeError('mismatched full-node rail IDs')
+    full[1]['grant']['peerInstances'] = ['a-retired-node']
+    if compare('match', tag_rails=True, workers=full, requiredRails=all_rails)['trial']['status'] != 'withheld':
+        raise RuntimeError('replaced peer authorized a full-node rail trial')
+    print('PASS: AGCO required rails, counter intervals, local grants and tagged rail controls')

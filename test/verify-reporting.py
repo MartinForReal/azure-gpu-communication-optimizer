@@ -65,7 +65,14 @@ def check(agent, root, export, example=False):
     report = json.loads(subprocess.check_output([*args, '--pci-map']))
     if not report.get('railProfile') or report.get('fabric') != 'lab':
         raise RuntimeError('no validated rail profile')
-    check_comparison(report, example)
+    # The second synthetic host connects the same PCI slots to the opposite rails.
+    # Ask the real agent to fingerprint that wiring instead of reproducing the hash here.
+    swapped = [dict(port) for port in sample_layout['ports']]
+    swapped[-1]['rail'], swapped[-2]['rail'] = swapped[-2]['rail'], swapped[-1]['rail']
+    inventory.write_text(json.dumps(sample_layout | {'ports': swapped}))
+    other_report = json.loads(subprocess.check_output([*args, '--pci-map']))
+    inventory.write_text(json.dumps(sample_layout))
+    check_comparison(report, other_report, example)
     if example:
         return
     nic = report['devices']['0104:00:00.0']

@@ -44,7 +44,20 @@ def _withheld(reason):
     return {'status': 'withheld', 'reason': reason}
 
 
-def trial_plan(workers, rails):
+def _rail_mode(grant):
+    # Conservative allowlist: inspect the library loaded in each worker, not the image tag.
+    runtime = grant.get('nccl')
+    if not isinstance(runtime, dict):
+        return None
+    version, cross_nic = runtime.get('version'), runtime.get('crossNic')
+    if (version not in ('2.32.3', '2.32.6', '2.32.7') or runtime.get('net') != 'built-in-ib'
+            or runtime.get('unmerged') is not True or runtime.get('singlePlaneVerified') is not True
+            or type(cross_nic) is not int or cross_nic not in (0, 2)):
+        return None
+    return version, cross_nic
+
+
+def trial_plan(workers, rails, *, tag_rails=False):
     """Return filters in worker order, or one static withholding reason.
 
     The caller must first verify complete, current NDv5 inventory against the
@@ -57,6 +70,8 @@ def trial_plan(workers, rails):
         return _withheld('invalid_request')
     required_rails = set(rails)
     plans = []
+    narrows_grant = False
+    rail_mode = None
     gpu_count = None
     for worker in workers:
         if not isinstance(worker, dict):
@@ -76,15 +91,22 @@ def trial_plan(workers, rails):
                 or not _valid_grant_pcis(grant.get('gpuPCI'), 'gpu', devices)
                 or not _valid_grant_pcis(grant.get('nicPCI'), 'ib', devices)):
             return _withheld('invalid_grant')
+        if tag_rails:
+            mode = _rail_mode(grant)
+            if not mode or len(rails) < 2 or (rail_mode and rail_mode != mode):
+                return _withheld('unverified_nccl_rail_support')
+            rail_mode = mode
         if gpu_count is not None and gpu_count != len(grant['gpuPCI']):
             return _withheld('gpu_count_mismatch')
         gpu_count = len(grant['gpuPCI'])
         granted_nics = set(grant['nicPCI'])
         names = {}
+        selected = set()
         for gpu in grant['gpuPCI']:
             group = groups[devices[gpu]['localityGroup']]
             if len(group['gpu']) != 1 or len(group['ib']) != 1 or group['ib'][0] not in granted_nics:
                 return _withheld('unverified_local_path')
+            selected.add(group['ib'][0])
             ports = devices[group['ib'][0]].get('ports')
             if not isinstance(ports, list) or len(ports) != 1 or not isinstance(ports[0], dict):
                 return _withheld('unverified_local_path')
@@ -101,5 +123,19 @@ def trial_plan(workers, rails):
             names[rail] = adapter
         if names.keys() != required_rails:
             return _withheld('rail_set_mismatch')
-        plans.append({'hcaFilter': '=' + ','.join(f'{names[rail]}:1' for rail in rails)})
+        for pci in granted_nics - selected:
+            ports = devices[pci].get('ports')
+            if (isinstance(ports, list) and len(ports) == 1 and isinstance(ports[0], dict)
+                    and ports[0].get('layer') == 'InfiniBand' and ports[0].get('state') == '4: ACTIVE'):
+                narrows_grant = True
+        ports = [f'{names[rail]}:1' for rail in rails]
+        control = '=' + ','.join(ports)
+        if tag_rails:
+            # The same verified rail has one job-local ID across all workers.
+            tagged = '=' + ','.join(f'{port}:{i}' for i, port in enumerate(ports))
+            plans.append({'controlHcaFilter': control, 'hcaFilter': tagged})
+        else:
+            plans.append({'hcaFilter': control})
+    if not tag_rails and not narrows_grant:
+        return _withheld('no_active_hca_excluded')
     return {'status': 'candidate', 'workers': plans}

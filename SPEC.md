@@ -85,6 +85,8 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   inventories to operator evidence. Only an explicit request with current
   attested grants can produce a candidate NCCL filter. A filter is not a
   runtime setting, rank binding, placement policy or proof of a speedup.
+  The optional [rail-ID experiment](docs/rail-comparison.md#compare-rail-identity-without-changing-ports)
+  varies NCCL rail identity while holding the HCA set fixed.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 

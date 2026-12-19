@@ -12,6 +12,7 @@ reference pair   allocated port        rail ID   operator evidence
 ```
 
 **Try it:** [offline example](#offline-replay) | [real inputs](#input-contract) |
+[rail identity trial](#compare-rail-identity-without-changing-ports) |
 [performance screen](performance-replay.md). These are source tools, not
 services or features of an installed release.
 
@@ -49,7 +50,8 @@ The example creates a temporary synthetic sysfs tree, runs the real agent's
 `--pci-map` and adds simulated workers, grants and operator data. It never
 reads your devices. The comparison reads stdin, emits JSON, and changes no
 configuration. The example should return `match` and a `candidate` with
-`=mlx5_ib7:1,mlx5_ib6:1` on each worker. The extra authorized but nonlocal
+`=mlx5_ib7:1,mlx5_ib6:1` on the first worker and `=mlx5_ib6:1,mlx5_ib7:1`
+on the second because the fixture swaps two rail connections. The extra authorized but nonlocal
 adapter is deliberately excluded. Rerun the generator for fresh timestamps.
 
 | Case | Expected evidence |
@@ -129,7 +131,10 @@ attempt identity and supply each worker's independent `grant` record. See
 Run `python3 -B scripts/compare-rails.py --suggest-hcas < private-input.json`.
 Only `trial.status=candidate` provides `trial.workers[].hcaFilter`, in input
 worker order. Otherwise inspect the withholding reason and use the baseline.
-No candidate is emitted by default. A candidate limits eligible adapters; it is
+No candidate is emitted by default. `no_active_hca_excluded` means that no
+worker would lose an active granted IB port. Listing the same ports in another
+order is not a placement change. Even when the grant narrows, the default path
+might already be local. A candidate limits eligible adapters; it is
 **not** rank binding, a rail assignment in NCCL, or proof of GPU-direct transfer.
 
 1. **A:** record the unmodified workload, including existing topology XML.
@@ -143,6 +148,58 @@ No candidate is emitted by default. A candidate limits eligible adapters; it is
 4. **Rollback:** remove the trial-only value and restart only the trial workers
    with their original settings. Repeat with matched, randomized blocks and
    [screen the full elapsed times](performance-replay.md).
+
+## Compare rail identity without changing ports
+
+For a full-node job the local filter can be a no-op. To test inter-node rail
+alignment independently, use the separate `--suggest-rail-ids` mode. It keeps
+the selected HCA set identical in both arms. It does not change the worker,
+queue, driver, network or NCCL environment.
+
+```sh
+python3 -B test/verify-reporting.py bin/agent --example | python3 -B scripts/compare-rails.py --suggest-rail-ids
+```
+
+```text
+Synthetic wiring         controlHcaFilter (A)         hcaFilter (B)
+worker 1: r0=7, r1=6     =mlx5_ib7:1,mlx5_ib6:1       =mlx5_ib7:1:0,mlx5_ib6:1:1
+worker 2: r0=6, r1=7     =mlx5_ib6:1,mlx5_ib7:1       =mlx5_ib6:1:0,mlx5_ib7:1:1
+```
+
+Use the same [input contract](#input-contract), grants and exact peer checks
+as above. For this experiment only, every worker must add an `nccl` object
+inside its `grant`. The synthetic example supplies these declarations:
+
+```json
+{"version":"2.32.7","net":"built-in-ib","crossNic":2,"unmerged":true,"singlePlaneVerified":true}
+```
+
+Check the library and transport actually loaded in every worker. Require two
+or more verified rails on one plane, no merged NICs, identical versions and
+identical effective `NCCL_CROSS_NIC` (0 or 2). This trial only accepts the
+reviewed native IB sources for [2.32.3](https://github.com/NVIDIA/nccl/blob/12df1a11afad322be5a204a2db890161cbf8131d/src/transport/net_ib/init.cc#L585-L586),
+[2.32.6](https://github.com/NVIDIA/nccl/blob/ad2d192c1f279aefcaf340f67e07880b65a1116b/src/transport/net_ib/init.cc#L591-L592)
+and [2.32.7](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net_ib/init.cc#L591-L592).
+The earlier H200 report used 2.30.4, **not** this path. An external plugin,
+unknown build or missing attestation withholds the experiment. A version string
+alone cannot prove the capabilities of a customized build.
+
+1. A and B both set the exact worker-specific `NCCL_IB_HCA` before launch.
+   A leaves rail IDs undefined. B assigns the same small integer to the same
+   verified rail across all workers: its index in `requiredRails`. The [native
+   parser](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/misc/utils.cc#L189-L243)
+   reads these as `adapter:port:rail`. Plane remains unspecified. IDs are local
+   to this trial, not switch names or device ordinals.
+2. Keep `NCCL_CROSS_NIC` and all other settings fixed. The [Azure MPIJob launcher](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/k8s/templates/mpi-job.yaml#L40-L60)
+   does not explicitly forward `NCCL_IB_HCA` to worker ranks.
+   In a trial copy, use a worker-local launcher when filters differ. Only pass
+   `-x NCCL_IB_HCA` from the MPI launcher when all workers need the same value.
+   Replace the sample's `-c 0` with `-c 1` for numerical validation in both arms.
+3. Check the effective configuration, per-channel device choices, GPU-direct
+   status, isolated traffic and correctness. Stop if NCCL ignores the setting
+   or selects the same routes. Treat placement and cross-NIC policy as separate
+   experiments. Undo both trial values after the run. Report end-to-end timing
+   with the [paired screen](performance-replay.md); a parsed tag is not a gain.
 
 ## Separate the bottlenecks
 

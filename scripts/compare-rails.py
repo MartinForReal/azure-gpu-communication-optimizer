@@ -194,11 +194,11 @@ def compare(request):
     return result
 
 
-def suggest(request, result):
+def suggest(request, result, tag_rails):
     if result['status'] != 'match':
         return {'status': 'withheld', 'reason': 'no_verified_match'}
     workers = request['workers']
-    plan = trial_plan(workers, request['requiredRails'])
+    plan = trial_plan(workers, request['requiredRails'], tag_rails=tag_rails)
     if plan['status'] != 'candidate':
         return plan
     now = datetime.now(timezone.utc)
@@ -230,14 +230,17 @@ def suggest(request, result):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--suggest-hcas', action='store_true',
-                        help='include a per-worker NCCL filter for a verified trial only')
+    trial = parser.add_mutually_exclusive_group()
+    trial.add_argument('--suggest-hcas', action='store_true',
+                       help='limit a verified trial to GPU-local allocated HCAs')
+    trial.add_argument('--suggest-rail-ids', action='store_true',
+                       help='compare identical HCAs with and without explicit NCCL rail IDs')
     args = parser.parse_args()
     try:
         request = read_input(sys.stdin.buffer)
         result = compare(request)
-        if args.suggest_hcas:
-            result['trial'] = suggest(request, result)
+        if args.suggest_hcas or args.suggest_rail_ids:
+            result['trial'] = suggest(request, result, args.suggest_rail_ids)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         print('invalid comparison input', file=sys.stderr)
         sys.exit(2)

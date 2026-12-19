@@ -29,6 +29,8 @@ Follow [the acceptance matrix](rail-comparison.md#offline-replay) against a
 fresh Linux build. Exercise the JSON command through the reporting fixture,
 not imported comparison helpers. For each new failure mode keep a negative
 case and a neighboring valid control. Redact identifiers even on parse errors.
+When changing an NCCL trial, distinguish a smaller allowed port set from a
+change to rail identity. Keep the swapped-wiring and all-eight-granted controls.
 A replay verifies evidence handling; use the [hardware pilot](aks-infiniband-pilot.md)
 for performance claims.
 
