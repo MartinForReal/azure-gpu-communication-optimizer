@@ -241,7 +241,7 @@ def worker_plan(request, result, target, mode):
     if version != NCCL_VERSION:
         sys.exit('benchmark plan withheld')
     policy = MODES[mode]
-    if policy.cross_nic is not None:
+    if policy.compare_cross_nic:
         # Equal leaves by rail do not imply equally wired workers. Reserve this
         # experiment for a symmetric layout and an untouched default policy.
         workers = request['workers']
@@ -258,7 +258,7 @@ def worker_plan(request, result, target, mode):
     try:
         for worker, advice in zip(request['workers'], result['trial']['workers'], strict=True):
             local = local_grant(worker, request['requiredRails'])
-            hca = advice['hcaFilter'] if policy.cross_nic is not None else arm_filter(advice, policy.arm)
+            hca = advice['hcaFilter'] if policy.compare_cross_nic else arm_filter(advice, policy.arm)
             plan = dict(common, **local, hcaFilter=hca)
             check_plan(plan, mode, plan['target'], len(plan['gpus']), worker['pciMap'], datetime.now(timezone.utc))
             plans[worker['instance']] = plan

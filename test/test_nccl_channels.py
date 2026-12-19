@@ -3,9 +3,9 @@
 import unittest
 
 try:
-    from nccl_channels import parse_rank, rail_groups
+    from nccl_channels import parse_graph, parse_rank
 except ModuleNotFoundError:  # unittest discovery from the repository root
-    from scripts.nccl_channels import parse_rank, rail_groups
+    from scripts.nccl_channels import parse_graph, parse_rank
 
 
 def sample_log(rank: int, world: int, gpu: str, hca_filter: str | None,
@@ -32,18 +32,32 @@ _SINGLETON = ('NET/IB : Made virtual device [0] name=mlx5_ib7 speed=400000 '
               'ndevs=1 rail=3 plane=-1')
 
 
+def filled_record(name, assigned, supplied=-1):
+    # Pinned graph/topo.cc:1822-1825. Plugin input is in parentheses.
+    return (f'ncclTopoPopulateNics : Filled {name} in topo with pciPath=/private '
+            f'net=1 gin=(null) rma=(null) keep=1 coll=(null) '
+            f'rail={assigned} ({supplied}) plane=65536 (-1)')
+
+
+def rail_groups(text, names, tagged):
+    return parse_graph(text, names, tagged)['groups']
+
+
 class GraphRailGroups(unittest.TestCase):
     def test_compare_group_membership_not_numeric_order(self):
         # Pinned graph/topo.cc:1822-1825. A graph can supply the same fallback
         # ID for two devices even when their physical port GUIDs differ.
         def record(name, assigned, supplied=-1):
-            return (f'node:51:52 [0] NCCL INFO ncclTopoPopulateNics : Filled {name} in topo '
-                    f'with pciPath=/private net=1 gin=(null) rma=(null) keep=1 coll=(null) '
-                    f'rail={assigned} ({supplied}) plane=65536 (-1)\n')
+            return 'node:51:52 [0] NCCL INFO ' + filled_record(name, assigned, supplied) + '\n'
 
         names = ['ib0', 'ib1', 'ib2']
         raw = record('ib2', 65537) + record('ib1', 65536) + record('ib0', 65537)
         self.assertEqual(rail_groups(raw, names, False), (0, 1, 0))
+        embedded = raw.replace('NCCL INFO ', 'NCCL INFO note: NCCL INFO ')
+        self.assertIsNone(rail_groups(embedded, names, False))
+        aux = record('ib0', 65538).replace('net=1 gin=(null)', 'net=0 gin=1')
+        self.assertEqual(rail_groups(aux + raw, names, False), (0, 1, 0))
+        self.assertIsNone(rail_groups(aux, ['ib0'], False))
         self.assertIsNone(rail_groups(raw + record('ib0', 65538), names, False))
         self.assertIsNone(rail_groups(raw.replace('plane=65536', 'plane=3'), names, False))
         self.assertIsNone(rail_groups(raw, names, True))
@@ -70,7 +84,7 @@ class RankLogTest(unittest.TestCase):
         self.assertEqual(parse_rank(log), {
             'rank': 2, 'world': 4, 'gpu': '000c:00:00.0', 'comm': '0xabc',
             'process': 'worker:102', 'cuda': 0, 'nvml': 0,
-            'filter': '=mlx5_ib0:1:0,mlx5_ib1:1:1',
+            'filter': '=mlx5_ib0:1:0,mlx5_ib1:1:1', 'ibPorts': {'mlx5_ib0:1', 'mlx5_ib1:1'},
             'channels': [
                 dict(channel=0, connection=0, sender=2, receiver=0, direction='send', peerNvml=6,
                      transport='ib', port='mlx5_ib1:1', rail=1, gdr=True, proxy=None),
@@ -98,7 +112,7 @@ node:41:44 [2] NCCL INFO Channel 03/0 : 0[1] -> 1[5] [receive] via NET/IB/0/GDRD
         self.assertEqual(parse_rank(log), {
             'rank': 1, 'world': 4, 'gpu': '0000:af:1f.7', 'comm': '0xdef',
             'process': 'node:41', 'cuda': 2, 'nvml': 5,
-            'filter': '=mlx5_ib7:2',
+            'filter': '=mlx5_ib7:2', 'ibPorts': {'mlx5_ib7:2'},
             'channels': [dict(channel=3, connection=0, sender=0, receiver=1, direction='receive', peerNvml=1,
                               transport='ib', port='mlx5_ib7:2', rail=None, gdr=True, proxy=None)],
         })
@@ -141,6 +155,7 @@ node:41:44 [2] NCCL INFO Channel 03/0 : 0[1] -> 1[5] [receive] via NET/IB/0/GDRD
                 log = sample_log(0, 4, _GPU, None, devices, messages)
                 self.assertEqual(parse_rank(log), dict(rank=0, world=4, gpu=_GPU, comm='0xabc',
                                                        process='worker:100', cuda=0, nvml=0,
+                                                       ibPorts={'mlx5_ib7:1'} if devices else set(),
                                                        filter=None, channels=[]))
 
     def test_socket_and_other_plugins_do_not_borrow_ib_device_numbers(self):

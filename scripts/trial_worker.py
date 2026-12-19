@@ -65,13 +65,16 @@ def environment(folder, plan):
     env = os.environ.copy()
     debug = {'NCCL_DEBUG': 'INFO', 'NCCL_DEBUG_SUBSYS': 'INIT,NET,GRAPH,ENV',
              'NCCL_DEBUG_FILE': str(folder / 'nccl.log')}
-    # Imported graphs bypass search. Dump paths can collide across ranks or
-    # trigger a second XML load. Collect dumps in a separate diagnostic run.
-    external = {'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'}
-    require(external.isdisjoint(env), 'graph_override')
-    restricted = set(debug) | external | {'NCCL_TOPO_FILE'}
-    if plan is not None:
+    restricted = set(debug) | {'NCCL_TOPO_FILE'}
+    policy = MODES[plan['mode']] if plan is not None else None
+    if policy is not None:
         restricted.update(('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE', 'NCCL_NET'))
+        if policy.compare_cross_nic:
+            # This test needs live search. Imports skip it and dump paths can
+            # collide across ranks or trigger a second XML load.
+            external = {'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'}
+            require(external.isdisjoint(env), 'graph_override')
+            restricted.update(external)
     config_files = []
     user_file = env.get('NCCL_CONF_FILE') or Path.home() / '.nccl.conf'
     for path in (Path(user_file), Path('/etc/nccl.conf')):
@@ -88,10 +91,9 @@ def environment(folder, plan):
     if plan is not None:
         # Only the dedicated cross-NIC experiment supplies this setting. Both
         # arms must start from an unset worker policy, even for the default 2.
-        cross = MODES[plan['mode']].cross_nic
-        if cross is not None:
+        if policy.compare_cross_nic:
             require('NCCL_CROSS_NIC' not in env, 'transport_override')
-            env['NCCL_CROSS_NIC'] = str(cross)
+            env['NCCL_CROSS_NIC'] = str(policy.cross_nic)
         require(type(plan['crossNic']) is int and plan['crossNic'] in (0, 2)
                 and env.get('NCCL_CROSS_NIC', '2') == str(plan['crossNic'])
                 and 'NCCL_IB_HCA' not in env and env.get('NCCL_IB_DISABLE', '0') == '0'
@@ -99,7 +101,7 @@ def environment(folder, plan):
         if plan['hcaFilter'] is not None:
             env['NCCL_IB_HCA'] = plan['hcaFilter']
     env.update(debug)
-    # Compare tuning inputs before the intended per-arm HCA edit. Never save an
+    # Compare tuning inputs before per-arm HCA or policy edits. Never save an
     # environment dump. The XML path can differ; its digest is checked separately.
     settings = {k: v for k, v in os.environ.items() if k.startswith(('NCCL_', 'CUDA_'))
                 and k not in ('NCCL_TOPO_FILE', 'NCCL_CONF_FILE')}

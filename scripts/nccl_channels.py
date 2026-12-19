@@ -100,34 +100,65 @@ def _ib_ports(summary, virtual):
     return ports
 
 
-def rail_groups(text, adapters, tagged):
+# NCCL graph/xml.h reserves bit 16 for topology-generated rail and plane IDs.
+_IMPLICIT_ID = 1 << 16
+
+
+def parse_graph(text, adapters, tagged):
+    """Use only messages owned by this process, never text embedded in a log payload."""
+    filled, files, policies = [], [], []
+    fallback = imported = False
+    winners = set()
+    for _, _, message in _messages(text):
+        if message.startswith('ncclTopoPopulateNics : Filled '):
+            filled.append(message.removeprefix('ncclTopoPopulateNics : Filled '))
+        elif message.startswith('Loading topology file '):
+            files.append(message.removeprefix('Loading topology file '))
+        elif message.startswith('NCCL_CROSS_NIC '):
+            policies.append(message.removeprefix('NCCL_CROSS_NIC '))
+        elif re.fullmatch(r'Could not find a path for pattern [0-9]+, falling back to simple order', message):
+            fallback = True
+        elif (message.startswith('NCCL_GRAPH_FILE set by environment to ')
+              or re.fullmatch(r'Search [0-9]+ : [1-9][0-9]* channels loaded from XML graph', message)):
+            imported = True
+        elif match := re.match(r'Pattern [0-9]+, crossNic ([0-9]+), nChannels [1-9][0-9]*,', message):
+            winners.add(_number(match[1]))
+    groups, conflict = _rail_groups(filled, adapters, tagged)
+    return dict(files=files, policies=policies, fallback=fallback, imported=imported, winners=winners,
+                groups=groups, conflict=conflict)
+
+
+def _rail_groups(filled, adapters, tagged):
     """Return the equivalence classes in requested order, not the numeric labels.
 
     src/graph/topo.cc:1776-1825 logs both the graph ID and the plugin input.
     Missing, contradictory or unsupported records are not distinct rails.
     """
     found = {}
-    for line in text.splitlines():
-        _, marker, details = line.partition('NCCL INFO ncclTopoPopulateNics : Filled ')
-        if not marker or details.split(' ', 1)[0] not in adapters:
+    for details in filled:
+        if details.split(' ', 1)[0] not in adapters:
+            continue
+        # GIN/RMA/CollNet can publish their own records before NET for the
+        # same adapter. They neither prove nor contradict its NET grouping.
+        if re.match(r'\S+ in topo with pciPath=\S+ net=0 ', details):
             continue
         match = re.fullmatch(r'(\S+) in topo with pciPath=\S+ net=1 gin=\S+ rma=\S+ keep=\S+ coll=\S+ '
-                             r'rail=([0-9]{1,6}) \((-1|[0-9]{1,5})\) plane=65536 \(-1\)', details)
-        if not match:
-            return None
-        name, effective, supplied = match.groups()
+                             r'rail=([0-9]{1,6}) \((-1|[0-9]{1,5})\) plane=([0-9]{1,6}) \(-1\)', details)
+        if not match or int(match[4]) != _IMPLICIT_ID:
+            return None, True
+        name, effective, supplied, _ = match.groups()
         value = int(effective)
         if tagged:
             if value != adapters.index(name) or int(supplied) != value:
-                return None
-        elif supplied != '-1' or not 65536 <= value < 131072:
-            return None
+                return None, True
+        elif supplied != '-1' or not _IMPLICIT_ID <= value < 2 * _IMPLICIT_ID:
+            return None, True
         if found.setdefault(name, value) != value:
-            return None
+            return None, True
     if not adapters or len(found) != len(adapters):
-        return None
+        return None, False
     ids = [found[name] for name in adapters]
-    return tuple(ids.index(value) for value in ids)
+    return tuple(ids.index(value) for value in ids), False
 
 
 def connector_key(channel):
@@ -252,7 +283,8 @@ def parse_rank(text: str) -> dict:
     world = _number(init['world'])
     rank = _number(init['rank'], world - 1)
     nvml = _number(init['nvml'])
-    ports = _ib_ports(summary or '', virtual) if any(r['net'] == 'IB' for r in records) else {}
+    ports = _ib_ports(summary, virtual) if summary is not None else {}
+    ib_ports = {f'{name}:{port}' for name, port, _, link in ports.values() if link == 'IB'}
     channels = []
     seen = set()
     for record in records:
@@ -264,4 +296,4 @@ def parse_rank(text: str) -> dict:
         channels.append(channel)
     return dict(rank=rank, world=world, gpu=_gpu(init['bus']), comm=init['comm'],
                 process=process, cuda=_number(init['cuda']), nvml=_number(init['nvml']),
-                filter=hca_filter, channels=channels)
+                filter=hca_filter, ibPorts=ib_ports, channels=channels)

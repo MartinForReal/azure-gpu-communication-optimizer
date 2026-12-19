@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta
 import hashlib
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
-    from test_nccl_channels import sample_log
+    from test_nccl_channels import filled_record, sample_log
     from test_nccl_results import sample_output
 finally:
     sys.path.pop(0)
@@ -156,9 +157,7 @@ print(json.dumps(snapshot))
             if mode.startswith(('rail-', 'cross-')):
                 for rail, name in enumerate(order):
                     effective, supplied = (rail, rail) if tags else (65536 + rail, -1)
-                    opens.append(f'ncclTopoPopulateNics : Filled mlx5_ib{name} in topo with pciPath=/private '
-                                 'net=1 gin=(null) rma=(null) keep=1 coll=(null) '
-                                 f'rail={effective} ({supplied}) plane=65536 (-1)')
+                    opens.append(filled_record(f'mlx5_ib{name}', effective, supplied))
             if cross is not None:
                 opens.append(f'NCCL_CROSS_NIC set by environment to {cross}.')
             log = sample_log(rank, 4, gpu[rank], expected, sorted(names), opens + [
@@ -250,6 +249,18 @@ def fixture_file(path, content):
         manifest.write_text(json.dumps(record))
 
 
+@contextmanager
+def shared_graph_id(worker):
+    original = {p: p.read_text() for p in worker.glob('rank-*/nccl.log')}
+    try:
+        for path, raw in original.items():
+            fixture_file(path, raw.replace('rail=65537 (-1)', 'rail=65536 (-1)'))
+        yield
+    finally:
+        for path, raw in original.items():
+            fixture_file(path, raw)
+
+
 def check_cross_plans(agent, swapped, env):
     # Same leaf on every rail does not imply the same PCI-to-rail wiring.
     command = PYTHON + [ROOT / 'test/verify-reporting.py', agent, '--example', '--aligned']
@@ -264,8 +275,8 @@ def check_cross_plans(agent, swapped, env):
         if call(planner + [arm], launch, 1, swapped).stdout:
             raise RuntimeError('a leaf match was substituted for an aligned layout')
     reversed_input = aligned | {'workers': aligned['workers'][::-1]}
-    key = json.loads(call(planner + ['candidate'], launch, data=reversed_input).stdout)
-    if key['target'] != plan['target'] or key['hcaFilter'] != plan['hcaFilter'] or key['crossNic'] != 0:
+    reordered_plan = json.loads(call(planner + ['candidate'], launch, data=reversed_input).stdout)
+    if any(reordered_plan[k] != plan[k] for k in ('target', 'hcaFilter', 'crossNic')):
         raise RuntimeError('worker ordering changed the selected cross-NIC policy')
     retired = deepcopy(aligned)
     retired['workers'][1]['grant']['podUID'] = 'replacement'
@@ -282,6 +293,13 @@ def check_cross_plans(agent, swapped, env):
     call(planner + ['candidate'], launch | {'NCCL_CROSS_NIC': '2'}, 1, aligned)
     call(PLANNER + ['--compare-cross-nic', '--worker-filter', 'candidate'], launch, 2, aligned)
     call(PLANNER + ['--compare-cross-nic'], launch, 2, aligned)
+    single = deepcopy(aligned)
+    single['requiredRails'] = ['r0']
+    for worker in single['workers']:
+        for field in ('gpuPCI', 'gpuUUIDs'):
+            worker['grant'][field].pop()
+    call(PLANNER + ['--suggest-hcas', '--worker-plan', 'candidate'], launch, data=single)
+    call(planner + ['candidate'], launch, 1, single)
     return aligned
 
 
@@ -310,6 +328,12 @@ def check_cross(root, aligned, env):
     preflight = TRIAL + ['check', 'cross-candidate', '--plan', worker / 'plan.json', '--output', root / 'pre',
                          '--agent', worker / 'agent', '--binary', worker / 'all_reduce_perf']
     call(preflight, job)
+    path = worker / 'plan.json'
+    plan = json.loads(path.read_text())
+    for invalid in (False, '0', 2, None):
+        path.write_text(json.dumps(plan | {'crossNic': invalid}))
+        call(preflight, job, 1)
+    path.write_text(json.dumps(plan))
     for setting in ('NCCL_CROSS_NIC', 'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'):
         call(preflight, job | {setting: '0'}, 1)
         conf = root / '.nccl.conf'
@@ -317,17 +341,32 @@ def check_cross(root, aligned, env):
         call(preflight, job, 1)
         conf.unlink()
     # The cross policy can only be isolated with identical effective rail groups.
-    previous = {p: p.read_text() for p in a[0].glob('rank-*/nccl.log')}
-    for p, raw in previous.items():
-        fixture_file(p, raw.replace('rail=65537 (-1)', 'rail=65536 (-1)'))
-    if 'unmatched_rail_groups' not in call(cmd, env, 1).stdout:
-        raise RuntimeError('cross-NIC comparison combined two changes')
-    for p, raw in previous.items():
-        fixture_file(p, raw)
+    with shared_graph_id(a[0]):
+        if 'unmatched_rail_groups' not in call(cmd, env, 1).stdout:
+            raise RuntimeError('cross-NIC comparison combined two changes')
     trace = b[0] / 'rank-0/nccl.log'
     original = trace.read_text()
+    fixture_file(trace, original.replace(' [RO];', ' [2]mlx5_ib5:1/IB [RO];'))
+    if 'hca_set_mismatch' not in call(cmd, env, 1).stdout:
+        raise RuntimeError('accepted a different eligible IB set with the same filter text')
+    fixture_file(trace, original)
+    # A configured default may legitimately win a strict search. A loaded
+    # graph, or a crossing winner under 0, cannot count as a controlled search.
+    prefix = 'worker-000:1000:123 [0] NCCL INFO '
+    for line in ('Search 0 : 8 channels loaded from XML graph',
+                 'Pattern 4, crossNic 2, nChannels 8, bw 40.000000/40.000000, type NVL/PIX, sameChannels 0'):
+        fixture_file(trace, original + prefix + line + '\n')
+        if 'uncontrolled_graph' not in call(cmd, env, 1).stdout:
+            raise RuntimeError('contradictory graph evidence was accepted')
+    fixture_file(trace, original)
+    default = a[0] / 'rank-0/nccl.log'
+    previous_log = default.read_text()
+    fixture_file(default, previous_log + prefix.replace('1000', '2000') + 'Pattern 4, crossNic 0, nChannels 8, '
+                 'bw 40.000000/40.000000, type NVL/PIX, sameChannels 0\n')
+    call(cmd, env)
+    fixture_file(default, previous_log)
     setting = 'NCCL_CROSS_NIC set by environment to 0.'
-    for replacement in ('unrelated', 'NCCL_CROSS_NIC set by environment to 2.'):
+    for replacement in ('unrelated', 'note: NCCL INFO ' + setting, 'NCCL_CROSS_NIC set by environment to 2.'):
         fixture_file(trace, original.replace(setting, replacement))
         if 'wrong_effective_cross_nic' not in call(cmd, env, 1).stdout:
             raise RuntimeError('missing or conflicting NCCL cross-NIC evidence was ignored')
@@ -353,6 +392,24 @@ def check_cross(root, aligned, env):
     if changed['rankPortsChanged'] or changed['connectorDelta'] != {
             'added': 2, 'removed': 2, 'common': 2, 'portChanges': 0, 'gdrChanges': 0}:
         raise RuntimeError('per-channel changes were hidden by identical port sets')
+    # Now keep the exact channel IDs, but exchange the two ports on both
+    # directions of the 0 <-> 2 pair. Each rank still uses the same port set.
+    for workers, order in ((a, (1, 0)), (b, (0, 1))):
+        for rank in (0, 2):
+            path = workers[rank // 2] / f'rank-{rank}/nccl.log'
+            lines = []
+            for line in path.read_text().replace('Channel 01/', 'Channel 00/').splitlines(keepends=True):
+                if 'Channel 00/' not in line:
+                    lines.append(line)
+                    continue
+                for channel, device in enumerate(order):
+                    lines.append(line.replace('Channel 00/', f'Channel {channel:02d}/')
+                                 .replace('NET/IB/1/', f'NET/IB/{device}/'))
+            fixture_file(path, ''.join(lines))
+    exchanged = json.loads(call(cmd, env, 1).stdout)  # both include a nonlocal port
+    if exchanged['rankPortsChanged'] or exchanged['connectorDelta'] != {
+            'added': 0, 'removed': 0, 'common': 6, 'portChanges': 4, 'gdrChanges': 0}:
+        raise RuntimeError('missed a real port exchange on unchanged directed channels')
     print('PASS: cross-NIC 2 vs 0 on the same untagged local ports, directed channel changes')
 
 
@@ -438,6 +495,8 @@ print('private-results')
     conf.unlink()
     preflight = run.copy()
     preflight[3] = 'check'
+    # The new cross-NIC guard does not change legacy preflight acceptance.
+    call(preflight, job | {'NCCL_GRAPH_FILE': '/operator/graph.xml'})
     if call(preflight, job).stdout or capture.exists():
         raise RuntimeError('preflight launched a benchmark')
     result = call(run, job)
@@ -515,6 +574,9 @@ def check_inspection(root, workers, env):
     reject('stdout.txt', stdout.replace('validation: 1', 'validation: 0'), 'invalid_results')
     reject('stdout.txt', stdout.replace('0 OK', '1 FAILED'), 'incorrect_result')
     log = original['nccl.log']
+    reject('nccl.log', log + 'worker-000:1000:123 [0] NCCL INFO NCCL_CROSS_NIC set by environment to 0.\n',
+           'wrong_effective_cross_nic')
+    reject('nccl.log', log.replace('rail=0 (0)', 'rail=1 (1)'), 'conflicting_rail_groups')
     endpoints = {p: p.read_text() for root in workers for p in root.glob('rank-*/nccl.log')}
     for path, content in endpoints.items():
         for index in (0, 1):
@@ -536,6 +598,8 @@ def check_inspection(root, workers, env):
                                   ('NET/IB/1', 'NET/IB/0', 'different_rail_endpoints'),
                                   ('0xabc', '0xcafe', 'mixed_communicators'),
                                   ('Loading topology file', 'No topology file', 'topology_load_mismatch'),
+                                  ('Loading topology file', 'note: NCCL INFO Loading topology file',
+                                   'topology_load_mismatch'),
                                   ('set to =', 'set to =private', 'wrong_effective_filter')]:
         reject('nccl.log', log.replace(before, after, 1), reason)
     fixture_file(folder / 'nccl.log', log.replace('NET/IB/1', 'NET/IB/0', 1))
@@ -585,14 +649,10 @@ def check_pairs(root, workers, bundle, env):
         raise RuntimeError('unchanged rank-local paths presented as a gain')
     if comparison['railGroupingChanged'] is not False:
         raise RuntimeError('distinct group relabeling shown as a grouping change')
-    sources = {p: p.read_text() for p in control[0].glob('rank-*/nccl.log')}
-    for path, content in sources.items():
-        fixture_file(path, content.replace('rail=65537 (-1)', 'rail=65536 (-1)'))
-    grouped = json.loads(call(pair, env).stdout)
-    if grouped['railGroupingChanged'] is not True or grouped['rankPortsChanged']:
-        raise RuntimeError('changing effective groups was confused with a connector change')
-    for path, content in sources.items():
-        fixture_file(path, content)
+    with shared_graph_id(control[0]):
+        grouped = json.loads(call(pair, env).stdout)
+        if grouped['railGroupingChanged'] is not True or grouped['rankPortsChanged']:
+            raise RuntimeError('changing effective groups was confused with a connector change')
     call(TRIAL + ['pair', '--control', *workers, '--candidate', *control], env, 1)
     if 'reused_attempt' not in call(TRIAL + ['pair', '--control', *workers, '--candidate', *workers], env, 1).stdout:
         raise RuntimeError('repeated attempt was not diagnosed')
@@ -649,6 +709,16 @@ def check_pairs(root, workers, bundle, env):
     fixture_file(log_file, 'worker-000:1000:123 [0] NCCL INFO NCCL_IB_HCA set to =mlx5_ib7:1\n' + initial)
     if 'unmatched_inputs' not in call(unfiltered, env, 1).stdout:
         raise RuntimeError('different effective HCA filters were not rejected')
+    fixture_file(log_file, initial)
+    # Matching prefix strings can still admit different adapters.
+    control_log = left[0] / 'rank-0/nccl.log'
+    control_text = control_log.read_text()
+    prefix = 'worker-000:1000:123 [0] NCCL INFO NCCL_IB_HCA set to mlx5_ib\n'
+    fixture_file(control_log, prefix.replace('1000', '2000') + control_text)
+    fixture_file(log_file, prefix + initial.replace(' [RO];', ' [2]mlx5_ib5:1/IB [RO];'))
+    if 'unmatched_inputs' not in call(unfiltered, env, 1).stdout:
+        raise RuntimeError('an XML trial admitted different ports under one prefix')
+    fixture_file(control_log, control_text)
     fixture_file(log_file, initial)
     # A complete, correct but non-GDR control can explain a diagnostic delta.
     trace = left[0] / 'rank-0/nccl.log'

@@ -60,8 +60,8 @@ For source-level decisions rather than synthetic log handling, see the
 - Use one MPI process per GPU. On each worker all ranks must see the **same**
   ordered list of granted GPUs. Match the hostfile slots, actual grants and
   local rank count. Keep CPU affinity, network settings and load fixed. Do not
-  set `NCCL_TESTS_*`, a debug file or conflicting debug settings. This wrapper
-  also rejects `NCCL_GRAPH_FILE`, `NCCL_GRAPH_DUMP_FILE` and `NCCL_TOPO_DUMP_FILE`
+  set `NCCL_TESTS_*`, a debug file or conflicting debug settings. The cross-NIC
+  experiment rejects `NCCL_GRAPH_FILE`, `NCCL_GRAPH_DUMP_FILE` and `NCCL_TOPO_DUMP_FILE`
   in the environment or NCCL configuration. Imported graphs can skip search;
   collect dumps separately to avoid overwrites or a second XML load. The wrapper
   sets `NCCL_DEBUG=INFO` and `NCCL_DEBUG_SUBSYS=INIT,NET,GRAPH,ENV` for the child.
@@ -235,7 +235,9 @@ independent transport evidence. Never attribute a collective to a single counter
 
 `pair` compares separate attempts on the same machines and rank-local devices.
 It compares the executable and recorded NCCL/CUDA settings, not the driver,
-actual load or queue policy. For XML it also compares the observed HCA filters.
+actual load or queue policy. For XML it also compares the observed HCA filters
+and discovered native IB port sets. In filtered modes, a matching filter string
+with the wrong discovered IB ports gives `hca_set_mismatch`.
 For pruning and rail IDs it requires the same authority, fabric, generation and
 leaf assignments on all requested rails. A placement change is a separate test. Percent changes use `(B/A - 1) × 100` on **out-of-place** time and
 bus bandwidth at each size. Negative time change is faster. `rankPortsChanged`
@@ -250,6 +252,9 @@ missing evidence or a problematic B do not produce a clean pair.
   together, not the ID numbers. These fields are `null` for missing or
   conflicting graph evidence, baseline or pruning runs. The cross-NIC comparison
   also requires a matching policy log per rank and unchanged groups across arms.
+  A positive graph import, fallback or incompatible winner disqualifies this
+  search. Policy `2` can still choose a non-crossing graph. An explicit NET
+  record contradicting a planned rail ID cannot produce a clean comparison.
 - `connectorDelta` matches directed edges by channel, connection, sender and
   receiver. `added`/`removed` include channel renumbering. Of the `common` edges,
   `portChanges` and `gdrChanges` count changes at either endpoint. A port can

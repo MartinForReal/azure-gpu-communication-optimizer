@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import NamedTuple
 
-from nccl_channels import NCCL_VERSION, connector_key, parse_rank, rail_groups
+from nccl_channels import NCCL_VERSION, connector_key, parse_graph, parse_rank
 from nccl_results import parse_results
 from trial_input import read_input
 from trial_profile import MODES, PROFILE, Withheld, check_plan, counter_delta, require, timestamp, valid_id
@@ -82,23 +82,35 @@ def read_rank(folder, record, reasons):
     except (OSError, ValueError):
         raise Withheld('invalid_rank_log') from None
     require(log['rank'] == record['rank'] and log['world'] == record['world'], 'wrong_rank_log')
-    loaded = re.findall(r'NCCL INFO Loading topology file (.+)$', raw, re.MULTILINE)
-    expected = [] if record['xmlSha256'] is None else [record['xmlPath']]
-    require(loaded == expected, 'topology_load_mismatch')
-    if record['plan'] is not None:
-        require(log['filter'] == record['plan']['hcaFilter'], 'wrong_effective_filter')
     policy = MODES[record['mode']]
-    log['groups'] = None
-    if policy.experiment in ('rail', 'cross'):
+    adapters = []
+    if policy.inspect_groups:
         selected = sorted((n['rail'], n['port'].split(':')[0]) for n in record['plan']['nics'].values()
                           if n['rail'] is not None)
-        log['groups'] = rail_groups(raw, [name for _, name in selected], policy.tagged)
-    if policy.cross_nic is not None:
-        # The ENV line reports the parameter, not necessarily the graph that won.
-        settings = re.findall(r'NCCL INFO NCCL_CROSS_NIC (.*)$', raw, re.MULTILINE)
-        require(settings == [f'set by environment to {policy.cross_nic}.'], 'wrong_effective_cross_nic')
-    if re.search(r'NCCL INFO Could not find a path for pattern [0-9]+, falling back to simple order', raw):
-        reasons.add('graph_fallback')
+        adapters = [name for _, name in selected]
+    graph = parse_graph(raw, adapters, policy.tagged)
+    log['groups'] = graph['groups']
+    if graph['conflict']:
+        reasons.add('conflicting_rail_groups')
+    expected = [] if record['xmlSha256'] is None else [record['xmlPath']]
+    require(graph['files'] == expected, 'topology_load_mismatch')
+    plan = record['plan']
+    if plan is not None:
+        require(log['filter'] == plan['hcaFilter'], 'wrong_effective_filter')
+        if policy.filtered:
+            expected_ports = {n['port'] for n in plan['nics'].values() if n['rail'] is not None}
+            if log['ibPorts'] != expected_ports:
+                reasons.add('hca_set_mismatch')
+        # A compiled default may be silent; an explicit or contradictory
+        # setting may not. The ENV line is the policy, not the winning graph.
+        if policy.compare_cross_nic or graph['policies'] or plan['crossNic'] != 2:
+            wanted = f"set by environment to {plan['crossNic']}."
+            require(graph['policies'] == [wanted], 'wrong_effective_cross_nic')
+    if policy.compare_cross_nic:
+        if graph['imported'] or not graph['winners'] <= {0, policy.cross_nic}:
+            reasons.add('uncontrolled_graph')
+        if graph['fallback']:
+            reasons.add('graph_fallback')
     return log
 
 
@@ -273,14 +285,16 @@ def analyze(roots):
             used.add(gpu)
             plan = record['plan']
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
-            selection = log['filter']
+            selection = (log['filter'], log['ibPorts'])
             if plan:
                 # Retain every input except the one deliberately varied in this pair.
-                fixed = plan['hcaFilter'] if MODES[mode].experiment == 'cross' else plan['crossNic']
+                fixed = plan['hcaFilter'] if MODES[mode].compare_cross_nic else plan['crossNic']
                 selection = (fixed, plan['nics'], plan['placement'])
             inputs[rank] = (target['instance'], record['localRank'], record['sku'], gpu, identities,
                             record['setupSha256'], selection)
         observed = {logs[rec['rank']]['groups'] for _, rec in local}
+        if len(observed - {None}) > 1:
+            reasons.add('conflicting_rail_groups')
         groups[target['instance']] = observed.pop() if len(observed) == 1 else None
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
     if not result['correct']:
@@ -289,7 +303,7 @@ def analyze(roots):
     for target, worker in zip(targets, workers, strict=True):
         group = groups[target['instance']]
         worker['railGroupCount'] = len(set(group)) if group else None
-        if group is None and MODES[mode].experiment == 'cross':
+        if group is None and MODES[mode].compare_cross_nic:
             reasons.add('unknown_rail_groups')
     digest = base['xmlSha256']
     report = dict(
@@ -336,7 +350,7 @@ def pair(control, candidate):
     grouping_changed = None
     if None not in before.groups.values() and None not in after.groups.values():
         grouping_changed = before.groups != after.groups
-        require(mode != 'cross' or not grouping_changed, 'unmatched_rail_groups')
+        require(not control_mode.compare_cross_nic or not grouping_changed, 'unmatched_rail_groups')
 
     def rank_ports(run):
         return {path['rank']: path for worker in run['workers'] for path in worker['paths']}

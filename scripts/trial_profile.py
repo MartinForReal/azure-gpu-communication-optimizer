@@ -20,6 +20,14 @@ class Mode(NamedTuple):
     tagged: bool = False
     cross_nic: int | None = None
 
+    @property
+    def compare_cross_nic(self):
+        return self.cross_nic is not None
+
+    @property
+    def inspect_groups(self):
+        return self.experiment == 'rail' or self.compare_cross_nic
+
 
 MODES = {
     'baseline': Mode('xml', None, False),
@@ -112,5 +120,5 @@ def check_plan(plan, mode, identity, size, snapshot, start):
     ports = [f'{by_rail[i]}:{i}' if policy.tagged else by_rail[i] for i in range(size)]
     expected = '=' + ','.join(ports) if policy.filtered else None
     require(plan['hcaFilter'] == expected and (policy.experiment == 'prune' or size >= 2), 'wrong_filter')
-    if policy.cross_nic is not None:
+    if policy.compare_cross_nic:
         require(type(plan['crossNic']) is int and plan['crossNic'] == policy.cross_nic, 'wrong_cross_nic')
