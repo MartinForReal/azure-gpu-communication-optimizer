@@ -236,9 +236,15 @@ def worker_filter(request, result, arm):
             or os.environ.get('AGCO_TRIAL_WORKLOAD') != request['workload']
             or datetime.now(timezone.utc) >= timestamp(result['expiresAt'])):
         return None
-    pod_ids = [w['grant'].get('podUID') for w in request['workers']]
-    if not all(valid_id(uid) for uid in pod_ids) or len(set(pod_ids)) != len(pod_ids):
+    # Check the whole cohort before returning anything, including a peer that
+    # was rescheduled on the same machine during the same workload attempt.
+    pods = {w['instance']: w['grant'].get('podUID') for w in request['workers']}
+    if not all(valid_id(uid) for uid in pods.values()) or len(set(pods.values())) != len(pods):
         return None
+    for worker in request['workers']:
+        grant = worker['grant']
+        if grant.get('peerPodUIDs') != [pods[peer] for peer in grant['peerInstances']]:
+            return None
     target = os.environ.get('AGCO_TRIAL_INSTANCE')
     pod_uid = os.environ.get('AGCO_TRIAL_POD_UID')
     key = 'controlHcaFilter' if arm == 'control' else 'hcaFilter'
@@ -248,8 +254,14 @@ def worker_filter(request, result, arm):
     return None
 
 
+class TrialParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes the offending argument in its default error.
+        self.exit(2, 'invalid comparison options; see --help\n')
+
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = TrialParser(description=__doc__)
     trial = parser.add_mutually_exclusive_group()
     trial.add_argument('--suggest-hcas', action='store_true',
                        help='limit a verified trial to GPU-local allocated HCAs')
@@ -257,9 +269,13 @@ if __name__ == '__main__':
                        help='compare identical HCAs with and without explicit NCCL rail IDs')
     parser.add_argument('--require-reduction', action='store_true',
                         help='with --suggest-hcas, withhold unchanged active grant sets')
-    parser.add_argument('--worker-filter', choices=('control', 'candidate'),
+    parser.add_argument('--worker-filter', action='append', choices=('control', 'candidate'),
                         help='emit only the exact HCA value for the target workload, machine and Pod UID')
     args = parser.parse_args()
+    if args.worker_filter:
+        if len(args.worker_filter) != 1:
+            parser.error('select exactly one arm')
+        args.worker_filter = args.worker_filter[0]
     if args.worker_filter and not (args.suggest_hcas or args.suggest_rail_ids):
         parser.error('--worker-filter needs a trial mode')
     if args.worker_filter == 'control' and not args.suggest_rail_ids:

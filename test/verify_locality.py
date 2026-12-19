@@ -45,6 +45,12 @@ def nccl_runtime():
                 unmerged=True, singlePlaneVerified=True, loadedBuildVerified=True, xmlTagsAbsent=True)
 
 
+def drop_extra_grants(workers):
+    for worker in workers:
+        worker['grant']['nicPCI'].pop()
+        worker['grant']['nicGUIDs'].pop()
+
+
 def check_worker_filters(bundle):
     # These are independent launch targets. Neither rank number nor list order is an identity.
     env = dict(os.environ, AGCO_TRIAL_WORKLOAD='job-a', AGCO_TRIAL_INSTANCE='worker-2',
@@ -60,6 +66,12 @@ def check_worker_filters(bundle):
         elif result.returncode != 0 or result.stdout != expected + '\n' or result.stderr:
             raise RuntimeError('wrong per-worker filter or unexpected output')
 
+    for flags in (['--worker-filter', 'control', '--worker-filter', 'candidate'],
+                  ['--worker-filter', 'private-identity']):
+        bad = subprocess.run(COMMAND + ['--suggest-rail-ids', *flags], input=json.dumps(bundle),
+                             env=env, text=True, capture_output=True, timeout=10)
+        if bad.returncode != 2 or bad.stdout or 'private-identity' in bad.stderr:
+            raise RuntimeError('conflicting arms or private identifiers passed argument validation')
     select('control', '=mlx5_ib6:1,mlx5_ib7:1')
     select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1')
     reverse = bundle | {'workers': bundle['workers'][::-1]}
@@ -80,6 +92,22 @@ def check_worker_filters(bundle):
         else:
             launch[key] = value
         select('candidate', None, launch=launch)
+    replacement = deepcopy(reverse)
+    replacement['workers'][0]['grant']['podUID'] = 'pod-replacement'
+    launch = env | {'AGCO_TRIAL_POD_UID': 'pod-replacement'}
+    select('candidate', None, request=replacement, launch=launch)
+    replacement['workers'][1]['grant']['peerPodUIDs'] = ['pod-replacement']
+    select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1', request=replacement, launch=launch)
+    for field, value in [('podUID', None), ('podUID', 'unknown'), ('podUID', 'bad/uid'),
+                         ('peerPodUIDs', None), ('peerPodUIDs', ['pod-worker-1', 'pod-worker-2']),
+                         ('expiresAt', '2020-01-01T00:00:00Z')]:
+        broken = deepcopy(reverse)
+        grant = broken['workers'][1]['grant']
+        if value is None:
+            del grant[field]
+        else:
+            grant[field] = value
+        select('candidate', None, request=broken)
     duplicate = deepcopy(bundle)
     duplicate['workers'][0]['grant']['podUID'] = 'pod-worker-2'
     select('candidate', None, request=duplicate)
@@ -108,6 +136,7 @@ def check_comparison(report, other_report, example):
                           instance=w['instance'], workload='job-a', observedAt=w['observedAt'],
                           podUID='pod-' + w['instance'],
                           peerInstances=[p['instance'] for p in request['workers'] if p is not w],
+                          peerPodUIDs=['pod-' + p['instance'] for p in request['workers'] if p is not w],
                           expiresAt=w['pciMap']['expiresAt'])
         bind_grant_ids(w)
     switched = make_worker(other_report, 2)
@@ -319,9 +348,7 @@ def check_comparison(report, other_report, example):
 
     # Same authorized adapters in control and treatment. Only the rail tags differ.
     same_set = deepcopy([a, b])
-    for worker in same_set:
-        worker['grant']['nicPCI'].pop()
-        worker['grant']['nicGUIDs'].pop()
+    drop_extra_grants(same_set)
     if compare('match', suggest=True, workers=same_set)['trial'] != candidate:
         raise RuntimeError('the existing explicit filter mode must preserve an exact granted list')
     if compare('match', suggest=True, require_reduction=True)['trial'] != candidate:

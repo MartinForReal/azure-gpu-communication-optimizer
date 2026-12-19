@@ -235,7 +235,9 @@ not an empty HCA value.
 For a real trial, run the selector **on the trusted operator side**:
 
 1. Add the live `metadata.uid` of each worker Pod as its own `grant.podUID`.
-   Get the target UID independently from the current allocation. Use the
+   Each grant also needs `peerPodUIDs` in the same order as `peerInstances`,
+   from its actual peer check. Refresh every grant after a Pod replacement,
+   even when the machine did not change. Get the target UID independently from the current allocation. Use the
    [Downward API](https://kubernetes.io/docs/concepts/workloads/pods/downward-api/#information-available-via-fieldref)
    for Pod identity and `spec.nodeName` for the placement join. A node name is
    not a machine incarnation. Resolve the latter against the current inventory.
