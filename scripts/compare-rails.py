@@ -4,6 +4,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -229,6 +230,24 @@ def suggest(request, result, options):
     return plan
 
 
+def worker_filter(request, result, arm):
+    plan = result['trial']
+    if (plan['status'] != 'candidate' or 'NCCL_IB_HCA' in os.environ
+            or os.environ.get('AGCO_TRIAL_WORKLOAD') != request['workload']
+            or datetime.now(timezone.utc) >= timestamp(result['expiresAt'])):
+        return None
+    pod_ids = [w['grant'].get('podUID') for w in request['workers']]
+    if not all(valid_id(uid) for uid in pod_ids) or len(set(pod_ids)) != len(pod_ids):
+        return None
+    target = os.environ.get('AGCO_TRIAL_INSTANCE')
+    pod_uid = os.environ.get('AGCO_TRIAL_POD_UID')
+    key = 'controlHcaFilter' if arm == 'control' else 'hcaFilter'
+    for worker, advice in zip(request['workers'], plan['workers'], strict=True):
+        if worker['instance'] == target and worker['grant']['podUID'] == pod_uid:
+            return advice[key]
+    return None
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     trial = parser.add_mutually_exclusive_group()
@@ -238,7 +257,15 @@ if __name__ == '__main__':
                        help='compare identical HCAs with and without explicit NCCL rail IDs')
     parser.add_argument('--require-reduction', action='store_true',
                         help='with --suggest-hcas, withhold unchanged active grant sets')
+    parser.add_argument('--worker-filter', choices=('control', 'candidate'),
+                        help='emit only the exact HCA value for the target workload, machine and Pod UID')
     args = parser.parse_args()
+    if args.worker_filter and not (args.suggest_hcas or args.suggest_rail_ids):
+        parser.error('--worker-filter needs a trial mode')
+    if args.worker_filter == 'control' and not args.suggest_rail_ids:
+        parser.error('HCA pruning uses the unmodified workload as control')
+    if args.worker_filter and args.suggest_hcas:
+        args.require_reduction = True
     if args.require_reduction and not args.suggest_hcas:
         parser.error('--require-reduction requires --suggest-hcas')
     try:
@@ -249,4 +276,10 @@ if __name__ == '__main__':
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         print('invalid comparison input', file=sys.stderr)
         sys.exit(2)
-    print(json.dumps(result))
+    if args.worker_filter:
+        value = worker_filter(request, result, args.worker_filter)
+        if not value:
+            sys.exit('worker filter withheld')
+        print(value)
+    else:
+        print(json.dumps(result))

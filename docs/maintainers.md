@@ -31,7 +31,9 @@ not imported comparison helpers. For each new failure mode keep a negative
 case and a neighboring valid control. Redact identifiers even on parse errors.
 When changing an NCCL trial, distinguish a smaller allowed port set from a
 change to rail identity. Keep the swapped-wiring and all-eight-granted controls.
-A replay verifies evidence handling; use the [hardware pilot](aks-infiniband-pilot.md)
+For worker-specific output, reverse the worker list, then replace only a Pod
+UID: the same target must keep its value after the reorder and receive no
+value after replacement. A replay verifies evidence handling; use the [hardware pilot](aks-infiniband-pilot.md)
 for performance claims.
 
 ### Check the agent and examples separately

@@ -86,7 +86,9 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   attested grants can produce a candidate NCCL filter. A filter is not a
   runtime setting, rank binding, placement policy or proof of a speedup.
   The optional [rail-ID experiment](docs/rail-comparison.md#compare-rail-identity-without-changing-ports)
-  varies NCCL rail identity while holding the HCA set fixed.
+  varies NCCL rail identity while holding the HCA set fixed. [Worker output](docs/rail-comparison.md#select-a-worker-by-identity)
+  selects one value by workload attempt, machine incarnation and worker Pod
+  UID after validating the full group. The operator retains launch authority.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 

@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -44,6 +45,55 @@ def nccl_runtime():
                 unmerged=True, singlePlaneVerified=True, loadedBuildVerified=True, xmlTagsAbsent=True)
 
 
+def check_worker_filters(bundle):
+    # These are independent launch targets. Neither rank number nor list order is an identity.
+    env = dict(os.environ, AGCO_TRIAL_WORKLOAD='job-a', AGCO_TRIAL_INSTANCE='worker-2',
+               AGCO_TRIAL_POD_UID='pod-worker-2')
+    env.pop('NCCL_IB_HCA', None)
+
+    def select(arm, expected, *, request=bundle, launch=env, mode='--suggest-rail-ids'):
+        result = subprocess.run(COMMAND + [mode, '--worker-filter', arm], text=True,
+                                input=json.dumps(request), env=launch, capture_output=True, timeout=10)
+        if expected is None:
+            if result.returncode != 1 or result.stdout or result.stderr != 'worker filter withheld\n':
+                raise RuntimeError('unusable trial produced a worker value or leaked identifiers')
+        elif result.returncode != 0 or result.stdout != expected + '\n' or result.stderr:
+            raise RuntimeError('wrong per-worker filter or unexpected output')
+
+    select('control', '=mlx5_ib6:1,mlx5_ib7:1')
+    select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1')
+    reverse = bundle | {'workers': bundle['workers'][::-1]}
+    select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1', request=reverse)
+    select('candidate', '=mlx5_ib7:1:0,mlx5_ib6:1:1', request=reverse,
+           launch=env | {'AGCO_TRIAL_INSTANCE': 'worker-1', 'AGCO_TRIAL_POD_UID': 'pod-worker-1'})
+
+
+    select('candidate', '=mlx5_ib6:1,mlx5_ib7:1', mode='--suggest-hcas')
+    for key, value in [('NCCL_IB_HCA', '=mlx5_ib4:1'), ('NCCL_IB_HCA', ''),
+                       ('AGCO_TRIAL_WORKLOAD', 'retired'), ('AGCO_TRIAL_INSTANCE', 'worker-10'),
+                       ('AGCO_TRIAL_WORKLOAD', None), ('AGCO_TRIAL_INSTANCE', None),
+                       ('AGCO_TRIAL_POD_UID', None), ('AGCO_TRIAL_POD_UID', 'pod-worker-1'),
+                       ('AGCO_TRIAL_POD_UID', 'replacement')]:
+        launch = env.copy()
+        if value is None:
+            del launch[key]
+        else:
+            launch[key] = value
+        select('candidate', None, launch=launch)
+    duplicate = deepcopy(bundle)
+    duplicate['workers'][0]['grant']['podUID'] = 'pod-worker-2'
+    select('candidate', None, request=duplicate)
+    stale = deepcopy(bundle)
+    stale['workers'][0]['grant']['peerInstances'] = ['retired']
+    select('candidate', None, request=stale)
+    select('control', None, request=stale)
+    unchanged = deepcopy(bundle)
+    for worker in unchanged['workers']:
+        worker['grant']['nicPCI'].pop()
+        worker['grant']['nicGUIDs'].pop()
+    select('candidate', None, mode='--suggest-hcas', request=unchanged)
+
+
 def check_comparison(report, other_report, example):
     a, b = make_worker(report, 1), make_worker(report, 2)
     b['evidence']['ports'].reverse()
@@ -56,6 +106,7 @@ def check_comparison(report, other_report, example):
                           hostNamesVerified=True, hcaFilterUnset=True,
                           authorized=True, reachable=True, capacityVerified=True,
                           instance=w['instance'], workload='job-a', observedAt=w['observedAt'],
+                          podUID='pod-' + w['instance'],
                           peerInstances=[p['instance'] for p in request['workers'] if p is not w],
                           expiresAt=w['pciMap']['expiresAt'])
         bind_grant_ids(w)
@@ -258,7 +309,8 @@ def check_comparison(report, other_report, example):
             bad['grant'][field] = value
         if compare('match', workers=[a, bad], suggest=True)['trial']['status'] != 'withheld':
             raise RuntimeError(f'grant guard failed for {field}')
-    for flags in (['--require-reduction'], ['--suggest-hcas', '--suggest-rail-ids'],
+    for flags in (['--worker-filter', 'candidate'], ['--suggest-hcas', '--worker-filter', 'control'],
+                  ['--require-reduction'], ['--suggest-hcas', '--suggest-rail-ids'],
                   ['--suggest-rail-ids', '--require-reduction']):
         invalid_mode = subprocess.run(COMMAND + flags, input=json.dumps(request),
                                       capture_output=True, text=True, timeout=10)
@@ -314,6 +366,7 @@ def check_comparison(report, other_report, example):
     # PCI-to-rail permutations across hosts must not reorder rail identity.
     first = deepcopy(a)
     first['grant']['nccl'] = nccl_runtime()
+    check_worker_filters(request | {'workers': [first, switched]})
     swap = compare('match', tag_rails=True, workers=[first, switched])['trial']
     if swap['workers'][1] != {'controlHcaFilter': '=mlx5_ib6:1,mlx5_ib7:1',
                               'hcaFilter': '=mlx5_ib6:1:0,mlx5_ib7:1:1'}:

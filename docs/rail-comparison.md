@@ -200,7 +200,8 @@ The CLI checks these declarations; it cannot inspect a remote process.
    to this trial, not switch names or device ordinals.
 2. Keep `NCCL_CROSS_NIC` and all other settings fixed. The [Azure MPIJob launcher](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/k8s/templates/mpi-job.yaml#L40-L60)
    does not explicitly forward `NCCL_IB_HCA` to worker ranks.
-   In a trial copy, use a worker-local launcher when filters differ. Only pass
+   In a trial copy, [select the value for each worker](#select-a-worker-by-identity)
+   and use a worker-local launcher when filters differ. Only pass
    `-x NCCL_IB_HCA` from the MPI launcher when all workers need the same value.
    Replace the sample's `-c 0` with `-c 1` for numerical validation in both arms.
 3. Check the effective configuration, per-channel device choices, GPU-direct
@@ -208,6 +209,51 @@ The CLI checks these declarations; it cannot inspect a remote process.
    or selects the same routes. Treat placement and cross-NIC policy as separate
    experiments. Undo both trial values after the run. Report end-to-end timing
    with the [paired screen](performance-replay.md); a parsed tag is not a gain.
+
+## Select a worker by identity
+
+[Open MPI ranking](https://docs.open-mpi.org/en/v5.0.10/man-openmpi/man1/mpirun.1.html#mapping-ranking-and-binding-oh-my)
+can change independently of placement. A launcher-wide `-x NCCL_IB_HCA` cannot
+represent different filters within the same application context. Select by the
+actual workload attempt, machine incarnation **and** worker Pod UID. Use the same
+value for all ranks on that worker, not one value per rank.
+
+To reproduce the second worker from the synthetic example, from the repo root:
+
+```sh
+python3 -B test/verify-reporting.py bin/agent --example |
+  AGCO_TRIAL_WORKLOAD=job-a AGCO_TRIAL_INSTANCE=worker-2 AGCO_TRIAL_POD_UID=pod-worker-2 \
+  python3 -B scripts/compare-rails.py --suggest-rail-ids --worker-filter candidate
+```
+
+Expect `=mlx5_ib6:1:0,mlx5_ib7:1:1`, even if the worker array is reversed.
+`--worker-filter control` returns `=mlx5_ib6:1,mlx5_ib7:1` for the same worker.
+For the pruning experiment, use `--suggest-hcas --worker-filter candidate`;
+that path always requires a reduction. Its control is the unmodified launch,
+not an empty HCA value.
+
+For a real trial, run the selector **on the trusted operator side**:
+
+1. Add the live `metadata.uid` of each worker Pod as its own `grant.podUID`.
+   Get the target UID independently from the current allocation. Use the
+   [Downward API](https://kubernetes.io/docs/concepts/workloads/pods/downward-api/#information-available-via-fieldref)
+   for Pod identity and `spec.nodeName` for the placement join. A node name is
+   not a machine incarnation. Resolve the latter against the current inventory.
+2. Supply the three `AGCO_TRIAL_*` values from that trusted target, not a
+   position in the input file. Keep the full input, including peers, private.
+   Request exactly one arm per invocation. On success, stdout is one **value**
+   with a leading `=`. It is not a command. Keep the normal JSON report and
+   its expiry from the same immutable input; the value alone has no lifetime.
+3. Validate every target before launching any rank. Only deliver the selected
+   value to its intended worker via the existing private trial launcher. Check
+   the Pod UID again, the effective config, grant, visible names, active ports
+   and deadline immediately before starting that process. Set the trial value
+   only in its environment. The selector checks declarations, not live state.
+4. Exit 1 with empty stdout means withheld (including an already set
+   `NCCL_IB_HCA` in the selector environment). Exit 2 means an invalid invocation
+   or input. Stop the arm on any failure. Refresh the entire set after any
+   replacement; never keep a partial plan. Without `--worker-filter`, the JSON
+   interface and input schema stay unchanged.
 
 ## Separate the bottlenecks
 
