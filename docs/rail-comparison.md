@@ -13,6 +13,7 @@ reference pair   allocated port        rail ID   operator evidence
 
 **Try it:** [offline example](#offline-replay) | [real inputs](#input-contract) |
 [rail identity trial](#compare-rail-identity-without-changing-ports) |
+[run and inspect the benchmark](nccl-trial.md) |
 [performance screen](performance-replay.md). These are source tools, not
 services or features of an installed release.
 
@@ -256,6 +257,13 @@ For a real trial, run the selector **on the trusted operator side**:
    or input. Stop the arm on any failure. Refresh the entire set after any
    replacement; never keep a partial plan. Without `--worker-filter`, the JSON
    interface and input schema stay unchanged.
+
+To carry the selection into a controlled two-worker benchmark, see
+[short-lived worker plans](nccl-trial.md#2-change-only-the-adapter-set-or-the-rail-ids).
+`--worker-plan` and `--worker-filter` are separate, mutually exclusive outputs.
+The plan is private JSON, not an environment string. It requires the benchmark's
+narrower build pin and runtime attestations even for pruning. All earlier
+advisory commands keep their original formats and do not launch anything.
 
 ## Separate the bottlenecks
 

@@ -5,41 +5,12 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import sys
-from xml.etree import ElementTree
 
-from locality_plan import trial_plan, valid_rails
+from locality_plan import attested_nccl_settings, trial_plan, valid_rails
 from trial_input import read_input
-
-
-ROOT = Path(__file__).resolve().parents[1]
-PROFILE = json.loads((ROOT / 'chart/profiles.json').read_text(encoding='utf-8'))['ndv5']
-
-
-def reference_devices():
-    xml = (ROOT / 'profiles/ndv5-topo.xml').read_bytes()
-    if hashlib.sha256(xml).hexdigest() != PROFILE['sha256']:
-        raise ValueError('reference digest')
-    kinds = {'0x030200': 'gpu', '0x020700': 'ib'}
-    return {dev.get('busid'): (kinds[dev.get('class')], f'ndv5-{i:02}')
-            for i, bridge in enumerate(ElementTree.fromstring(xml).findall('cpu/pci'), 1)
-            for dev in bridge.findall('pci')}
-
-
-def valid_id(value):
-    return (isinstance(value, str) and value.lower() not in ('unknown', 'none', 'null')
-            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', value))
-
-
-def timestamp(value):
-    # Go time.Time uses Z and up to nine fractional digits; support Python 3.10.
-    if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
-                        r'(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])', value):
-        raise ValueError('expected timezone-aware timestamp')
-    value = re.sub(r'\.[0-9]+', lambda m: m[0][:7].ljust(7, '0'), value)
-    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+from trial_profile import PROFILE, counter_delta, reference_devices, timestamp, valid_id
 
 
 def interval(observation, expiry, now):
@@ -100,20 +71,6 @@ def leaf_row(evidence, ports, rails):
             raise ValueError('identity mismatch')
         leaves[rail] = record.get('leaf')
     return [leaves.get(rail) for rail in rails]
-
-
-def counter_delta(device, current):
-    previous, = device['ports']
-    if (previous.get('state') != '4: ACTIVE' or previous.get('layer') != 'InfiniBand'
-            or any(previous.get(k) != current[k] for k in ('adapter', 'number', 'guid', 'rail'))):
-        return None
-    delta = {}
-    for key in ('txBytes', 'rxBytes'):
-        start, end = previous.get(key), current.get(key)
-        if type(start) is not int or type(end) is not int or not 0 <= start <= end < 2**64:
-            return None
-        delta[key] = end - start
-    return delta
 
 
 def traffic(worker, ports, rails, reference):
@@ -230,7 +187,7 @@ def suggest(request, result, options):
     return plan
 
 
-def worker_filter(request, result, arm):
+def select_worker(request, result):
     plan = result['trial']
     if (plan['status'] != 'candidate' or 'NCCL_IB_HCA' in os.environ
             or os.environ.get('AGCO_TRIAL_WORKLOAD') != request['workload']
@@ -247,11 +204,39 @@ def worker_filter(request, result, arm):
             return None
     target = os.environ.get('AGCO_TRIAL_INSTANCE')
     pod_uid = os.environ.get('AGCO_TRIAL_POD_UID')
-    key = 'controlHcaFilter' if arm == 'control' else 'hcaFilter'
     for worker, advice in zip(request['workers'], plan['workers'], strict=True):
         if worker['instance'] == target and worker['grant']['podUID'] == pod_uid:
-            return advice[key]
+            return worker, advice
     return None
+
+
+def worker_plan(request, result, target, arm, tag_rails):
+    # Send just this target's grant to the benchmark. Keep peer records and
+    # fabric inventory at the operator. A digest detects mixed input snapshots.
+    settings = {attested_nccl_settings(w['grant']) for w in request['workers']}
+    if len(request['workers']) != 2 or len(settings) != 1 or None in settings:
+        sys.exit('benchmark plan withheld')
+    version, cross_nic = settings.pop()
+    if version != '2.32.7':
+        sys.exit('benchmark plan withheld')
+    worker, advice = target
+    grant = worker['grant']
+    devices = worker['pciMap']['devices']
+    rails = request['requiredRails']
+    nics = {}
+    for pci in grant['nicPCI']:
+        port, = devices[pci]['ports']
+        nics[pci] = {'port': port['adapter'] + ':1', 'guid': port['guid'],
+                     'rail': rails.index(port['rail']) if port['rail'] in rails else None}
+    return {
+        'schema': 1, 'crossNic': cross_nic,
+        'mode': ('rail-' if tag_rails else 'prune-') + arm,
+        'target': {key: grant[key] for key in ('workload', 'instance', 'podUID')},
+        'cohort': hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest(),
+        'sku': worker['pciMap']['sku'], 'expiresAt': result['expiresAt'],
+        'gpus': dict(zip(grant['gpuPCI'], grant['gpuUUIDs'], strict=True)), 'nics': nics,
+        'hcaFilter': advice['hcaFilter'] if arm == 'candidate' else advice.get('controlHcaFilter'),
+    }
 
 
 class TrialParser(argparse.ArgumentParser):
@@ -269,19 +254,20 @@ if __name__ == '__main__':
                        help='compare identical HCAs with and without explicit NCCL rail IDs')
     parser.add_argument('--require-reduction', action='store_true',
                         help='with --suggest-hcas, withhold unchanged active grant sets')
-    parser.add_argument('--worker-filter', action='append', choices=('control', 'candidate'),
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('--worker-filter', action='append', choices=('control', 'candidate'),
                         help='emit only the exact HCA value for the target workload, machine and Pod UID')
+    output.add_argument('--worker-plan', action='append', choices=('control', 'candidate'),
+                        help='emit a private short-lived plan for one benchmark worker')
     args = parser.parse_args()
-    if args.worker_filter:
-        if len(args.worker_filter) != 1:
-            parser.error('select exactly one arm')
-        args.worker_filter = args.worker_filter[0]
-    if args.worker_filter and not (args.suggest_hcas or args.suggest_rail_ids):
-        parser.error('--worker-filter needs a trial mode')
-    if args.worker_filter == 'control' and not args.suggest_rail_ids:
-        parser.error('HCA pruning uses the unmodified workload as control')
-    if args.worker_filter and args.suggest_hcas:
-        args.require_reduction = True
+    selection = args.worker_filter or args.worker_plan
+    if selection:
+        if len(selection) != 1 or not (args.suggest_hcas or args.suggest_rail_ids):
+            parser.error('select exactly one arm and trial mode')
+        if args.worker_filter == ['control'] and not args.suggest_rail_ids:
+            parser.error('HCA pruning uses the unmodified workload as control')
+        if args.suggest_hcas:
+            args.require_reduction = True
     if args.require_reduction and not args.suggest_hcas:
         parser.error('--require-reduction requires --suggest-hcas')
     try:
@@ -292,10 +278,13 @@ if __name__ == '__main__':
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         print('invalid comparison input', file=sys.stderr)
         sys.exit(2)
-    if args.worker_filter:
-        value = worker_filter(request, result, args.worker_filter)
-        if not value:
+    if selection:
+        target = select_worker(request, result)
+        if not target:
             sys.exit('worker filter withheld')
-        print(value)
+        if args.worker_filter:
+            print(target[1]['controlHcaFilter' if selection[0] == 'control' else 'hcaFilter'])
+        else:
+            print(json.dumps(worker_plan(request, result, target, selection[0], args.suggest_rail_ids)))
     else:
         print(json.dumps(result))

@@ -89,6 +89,15 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   varies NCCL rail identity while holding the HCA set fixed. [Worker output](docs/rail-comparison.md#select-a-worker-by-identity)
   selects one value by workload attempt, machine incarnation and worker Pod
   UID after validating the full group. The operator retains launch authority.
+- [Benchmark kit](docs/nccl-trial.md) for an operator-managed NDv5 allocation:
+  compare no XML vs reference XML, HCA pruning or explicit rail identity, one
+  change per pair. `check` must not launch. Only `run` starts a fixed checked
+  AllReduce in the worker. An optional private, expiring `--worker-plan` binds
+  the workload, machine and Pod to a local grant. Preserve existing overrides.
+  Keep raw captures private. Offline inspection must join every rank, the
+  correct result, the loaded topology, both connector directions and traffic
+  on the same ports. Distinguish unknown evidence from an observed poor path.
+  Neither a channel log nor a byte delta establishes a performance improvement.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 

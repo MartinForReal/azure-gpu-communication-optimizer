@@ -74,6 +74,11 @@ def check_worker_filters(bundle):
             raise RuntimeError('conflicting arms or private identifiers passed argument validation')
     select('control', '=mlx5_ib6:1,mlx5_ib7:1')
     select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1')
+    plan = subprocess.run(COMMAND + ['--suggest-rail-ids', '--worker-plan', 'candidate'],
+                          text=True, input=json.dumps(bundle), env=env, capture_output=True, timeout=10)
+    if (plan.returncode or plan.stderr or 'worker-1' in plan.stdout or 'private-leaf' in plan.stdout
+            or json.loads(plan.stdout)['hcaFilter'] != '=mlx5_ib6:1:0,mlx5_ib7:1:1'):
+        raise RuntimeError('missing or over-broad per-worker launch plan')
     reverse = bundle | {'workers': bundle['workers'][::-1]}
     select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1', request=reverse)
     select('candidate', '=mlx5_ib7:1:0,mlx5_ib6:1:1', request=reverse,

@@ -21,6 +21,16 @@ Run the [multi-worker replay](docs/rail-comparison.md#offline-replay) for the
 cross-node join and grant filters. The [paired performance screen](docs/performance-replay.md)
 uses separate workload timings. Neither synthetic run qualifies real hardware.
 
+### NCCL trial rehearsal
+
+Run `python3 -B test/verify-trial.py bin/agent` on Linux. It calls the actual
+planner, worker wrapper and report commands with simulated rank processes and
+PCI reports from the synthetic agent fixture. It exercises one-worker controls,
+XML A/B, swapped IB wiring, explicit rail IDs, pruning and wrong-path diagnostics.
+`--mpi` adds a real localhost two-rank CPU Allreduce with Open MPI and verifies
+that it cannot count as NCCL evidence. The rehearsal does **not** load CUDA or
+NCCL. Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
+
 ## Scheduler validation
 
 Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.

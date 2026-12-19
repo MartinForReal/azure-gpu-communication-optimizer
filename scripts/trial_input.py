@@ -1,4 +1,4 @@
-"""Shared, bounded UTF-8 JSON input for the two offline trial commands."""
+"""Shared, bounded UTF-8 JSON input for trial commands and private capture files."""
 
 import json
 

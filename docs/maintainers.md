@@ -36,6 +36,14 @@ UID: the same target must keep its value after the reorder and receive no
 value after replacement. A replay verifies evidence handling; use the [hardware pilot](aks-infiniband-pilot.md)
 for performance claims.
 
+### When changing the benchmark, NCCL version or capture format
+
+Run [the rank rehearsal](nccl-trial.md#rehearse-before-reserving-gpus) as well as
+Python test discovery. Pin fixture changes to the producer's output, including
+its final lines. Exercise a nonlocal send with a local receive, a reset counter
+and a job that exits cleanly but reports wrong values. A complete diagnostic is
+not a clean pair. Never put worker captures or real identifiers in fixtures.
+
 ### Check the agent and examples separately
 
 1. Run [local diagnostics](../VALIDATION.md#local-diagnostics) and `python3 test/verify-reporting.py bin/agent` with the built binary.

@@ -6,6 +6,11 @@ of the [public proposal](https://github.com/MartinForReal/azure-gpu-communicatio
 and complements the [rail comparison plan](rail-comparison.md). It neither queries
 AKS nor changes a policy. A synthetic pass checks the replay logic, not the hardware.
 
+[Inspect the NCCL trial](nccl-trial.md#3-inspect-the-evidence-offline) separately.
+It measures per-size collective time and checks path evidence. Only the job
+submitter can supply the original submission clock and full retry history.
+Do not drop an unsuccessful or incomplete capture from the workload ledger.
+
 ## Prepare one input per load condition
 
 Pair comparable submissions: same workload and correctness check, equivalent

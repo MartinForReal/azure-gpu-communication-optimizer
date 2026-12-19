@@ -44,7 +44,7 @@ def _withheld(reason):
     return {'status': 'withheld', 'reason': reason}
 
 
-def _attested_nccl_settings(grant):
+def attested_nccl_settings(grant):
     # Conservative allowlist: inspect the library loaded in each worker, not the image tag.
     runtime = grant.get('nccl')
     if not isinstance(runtime, dict):
@@ -94,7 +94,7 @@ def trial_plan(workers, rails, *, tag_rails=False, require_reduction=False):
                 or not _valid_grant_pcis(grant.get('nicPCI'), 'ib', devices)):
             return _withheld('invalid_grant')
         if tag_rails:
-            mode = _attested_nccl_settings(grant)
+            mode = attested_nccl_settings(grant)
             if not mode or len(rails) < 2 or (rail_mode and rail_mode != mode):
                 return _withheld('unverified_nccl_rail_support')
             rail_mode = mode
