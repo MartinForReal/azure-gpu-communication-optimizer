@@ -55,11 +55,13 @@ class TrialPlanTest(unittest.TestCase):
         workers = workers_for_trial()
         for worker in workers:
             worker['grant']['nicPCI'].remove(EXTRA_NIC)
-        self.assert_withheld(workers, 'no_active_hca_excluded')
+        self.assertEqual(trial_plan(workers, ['r8', 'r4'], require_reduction=True),
+                         {'status': 'withheld', 'reason': 'no_active_hca_excluded'})
         workers[0]['grant']['nicPCI'].append(EXTRA_NIC)
         extra = workers[0]['pciMap']['devices'][EXTRA_NIC]['ports'][0]
         extra['state'] = '1: DOWN'
-        self.assert_withheld(workers, 'no_active_hca_excluded')
+        self.assertEqual(trial_plan(workers, ['r8', 'r4'], require_reduction=True),
+                         {'status': 'withheld', 'reason': 'no_active_hca_excluded'})
         extra['state'] = '4: ACTIVE'
         self.assertEqual(trial_plan(workers, ['r8', 'r4'])['status'], 'candidate')
 

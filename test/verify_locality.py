@@ -33,9 +33,15 @@ def ib_port(worker, pci='0108:00:00.0'):
     return worker['pciMap']['devices'][pci]['ports'][0]
 
 
+def bind_grant_ids(worker):
+    grant, devices = worker['grant'], worker['pciMap']['devices']
+    grant['gpuUUIDs'] = [devices[pci]['uuid'] for pci in grant['gpuPCI']]
+    grant['nicGUIDs'] = [devices[pci]['ports'][0]['guid'] for pci in grant['nicPCI']]
+
+
 def nccl_runtime():
     return dict(version='2.32.7', net='built-in-ib', crossNic=2,
-                unmerged=True, singlePlaneVerified=True)
+                unmerged=True, singlePlaneVerified=True, loadedBuildVerified=True, xmlTagsAbsent=True)
 
 
 def check_comparison(report, other_report, example):
@@ -52,9 +58,7 @@ def check_comparison(report, other_report, example):
                           instance=w['instance'], workload='job-a', observedAt=w['observedAt'],
                           peerInstances=[p['instance'] for p in request['workers'] if p is not w],
                           expiresAt=w['pciMap']['expiresAt'])
-        grant, devices = w['grant'], w['pciMap']['devices']
-        grant['gpuUUIDs'] = [devices[pci]['uuid'] for pci in grant['gpuPCI']]
-        grant['nicGUIDs'] = [devices[pci]['ports'][0]['guid'] for pci in grant['nicPCI']]
+        bind_grant_ids(w)
     switched = make_worker(other_report, 2)
     switched['grant'] = deepcopy(b['grant'])
     switched['grant']['nccl'] = nccl_runtime()
@@ -64,8 +68,10 @@ def check_comparison(report, other_report, example):
         print(json.dumps(request))
         return
 
-    def compare(status, suggest=False, tag_rails=False, **changes):
+    def compare(status, suggest=False, tag_rails=False, require_reduction=False, **changes):
         cmd = COMMAND + (['--suggest-rail-ids'] if tag_rails else ['--suggest-hcas'] if suggest else [])
+        if require_reduction:
+            cmd.append('--require-reduction')
         result = subprocess.run(cmd, input=json.dumps(request | changes),
                                 capture_output=True, text=True, timeout=10)
         if result.returncode or result.stderr:
@@ -252,12 +258,23 @@ def check_comparison(report, other_report, example):
             bad['grant'][field] = value
         if compare('match', workers=[a, bad], suggest=True)['trial']['status'] != 'withheld':
             raise RuntimeError(f'grant guard failed for {field}')
+    for flags in (['--require-reduction'], ['--suggest-hcas', '--suggest-rail-ids'],
+                  ['--suggest-rail-ids', '--require-reduction']):
+        invalid_mode = subprocess.run(COMMAND + flags, input=json.dumps(request),
+                                      capture_output=True, text=True, timeout=10)
+        if invalid_mode.returncode != 2 or invalid_mode.stdout:
+            raise RuntimeError('incompatible trial flags must fail before producing a recommendation')
+
     # Same authorized adapters in control and treatment. Only the rail tags differ.
     same_set = deepcopy([a, b])
     for worker in same_set:
         worker['grant']['nicPCI'].pop()
         worker['grant']['nicGUIDs'].pop()
-    simple = compare('match', suggest=True, workers=same_set)['trial']
+    if compare('match', suggest=True, workers=same_set)['trial'] != candidate:
+        raise RuntimeError('the existing explicit filter mode must preserve an exact granted list')
+    if compare('match', suggest=True, require_reduction=True)['trial'] != candidate:
+        raise RuntimeError('active extra grant should make the subset test useful')
+    simple = compare('match', suggest=True, require_reduction=True, workers=same_set)['trial']
     if simple != {'status': 'withheld', 'reason': 'no_active_hca_excluded'}:
         raise RuntimeError('unchanged allowed set is not a pruning experiment')
     for worker in same_set:
@@ -269,11 +286,15 @@ def check_comparison(report, other_report, example):
             {'controlHcaFilter': '=mlx5_ib7:1,mlx5_ib6:1', 'hcaFilter': '=mlx5_ib7:1:0,mlx5_ib6:1:1'},
             {'controlHcaFilter': '=mlx5_10:1,mlx5_1:1', 'hcaFilter': '=mlx5_10:1:0,mlx5_1:1:1'}]}:
         raise RuntimeError('rail identities must follow the verified join, not the local HCA name')
-    for field, value in [('version', '2.30.4'), ('version', '2.32.3'), ('version', '2.32.8'),
+    for field, value in [('loadedBuildVerified', False), ('xmlTagsAbsent', False),
+                         ('loadedBuildVerified', None), ('xmlTagsAbsent', None), ('version', '2.30.4'), ('version', '2.32.3'), ('version', '2.32.8'),
                          ('net', 'plugin'), ('singlePlaneVerified', False), ('unmerged', 1),
                          ('crossNic', 1), ('crossNic', 0), ('crossNic', False), ('crossNic', None)]:
         invalid = deepcopy(same_set)
-        invalid[1]['grant']['nccl'][field] = value
+        if value is None:
+            invalid[1]['grant']['nccl'].pop(field)
+        else:
+            invalid[1]['grant']['nccl'][field] = value
         refusal = compare('match', tag_rails=True, workers=invalid)['trial']
         if refusal != {'status': 'withheld', 'reason': 'unverified_nccl_rail_support'}:
             raise RuntimeError(f'unsafe rail assignment accepted: {field}')
@@ -299,7 +320,11 @@ def check_comparison(report, other_report, example):
         raise RuntimeError('rail tags followed the PCI slot instead of the trusted port mapping')
     stale_peer = deepcopy(switched)
     stale_peer['evidence']['generation'] = 'old'
-    for status, peer in [('different', c), ('ineligible', down), ('unknown', stale_peer)]:
+    different_peer = deepcopy(switched)
+    next(p for p in different_peer['evidence']['ports'] if p['rail'] == 'r0')['leaf'] = 'other'
+    down_peer = deepcopy(switched)
+    ib_port(down_peer)['state'] = '1: DOWN'
+    for status, peer in [('different', different_peer), ('ineligible', down_peer), ('unknown', stale_peer)]:
         if compare(status, tag_rails=True, workers=[first, peer])['trial']['status'] != 'withheld':
             raise RuntimeError('invalid comparison authorized a rail identity experiment')
     # The full-node control already grants all eight local HCAs. Use an independent
@@ -310,10 +335,9 @@ def check_comparison(report, other_report, example):
         for kind in ('gpu', 'nic'):
             grant[kind + 'PCI'] = [pci for pci, d in devices.items()
                                    if d['kind'] == ('ib' if kind == 'nic' else 'gpu')]
-        grant['gpuUUIDs'] = [devices[p]['uuid'] for p in grant['gpuPCI']]
-        grant['nicGUIDs'] = [devices[p]['ports'][0]['guid'] for p in grant['nicPCI']]
+        bind_grant_ids(worker)
     all_rails = [f'r{i}' for i in range(8)]
-    if compare('match', suggest=True, workers=full, requiredRails=all_rails)['trial'] != {
+    if compare('match', suggest=True, require_reduction=True, workers=full, requiredRails=all_rails)['trial'] != {
             'status': 'withheld', 'reason': 'no_active_hca_excluded'}:
         raise RuntimeError('a full-node filter alone should not change eligibility')
     tagged = compare('match', tag_rails=True, workers=full, requiredRails=all_rails)['trial']

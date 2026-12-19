@@ -194,11 +194,12 @@ def compare(request):
     return result
 
 
-def suggest(request, result, tag_rails):
+def suggest(request, result, options):
     if result['status'] != 'match':
         return {'status': 'withheld', 'reason': 'no_verified_match'}
     workers = request['workers']
-    plan = trial_plan(workers, request['requiredRails'], tag_rails=tag_rails)
+    plan = trial_plan(workers, request['requiredRails'], tag_rails=options.suggest_rail_ids,
+                      require_reduction=options.require_reduction)
     if plan['status'] != 'candidate':
         return plan
     now = datetime.now(timezone.utc)
@@ -235,12 +236,16 @@ if __name__ == '__main__':
                        help='limit a verified trial to GPU-local allocated HCAs')
     trial.add_argument('--suggest-rail-ids', action='store_true',
                        help='compare identical HCAs with and without explicit NCCL rail IDs')
+    parser.add_argument('--require-reduction', action='store_true',
+                        help='with --suggest-hcas, withhold unchanged active grant sets')
     args = parser.parse_args()
+    if args.require_reduction and not args.suggest_hcas:
+        parser.error('--require-reduction requires --suggest-hcas')
     try:
         request = read_input(sys.stdin.buffer)
         result = compare(request)
         if args.suggest_hcas or args.suggest_rail_ids:
-            result['trial'] = suggest(request, result, args.suggest_rail_ids)
+            result['trial'] = suggest(request, result, args)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         print('invalid comparison input', file=sys.stderr)
         sys.exit(2)

@@ -128,10 +128,12 @@ attempt identity and supply each worker's independent `grant` record. See
   environment or NCCL config). The tool checks attestations, not live state.
   Leave them unset when uncertain. Recheck immediately before launch.
 
-Run `python3 -B scripts/compare-rails.py --suggest-hcas < private-input.json`.
+Run `python3 -B scripts/compare-rails.py --suggest-hcas --require-reduction < private-input.json`.
 Only `trial.status=candidate` provides `trial.workers[].hcaFilter`, in input
 worker order. Otherwise inspect the withholding reason and use the baseline.
-No candidate is emitted by default. `no_active_hca_excluded` means that no
+No candidate is emitted by default. The existing `--suggest-hcas` mode alone
+still lists eligible local ports even if that does not narrow the grant.
+For a pruning trial, add `--require-reduction`. `no_active_hca_excluded` means that no
 worker would lose an active granted IB port. Listing the same ports in another
 order is not a placement change. Even when the grant narrows, the default path
 might already be local. A candidate limits eligible adapters; it is
@@ -171,7 +173,8 @@ as above. For this experiment only, every worker must add an `nccl` object
 inside its `grant`. The synthetic example supplies these declarations:
 
 ```json
-{"version":"2.32.7","net":"built-in-ib","crossNic":2,"unmerged":true,"singlePlaneVerified":true}
+{"version":"2.32.7","net":"built-in-ib","crossNic":2,"unmerged":true,"singlePlaneVerified":true,
+ "loadedBuildVerified":true,"xmlTagsAbsent":true}
 ```
 
 Check the library and transport actually loaded in every worker. Require two
@@ -180,9 +183,14 @@ identical effective `NCCL_CROSS_NIC` (0 or 2). This trial only accepts the
 reviewed native IB sources for [2.32.3](https://github.com/NVIDIA/nccl/blob/12df1a11afad322be5a204a2db890161cbf8131d/src/transport/net_ib/init.cc#L585-L586),
 [2.32.6](https://github.com/NVIDIA/nccl/blob/ad2d192c1f279aefcaf340f67e07880b65a1116b/src/transport/net_ib/init.cc#L591-L592)
 and [2.32.7](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net_ib/init.cc#L591-L592).
-The earlier H200 report used 2.30.4, **not** this path. An external plugin,
-unknown build or missing attestation withholds the experiment. A version string
-alone cannot prove the capabilities of a customized build.
+The earlier H200 report used 2.30.4, **not** this path. Set `loadedBuildVerified`
+only after checking the loaded binary against the reviewed build provenance.
+An image tag or version string is insufficient. Check the effective input XML
+for every worker in both arms. Require no preassigned `rail` or `plane` on the
+selected network devices before setting `xmlTagsAbsent`: [conflicting values can
+fail initialization](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/topo.cc#L1788-L1796).
+For an external plugin, unverified build or unknown XML, withhold the trial.
+The CLI checks these declarations; it cannot inspect a remote process.
 
 1. A and B both set the exact worker-specific `NCCL_IB_HCA` before launch.
    A leaves rail IDs undefined. B assigns the same small integer to the same

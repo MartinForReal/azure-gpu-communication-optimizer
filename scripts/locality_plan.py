@@ -44,20 +44,21 @@ def _withheld(reason):
     return {'status': 'withheld', 'reason': reason}
 
 
-def _rail_mode(grant):
+def _attested_nccl_settings(grant):
     # Conservative allowlist: inspect the library loaded in each worker, not the image tag.
     runtime = grant.get('nccl')
     if not isinstance(runtime, dict):
         return None
     version, cross_nic = runtime.get('version'), runtime.get('crossNic')
     if (version not in ('2.32.3', '2.32.6', '2.32.7') or runtime.get('net') != 'built-in-ib'
+            or runtime.get('loadedBuildVerified') is not True or runtime.get('xmlTagsAbsent') is not True
             or runtime.get('unmerged') is not True or runtime.get('singlePlaneVerified') is not True
             or type(cross_nic) is not int or cross_nic not in (0, 2)):
         return None
     return version, cross_nic
 
 
-def trial_plan(workers, rails, *, tag_rails=False):
+def trial_plan(workers, rails, *, tag_rails=False, require_reduction=False):
     """Return filters in worker order, or one static withholding reason.
 
     The caller must first verify complete, current NDv5 inventory against the
@@ -66,7 +67,8 @@ def trial_plan(workers, rails, *, tag_rails=False):
     names, and unset NCCL_IB_HCA. A filter limits NCCL's eligible ports; it
     does not bind ranks to ports or establish effective transport.
     """
-    if not isinstance(workers, list) or not workers or not valid_rails(rails):
+    if (not isinstance(workers, list) or not workers or not valid_rails(rails)
+            or (tag_rails and require_reduction)):
         return _withheld('invalid_request')
     required_rails = set(rails)
     plans = []
@@ -92,7 +94,7 @@ def trial_plan(workers, rails, *, tag_rails=False):
                 or not _valid_grant_pcis(grant.get('nicPCI'), 'ib', devices)):
             return _withheld('invalid_grant')
         if tag_rails:
-            mode = _rail_mode(grant)
+            mode = _attested_nccl_settings(grant)
             if not mode or len(rails) < 2 or (rail_mode and rail_mode != mode):
                 return _withheld('unverified_nccl_rail_support')
             rail_mode = mode
@@ -123,7 +125,8 @@ def trial_plan(workers, rails, *, tag_rails=False):
             names[rail] = adapter
         if names.keys() != required_rails:
             return _withheld('rail_set_mismatch')
-        for pci in granted_nics - selected:
+        extra_nics = granted_nics - selected if require_reduction else ()
+        for pci in extra_nics:
             ports = devices[pci].get('ports')
             if (isinstance(ports, list) and len(ports) == 1 and isinstance(ports[0], dict)
                     and ports[0].get('layer') == 'InfiniBand' and ports[0].get('state') == '4: ACTIVE'):
@@ -136,6 +139,6 @@ def trial_plan(workers, rails, *, tag_rails=False):
             plans.append({'controlHcaFilter': control, 'hcaFilter': tagged})
         else:
             plans.append({'hcaFilter': control})
-    if not tag_rails and not narrows_grant:
+    if require_reduction and not narrows_grant:
         return _withheld('no_active_hca_excluded')
     return {'status': 'candidate', 'workers': plans}
