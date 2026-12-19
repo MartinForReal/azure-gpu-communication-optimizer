@@ -20,12 +20,73 @@ def replay(raw):
                           text=True, capture_output=True, timeout=10)
 
 
+def envelope(pairs):
+    return {
+        "elapsed_scope": "submission_through_verification",
+        "matched_independent": True,
+        "pairs": [{"block_id": format(i, "032x"), **pair} for i, pair in enumerate(pairs)],
+    }
+
+
 class CompareRunsCLI(unittest.TestCase):
     def report(self, pairs, code):
-        result = replay(json.dumps({"pairs": pairs}))
+        result = replay(json.dumps(envelope(pairs)))
         self.assertEqual(result.returncode, code, result.stderr)
         self.assertEqual(result.stderr, "")
         return json.loads(result.stdout)
+
+    def assert_invalid(self, raw):
+        result = replay(raw)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), {"error": "invalid_input"})
+
+    def test_requires_explicit_scope_and_matched_independent_attestation(self):
+        pair = {"a": run(100), "b": run(80)}
+        self.assert_invalid(json.dumps({"pairs": [pair]}))
+        good = envelope([pair])
+        for field in ("elapsed_scope", "matched_independent"):
+            with self.subTest(missing=field):
+                self.assert_invalid(json.dumps({k: v for k, v in good.items() if k != field}))
+        for field, value in [("elapsed_scope", "execution_only"), ("matched_independent", False),
+                             ("matched_independent", 1), ("matched_independent", "true")]:
+            with self.subTest(field=field, value=value):
+                self.assert_invalid(json.dumps({**good, field: value}))
+
+    def test_block_ids_are_required_unique_and_not_echoed(self):
+        data = envelope([{"a": run(100), "b": run(80)}] * 30)
+        first, second = data["pairs"][:2]
+        result = replay(json.dumps(data))
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout)["pairs"], 30)
+        for pair in data["pairs"]:
+            self.assertNotIn(pair["block_id"], result.stdout)
+
+        for repeated in (first, {**first, "b": run(81)}):
+            data["pairs"][1] = repeated
+            self.assert_invalid(json.dumps(data))
+        for bad_id in ("", "RAW-MARKER", "A" * 32, [], 0):
+            data["pairs"][1] = {**second, "block_id": bad_id}
+            self.assert_invalid(json.dumps(data))
+        data["pairs"][1] = {k: v for k, v in second.items() if k != "block_id"}
+        self.assert_invalid(json.dumps(data))
+
+    def test_pair_count_limit_is_inclusive(self):
+        pair = {"a": run(100), "b": run(80)}
+        report = self.report([pair] * 10_000, 0)
+        self.assertEqual(report["pairs"], 10_000)
+        self.assertEqual(report["paired_ci95_ms"], [-20, -20])
+        self.assert_invalid(json.dumps(envelope([pair] * 10_001)))
+
+    def test_input_byte_limit_is_inclusive(self):
+        data = json.dumps(envelope([{"a": run(100), "b": run(80)}]))
+        at_limit = data.ljust(16 * 1024 * 1024)
+        accepted = replay(at_limit)
+        self.assertEqual(accepted.returncode, 1)
+        self.assertEqual(accepted.stderr, "")
+        self.assertEqual(json.loads(accepted.stdout)["pairs"], 1)
+        self.assert_invalid(at_limit + " ")
 
     def test_one_fast_pair_is_only_diagnostic(self):
         report = self.report([{"a": run(100), "b": run(80)}], 1)
@@ -102,6 +163,18 @@ class CompareRunsCLI(unittest.TestCase):
         self.assertEqual(report["b"]["p95_ms"], 80)
         self.assertIn("attempt_failure_regression", report["reasons"])
 
+    def test_retry_regressions_cannot_cancel_across_blocks(self):
+        for outcome in ("failed", "timeout"):
+            with self.subTest(outcome=outcome):
+                pairs = [{"a": run(100), "b": run(80)} for _ in range(30)]
+                pairs[0]["b"] = run(80, [outcome, "correct"])
+                pairs[1]["a"] = run(100, [outcome, "correct"])
+                report = self.report(pairs, 1)
+                self.assertEqual(report["status"], "diagnostic_only")
+                self.assertEqual(report["a"]["attempt_outcomes"][outcome], 1)
+                self.assertEqual(report["b"]["attempt_outcomes"][outcome], 1)
+                self.assertEqual(report["reasons"], ["attempt_failure_regression"])
+
     def test_terminal_failures_withhold_unavailable_time_to_correct_result(self):
         pairs = [{"a": run(100), "b": run(80)} for _ in range(30)]
         pairs[0]["b"] = run(120, ["failed", "timeout"])
@@ -125,15 +198,13 @@ class CompareRunsCLI(unittest.TestCase):
             {**run(100), "id": "RAW-MARKER"},
             {k: v for k, v in run(100).items() if k != "stale_match"},
         ]
-        inputs = ['{"RAW-MARKER":', '{"pairs":[],"pairs":[]}', '{"pairs":[]}',
-                  '[]', '{"pairs":[{"a":{}}]}', '[' * 2000]
-        inputs += [json.dumps({"pairs": [{"a": run(100), "b": bad}]}) for bad in invalid_runs]
+        valid = json.dumps(envelope([{"a": run(100), "b": run(80)}]))
+        inputs = ['{"RAW-MARKER":', '{"pairs":[],' + valid[1:], json.dumps(envelope([])),
+                  '[]', json.dumps(envelope([{"a": {}}])), '[' * 2000]
+        inputs += [json.dumps(envelope([{"a": run(100), "b": bad}])) for bad in invalid_runs]
         for i, raw in enumerate(inputs):
             with self.subTest(case=i):
-                result = replay(raw)
-                self.assertEqual(result.returncode, 2)
-                self.assertEqual(result.stderr, "")
-                self.assertEqual(json.loads(result.stdout), {"error": "invalid_input"})
+                self.assert_invalid(raw)
 
 
 if __name__ == "__main__":

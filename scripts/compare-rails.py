@@ -9,7 +9,8 @@ import re
 import sys
 from xml.etree import ElementTree
 
-from locality_plan import trial_plan
+from locality_plan import trial_plan, valid_rails
+from trial_input import read_input
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,8 +32,17 @@ def valid_id(value):
             and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', value))
 
 
+def timestamp(value):
+    # Go time.Time uses Z and up to nine fractional digits; support Python 3.10.
+    if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+                        r'(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])', value):
+        raise ValueError('expected timezone-aware timestamp')
+    value = re.sub(r'\.[0-9]+', lambda m: m[0][:7].ljust(7, '0'), value)
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
 def interval(observation, expiry, now):
-    start, end = datetime.fromisoformat(observation), datetime.fromisoformat(expiry)
+    start, end = timestamp(observation), timestamp(expiry)
     if not start <= now < end or end - start > timedelta(hours=24):
         raise ValueError('invalid evidence window')
     return end
@@ -42,7 +52,7 @@ def unknown(reason):
     return {'status': 'unknown', 'reason': reason}
 
 
-def index_ports(report, reference, seen_guids):
+def index_ports(report, reference, seen_ids):
     devices = report['devices']
     if devices.keys() != reference.keys():
         raise ValueError('profile endpoints')
@@ -54,15 +64,21 @@ def index_ports(report, reference, seen_guids):
         device = devices[pci]
         if (device['kind'], device['localityGroup']) != (kind, group):
             raise ValueError('profile group')
-        if kind != 'ib':
+        if kind == 'gpu':
+            uuid = device.get('uuid')
+            if (not isinstance(uuid, str) or not re.fullmatch(
+                    r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', uuid, re.I)
+                    or uuid.lower() in seen_ids or not int(uuid[4:].replace('-', ''), 16)):
+                raise ValueError('missing or ambiguous GPU identity')
+            seen_ids.add(uuid.lower())
             continue
         port, = device['ports']
         rail, guid, adapter = port['rail'], port['guid'], port['adapter']
-        if (not valid_id(rail) or rail in ports or not valid_id(adapter) or adapter in adapters
-                or not re.fullmatch('[0-9a-f]{16}', guid) or int(guid, 16) == 0 or guid in seen_guids
+        if (not valid_rails([rail]) or rail in ports or not valid_id(adapter) or adapter in adapters
+                or not re.fullmatch('[0-9a-f]{16}', guid) or int(guid, 16) == 0 or guid in seen_ids
                 or port['layer'] != 'InfiniBand' or type(port['number']) is not int or port['number'] != 1):
             raise ValueError('ambiguous port')
-        seen_guids.add(guid)
+        seen_ids.add(guid)
         adapters.add(adapter)
         ports[rail] = (pci, port)
         layout.update(f'{pci} {rail}\n'.encode())
@@ -104,9 +120,9 @@ def traffic(worker, ports, rails, reference):
     try:
         before = worker['before']
         report = before['pciMap']
-        end = datetime.fromisoformat(worker['observedAt'])
-        start = datetime.fromisoformat(before['observedAt'])
-        if (before['instance'] != worker['instance'] or start >= end or start.tzinfo is None
+        end = timestamp(worker['observedAt'])
+        start = timestamp(before['observedAt'])
+        if (before['instance'] != worker['instance'] or start >= end
                 or report['profileMatched'] is not True or report.get('incompletePorts', False) is not False
                 or any(report[k] != worker['pciMap'][k] for k in ('source', 'fabric', 'sku', 'profileSHA256'))):
             return None
@@ -123,8 +139,7 @@ def traffic(worker, ports, rails, reference):
 
 def compare(request):
     rails, workers = request['requiredRails'], request['workers']
-    if (not isinstance(rails, list) or not 1 <= len(rails) <= 8
-            or not all(valid_id(r) for r in rails) or len(set(rails)) != len(rails)):
+    if not valid_rails(rails):
         return unknown('invalid_required_rails')
     if not isinstance(workers, list) or len(workers) < 2 or len({w['instance'] for w in workers}) != len(workers):
         return unknown('need_distinct_workers')
@@ -145,7 +160,7 @@ def compare(request):
                 or report['profileSHA256'] != PROFILE['sha256']):
             return unknown('invalid_profile')
         try:
-            capture_limit = datetime.fromisoformat(worker['observedAt']) + timedelta(minutes=3)
+            capture_limit = timestamp(worker['observedAt']) + timedelta(minutes=3)
             if now >= capture_limit:
                 return unknown('stale_capture')
             deadlines.append(capture_limit)
@@ -155,9 +170,9 @@ def compare(request):
             return unknown('invalid_window')
     if any(w['pciMap']['fabric'] != request['fabric'] for w in workers):
         return {'status': 'ineligible', 'reason': 'outside_fabric'}
-    reference, guids = reference_devices(), set()
+    reference, seen_ids = reference_devices(), set()
     try:
-        inventories = [index_ports(w['pciMap'], reference, guids) for w in workers]
+        inventories = [index_ports(w['pciMap'], reference, seen_ids) for w in workers]
     except (KeyError, ValueError):
         return unknown('invalid_port_identity')
     states = [ports[r][1].get('state') for ports in inventories for r in rails if r in ports]
@@ -179,15 +194,32 @@ def compare(request):
     return result
 
 
-def unique_object(pairs):
-    obj = dict(pairs)
-    if len(obj) != len(pairs):
-        raise ValueError('duplicate key')
-    return obj
-
-
-def reject_constant(_):
-    raise ValueError('invalid JSON number')
+def suggest(request, result):
+    if result['status'] != 'match':
+        return {'status': 'withheld', 'reason': 'no_verified_match'}
+    workers = request['workers']
+    plan = trial_plan(workers, request['requiredRails'])
+    if plan['status'] != 'candidate':
+        return plan
+    now = datetime.now(timezone.utc)
+    deadline = timestamp(result['expiresAt'])
+    try:
+        for worker in workers:
+            grant, devices = worker['grant'], worker['pciMap']['devices']
+            if (not valid_id(request['workload']) or grant['workload'] != request['workload']
+                    or grant['instance'] != worker['instance']
+                    or not all(grant[k] is True for k in ('authorized', 'reachable', 'capacityVerified'))
+                    or grant['gpuUUIDs'] != [devices[p]['uuid'] for p in grant['gpuPCI']]
+                    or grant['nicGUIDs'] != [devices[p]['ports'][0]['guid'] for p in grant['nicPCI']]):
+                return {'status': 'withheld', 'reason': 'unverified_allocation'}
+            deadline = min(deadline, interval(grant['observedAt'], grant['expiresAt'], now),
+                           timestamp(grant['observedAt']) + timedelta(minutes=3))
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return {'status': 'withheld', 'reason': 'invalid_allocation_evidence'}
+    if deadline <= now:
+        return {'status': 'withheld', 'reason': 'expired_allocation'}
+    result['expiresAt'] = deadline.isoformat()
+    return plan
 
 
 if __name__ == '__main__':
@@ -196,18 +228,10 @@ if __name__ == '__main__':
                         help='include a per-worker NCCL filter for a verified trial only')
     args = parser.parse_args()
     try:
-        limit = 16 * 1024 * 1024
-        raw = sys.stdin.buffer.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError('oversized document')
-        request = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object,
-                             parse_constant=reject_constant)
+        request = read_input(sys.stdin.buffer)
         result = compare(request)
         if args.suggest_hcas:
-            if result['status'] == 'match':
-                result['trial'] = trial_plan(request['workers'], request['requiredRails'])
-            else:
-                result['trial'] = {'status': 'withheld', 'reason': 'no_verified_match'}
+            result['trial'] = suggest(request, result)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         print('invalid comparison input', file=sys.stderr)
         sys.exit(2)

@@ -8,7 +8,7 @@ inter-node fabric separately before changing a job.
 Within each worker                     Across the worker group
 GPU -> PCIe -> granted HCA port   ->   rail -> leaf -> ... -> remote port
  |                  |                    |       |
-reference pair   actual selection      port ID   operator evidence
+reference pair   allocated port        rail ID   operator evidence
 ```
 
 **Try it:** [offline example](#offline-replay) | [real inputs](#input-contract) |
@@ -79,7 +79,8 @@ check consistency, not authenticity. Use synchronized clocks.
   Each has `instance`, `observedAt` and `pciMap`. Record the actual capture time,
   not the time of assembly. `pciMap` is the unmodified output of
   [the live rail inventory command](node-discovery.md#optional-trusted-rail-inventory-ndv5).
-  It must match the pinned profile and provide eight distinct native IB ports.
+  It must match the pinned profile and provide eight distinct native IB ports and eight unique GPU UUIDs across the worker
+  (no reuse on another worker).
   The rank's granted subset may be smaller than the host inventory.
 - `workers[].evidence`: an independently maintained operator record with the
   same `instance`, `authority`, `generation`, `fabric`, and its own `observedAt`,
@@ -88,7 +89,7 @@ check consistency, not authenticity. Use synchronized clocks.
   [canonical PCI, GUID and rail formats](node-discovery.md#optional-trusted-rail-inventory-ndv5).
   Never derive leaf membership from HCA names, layout hashes or NUMA. Compare
   ID values only within one fabric and generation.
-- Use timezone-aware ISO timestamps. Input windows must be current and no longer
+- Use RFC 3339 timestamps with `T` and `Z` or an explicit time offset. Input windows must be current and no longer
   than 24 hours. A report expires at the earliest input expiry or three minutes
   from the first current guest capture. Regenerate after device or node changes.
 - Optional `workers[].before`: the earlier `instance`, `observedAt` and `pciMap`
@@ -105,19 +106,22 @@ without echoing it. Keep the independent fabric gate even if evidence is absent.
 
 ## Run an opt-in NIC filter trial
 
-Only for a symmetric, exclusive GPU job, supply each worker's `grant`:
+Only for a symmetric, exclusive GPU job, set `workload` to the current job
+attempt identity and supply each worker's independent `grant` record. See
+`--example` for a full synthetic input. The grant must include:
 
-```json
-{"gpuPCI":["000c:00:00.0","000b:00:00.0"],
- "nicPCI":["0107:00:00.0","0108:00:00.0","0101:00:00.0"],
- "hcaFilterUnset":true,"hostNamesVerified":true}
-```
-
-These are synthetic addresses. Supply actual visible allocations, not the full
-host inventory or a requested claim. Confirm that HCA names resolve identically
-in the container and the host, no NCCL HCA override exists in the environment or
-configuration files, and no process shares the devices. Leave the attestations
-unset if uncertain. Recheck at launch: the tool cannot observe reallocation.
+- `workload` and `instance` matching the request and worker, plus `observedAt`
+  and `expiresAt` for the live allocation. A candidate also expires at the
+  earliest grant expiry or three minutes after the earliest grant observation.
+- `gpuPCI` and `nicPCI` lists of granted canonical guest PCI addresses. Supply
+  `gpuUUIDs` and `nicGUIDs` in the same order as their respective lists. Verify
+  each using the current allocation, not the requested claim or host inventory.
+- `authorized`, `reachable` and `capacityVerified` set to true only after
+  independently confirming fabric authorization, peer connectivity and the
+  necessary exclusive capacity for the job. Confirm `hostNamesVerified` (same
+  HCA names inside the worker) and `hcaFilterUnset` (no HCA override in either
+  environment or NCCL config). The tool checks attestations, not live state.
+  Leave them unset when uncertain. Recheck immediately before launch.
 
 Run `python3 -B scripts/compare-rails.py --suggest-hcas < private-input.json`.
 Only `trial.status=candidate` provides `trial.workers[].hcaFilter`, in input

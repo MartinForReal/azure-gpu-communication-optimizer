@@ -79,10 +79,10 @@ class TrialPlanTest(unittest.TestCase):
                 workers[1]['grant'][field] = value
                 self.assert_withheld(workers, 'invalid_grant')
 
-    def test_rank_counts_must_match(self):
+    def test_gpu_counts_must_match(self):
         workers = workers_for_trial()
         workers[1]['grant']['gpuPCI'].pop()
-        self.assert_withheld(workers, 'rank_count_mismatch')
+        self.assert_withheld(workers, 'gpu_count_mismatch')
 
     def test_requires_observed_matched_inventory(self):
         for field, value in (('source', 'profile-only'), ('profileMatched', False),

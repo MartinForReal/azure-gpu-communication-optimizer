@@ -16,6 +16,11 @@ def _unique_labels(values, pattern):
             and len(set(values)) == len(values))
 
 
+def valid_rails(rails):
+    return (_unique_labels(rails, _RAIL) and len(rails) <= _MAX_RAILS
+            and not set(rails).intersection({'unknown', 'none', 'null'}))
+
+
 def _valid_grant_pcis(values, kind, devices):
     return (_unique_labels(values, _BDF)
             and all(pci in devices and devices[pci]['kind'] == kind for pci in values))
@@ -48,12 +53,11 @@ def trial_plan(workers, rails):
     names, and unset NCCL_IB_HCA. A filter limits NCCL's eligible ports; it
     does not bind ranks to ports or establish effective transport.
     """
-    if (not isinstance(workers, list) or not workers or not _unique_labels(rails, _RAIL)
-            or len(rails) > _MAX_RAILS):
+    if not isinstance(workers, list) or not workers or not valid_rails(rails):
         return _withheld('invalid_request')
     required_rails = set(rails)
     plans = []
-    ranks = None
+    gpu_count = None
     for worker in workers:
         if not isinstance(worker, dict):
             return _withheld('invalid_request')
@@ -72,9 +76,9 @@ def trial_plan(workers, rails):
                 or not _valid_grant_pcis(grant.get('gpuPCI'), 'gpu', devices)
                 or not _valid_grant_pcis(grant.get('nicPCI'), 'ib', devices)):
             return _withheld('invalid_grant')
-        if ranks is not None and ranks != len(grant['gpuPCI']):
-            return _withheld('rank_count_mismatch')
-        ranks = len(grant['gpuPCI'])
+        if gpu_count is not None and gpu_count != len(grant['gpuPCI']):
+            return _withheld('gpu_count_mismatch')
+        gpu_count = len(grant['gpuPCI'])
         granted_nics = set(grant['nicPCI'])
         names = {}
         for gpu in grant['gpuPCI']:

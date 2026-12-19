@@ -17,7 +17,8 @@ def worker(report, index):
     instance = f'worker-{index}'
     records = []
     for pci, device in snapshot['devices'].items():
-        if device['kind'] != 'ib':
+        if device['kind'] == 'gpu':
+            device['uuid'] = device['uuid'].replace('GPU-00000000', f'GPU-{index:08x}')
             continue
         port = device['ports'][0]
         port['guid'] = f'{index * 100 + len(records) + 1:016x}'
@@ -28,16 +29,26 @@ def worker(report, index):
     return dict(instance=instance, observedAt=observed, pciMap=snapshot, evidence=evidence)
 
 
+def ib_port(worker, pci='0108:00:00.0'):
+    return worker['pciMap']['devices'][pci]['ports'][0]
+
+
 def check_comparison(report, example):
     a, b = worker(report, 1), worker(report, 2)
     b['evidence']['ports'].reverse()
-    request = dict(fabric='lab', authority='operator', generation='g1',
+    request = dict(workload='job-a', fabric='lab', authority='operator', generation='g1',
                    requiredRails=['r0', 'r1'], workers=[a, b])
 
     for w in request['workers']:
         w['grant'] = dict(gpuPCI=['000c:00:00.0', '000b:00:00.0'],
                           nicPCI=['0107:00:00.0', '0108:00:00.0', '0101:00:00.0'],
-                          hostNamesVerified=True, hcaFilterUnset=True)
+                          hostNamesVerified=True, hcaFilterUnset=True,
+                          authorized=True, reachable=True, capacityVerified=True,
+                          instance=w['instance'], workload='job-a', observedAt=w['observedAt'],
+                          expiresAt=w['pciMap']['expiresAt'])
+        grant, devices = w['grant'], w['pciMap']['devices']
+        grant['gpuUUIDs'] = [devices[pci]['uuid'] for pci in grant['gpuPCI']]
+        grant['nicGUIDs'] = [devices[pci]['ports'][0]['guid'] for pci in grant['nicPCI']]
     if example:
         print(json.dumps(request))
         return
@@ -47,10 +58,12 @@ def check_comparison(report, example):
         result = subprocess.run(cmd, input=json.dumps(request | changes),
                                 capture_output=True, text=True, timeout=10)
         if result.returncode or result.stderr:
-            raise RuntimeError(f'comparison failed: {result.stderr}')
+            raise RuntimeError(f'comparison failed with exit {result.returncode}')
         response = json.loads(result.stdout)
-        if response['status'] != status or 'private-leaf' in result.stdout or 'worker-' in result.stdout:
-            raise RuntimeError(f'expected {status}, got {response}')
+        if any(marker in result.stdout for marker in ('private-leaf', 'worker-', 'GPU-', ':00:00.0')):
+            raise RuntimeError('comparison output leaked identity data')
+        if response['status'] != status:
+            raise RuntimeError(f'wrong comparison status: expected {status}')
         return response
 
     if 'trial' in compare('match'):
@@ -106,13 +119,13 @@ def check_comparison(report, example):
     duplicate['instance'] = duplicate['evidence']['instance'] = 'different-machine'
     compare('unknown', workers=[a, duplicate])
     down = deepcopy(b)
-    down['pciMap']['devices']['0108:00:00.0']['ports'][0]['state'] = '1: DOWN'
+    ib_port(down)['state'] = '1: DOWN'
     compare('ineligible', workers=[a, down])
     compare('match', workers=[a, down], requiredRails=['r1'])
     compare('ineligible', workers=[a, c, down])
     for value in [None, '3: ARMED', '']:
         invalid = deepcopy(b)
-        invalid['pciMap']['devices']['0108:00:00.0']['ports'][0]['state'] = value
+        ib_port(invalid)['state'] = value
         compare('unknown', workers=[a, invalid])
 
     # Fail closed for malformed input without reflecting the source in logs.
@@ -125,7 +138,7 @@ def check_comparison(report, example):
     for field, value in [('layer', 'Ethernet'), ('number', True), ('guid', '0' * 16),
                          ('adapter', 'mlx5_ib6'), ('rail', 'r1')]:
         bad = deepcopy(b)
-        bad['pciMap']['devices']['0108:00:00.0']['ports'][0][field] = value
+        ib_port(bad)[field] = value
         compare('unknown', workers=[a, bad])
 
     # A quiet rail is not a counter that was missing, reset or captured on a replacement.
@@ -133,7 +146,7 @@ def check_comparison(report, example):
     before = measured['before'] = deepcopy(a)
     before.pop('evidence')
     before['observedAt'] = (datetime.fromisoformat(a['observedAt']) - timedelta(seconds=2)).isoformat()
-    port = before['pciMap']['devices']['0108:00:00.0']['ports'][0]
+    port = ib_port(before)
     port['txBytes'] = 8
     port['rxBytes'] = 56
     delta = compare('match', workers=[measured, b])['traffic']
@@ -143,7 +156,7 @@ def check_comparison(report, example):
     for bad in [{'txBytes': 100}, {'rxBytes': None}, {'txBytes': False},
                 {'guid': '1111111111111111'}, {'state': '1: DOWN'}]:
         broken = deepcopy(measured)
-        broken['before']['pciMap']['devices']['0108:00:00.0']['ports'][0].update(bad)
+        ib_port(broken['before']).update(bad)
         if compare('match', workers=[broken, b])['traffic'][0]['rails'][0] is not None:
             raise RuntimeError('unreliable counter interval was reported')
     cloned = deepcopy(measured)
@@ -178,4 +191,32 @@ def check_comparison(report, example):
     devs = inconsistent['pciMap']['devices']
     devs['0107:00:00.0']['localityGroup'] = 'ndv5-08'
     compare('unknown', suggest=True, workers=[a, inconsistent])
+    for value in ['', None, 'not-a-gpu', a['pciMap']['devices']['000c:00:00.0']['uuid'].upper()]:
+        bad = deepcopy(b)
+        bad['pciMap']['devices']['000c:00:00.0']['uuid'] = value
+        compare('unknown', workers=[a, bad], suggest=True)
+    for rail in ['R_1', 'r.1', 'r0-', 'x' * 64]:
+        if compare('unknown', requiredRails=[rail])['reason'] != 'invalid_required_rails':
+            raise RuntimeError('noncanonical rail accepted')
+    for field, value in [('authorized', False), ('reachable', False), ('capacityVerified', None),
+                         ('workload', 'other'), ('instance', 'replacement'), ('observedAt', future),
+                         ('expiresAt', past), ('hcaFilterUnset', False), ('hostNamesVerified', False),
+                         ('nicPCI', 'bad'), ('gpuUUIDs', []), ('nicGUIDs', ['bad'])]:
+        bad = deepcopy(b)
+        bad['grant'][field] = value
+        if compare('match', workers=[a, bad], suggest=True)['trial']['status'] != 'withheld':
+            raise RuntimeError(f'unsafe grant accepted for {field}')
+    short = deepcopy(b)
+    short['grant']['expiresAt'] = future
+    plan = compare('match', workers=[a, short], suggest=True)
+    if plan['expiresAt'] != future or plan['trial']['status'] != 'candidate':
+        raise RuntimeError('filter lifetime must be bounded by the grant')
+    fewer = deepcopy(b)
+    for field in ('gpuPCI', 'gpuUUIDs'):
+        fewer['grant'][field].pop()
+    unsafe = deepcopy(b)
+    ib_port(unsafe)['adapter'] = 'bad.name.' * 3
+    for peer in (fewer, unsafe):
+        if compare('match', workers=[a, peer], suggest=True)['trial']['status'] != 'withheld':
+            raise RuntimeError('unsafe HCA or asymmetric GPU count produced a filter')
     print('PASS: AGCO required rails, counter intervals and local grants')

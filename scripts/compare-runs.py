@@ -2,18 +2,15 @@
 
 from collections import Counter
 import json
+import re
 from statistics import median
 import sys
 
+from trial_input import read_input
+
 
 OUTCOMES = ("correct", "incorrect", "failed", "timeout")
-
-
-def unique_object(items):
-    obj = dict(items)
-    if len(obj) != len(items):
-        raise ValueError
-    return obj
+MAX_PAIRS = 10_000
 
 
 def require_fields(obj, *names):
@@ -22,14 +19,23 @@ def require_fields(obj, *names):
 
 
 def read_pairs():
-    data = json.load(sys.stdin.buffer, object_pairs_hook=unique_object)
-    require_fields(data, "pairs")
-    pairs = data["pairs"]
-    if not isinstance(pairs, list) or not pairs:
+    data = read_input(sys.stdin.buffer)
+    require_fields(data, "elapsed_scope", "matched_independent", "pairs")
+    if (data["elapsed_scope"] != "submission_through_verification"
+            or data["matched_independent"] is not True):
         raise ValueError
+    pairs = data["pairs"]
+    if not isinstance(pairs, list) or not 1 <= len(pairs) <= MAX_PAIRS:
+        raise ValueError
+    block_ids = set()
     for pair in pairs:
-        require_fields(pair, "a", "b")
-        for run in pair.values():
+        require_fields(pair, "block_id", "a", "b")
+        block_id = pair["block_id"]
+        if (not isinstance(block_id, str) or not re.fullmatch(r"[0-9a-f]{32}", block_id)
+                or block_id in block_ids):
+            raise ValueError
+        block_ids.add(block_id)
+        for run in (pair["a"], pair["b"]):
             require_fields(run, "elapsed_ms", "attempts", "fabric_escape", "stale_match")
             elapsed, attempts = run["elapsed_ms"], run["attempts"]
             if type(elapsed) is not int or not 1 <= elapsed <= 10**12:
@@ -87,8 +93,8 @@ def screen(pairs):
     reasons = unsafe.copy()
     if len(pairs) < 30:
         reasons.append("too_few_pairs")
-    if any(b_stats["attempt_outcomes"][o] > a_stats["attempt_outcomes"][o]
-           for o in ("failed", "timeout")):
+    if any(pair["b"]["attempts"].count(o) > pair["a"]["attempts"].count(o)
+           for pair in pairs for o in ("failed", "timeout")):
         reasons.append("attempt_failure_regression")
     deltas, interval = [], None
     if any(arm["median_ms"] is None for arm in arms):

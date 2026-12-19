@@ -27,7 +27,8 @@ def fixture(root):
             (device / 'class').write_text(code)
         proc = root / 'proc' / gpu
         proc.mkdir(parents=True)
-        (proc / 'information').write_text(f'Device Minor: {i}')
+        (proc / 'information').write_text(
+            f'Device Minor: {i}\nGPU UUID: GPU-00000000-0000-4000-8000-{i+1:012x}\n')
         port = device / 'infiniband' / f'mlx5_ib{i}' / 'ports/1'
         (port / 'counters').mkdir(parents=True)
         (port / 'state').write_text('4: ACTIVE')

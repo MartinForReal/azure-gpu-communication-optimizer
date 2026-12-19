@@ -81,6 +81,13 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   the profile, then a supplied adapter and port against the assigned NIC.
   An unknown result is not a match. Counter values are cumulative per port.
 
+- [Offline rail comparison](docs/rail-comparison.md) joins complete NDv5
+  inventories to operator evidence. Only an explicit request with current
+  attested grants can produce a candidate NCCL filter. A filter is not a
+  runtime setting, rank binding, placement policy or proof of a speedup.
+- [Paired replay](docs/performance-replay.md) screens time to a correct result
+  including queueing and retries, separately from path evidence.
+
 ## Ownership and roadmap
 
 1. Keep existing workload allocations when correct. For new pairing requirements,
