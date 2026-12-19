@@ -45,6 +45,7 @@ def check_comparison(report, example):
                           hostNamesVerified=True, hcaFilterUnset=True,
                           authorized=True, reachable=True, capacityVerified=True,
                           instance=w['instance'], workload='job-a', observedAt=w['observedAt'],
+                          peerInstances=[p['instance'] for p in request['workers'] if p is not w],
                           expiresAt=w['pciMap']['expiresAt'])
         grant, devices = w['grant'], w['pciMap']['devices']
         grant['gpuUUIDs'] = [devices[pci]['uuid'] for pci in grant['gpuPCI']]
@@ -219,4 +220,26 @@ def check_comparison(report, example):
     for peer in (fewer, unsafe):
         if compare('match', workers=[a, peer], suggest=True)['trial']['status'] != 'withheld':
             raise RuntimeError('unsafe HCA or asymmetric GPU count produced a filter')
+    # Replacing only one peer invalidates the other worker's reachability attestation.
+    replacement = deepcopy(b)
+    for scope in (replacement, replacement['grant'], replacement['evidence']):
+        scope['instance'] = 'replacement'
+    if compare('match', workers=[a, replacement], suggest=True)['trial']['status'] != 'withheld':
+        raise RuntimeError('reachability for a different peer set authorized a trial')
+    refreshed = deepcopy(a)
+    refreshed['grant']['peerInstances'] = ['replacement']
+    if compare('match', workers=[replacement, refreshed], suggest=True)['trial']['status'] != 'candidate':
+        raise RuntimeError('fresh symmetric reachability was not recognized')
+    for field, value in [('peerInstances', [a['instance'], a['instance']]),
+                         ('peerInstances', [b['instance']]), ('reachable', None),
+                         ('authorized', None), ('hostNamesVerified', None), ('hcaFilterUnset', None),
+                         ('capacityVerified', None), ('peerInstances', None),
+                         ('gpuPCI', ['000c:00:00.0'] * 2), ('nicPCI', ['000c:00:00.0'])]:
+        bad = deepcopy(b)
+        if value is None:
+            del bad['grant'][field]
+        else:
+            bad['grant'][field] = value
+        if compare('match', workers=[a, bad], suggest=True)['trial']['status'] != 'withheld':
+            raise RuntimeError(f'grant guard failed for {field}')
     print('PASS: AGCO required rails, counter intervals and local grants')

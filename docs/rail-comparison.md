@@ -37,7 +37,7 @@ services or features of an installed release.
 
 ## Offline replay
 
-From this checkout on Linux with Python 3.11+ and a [fresh agent build](../README.md#build-and-inspect):
+From this checkout on Linux with Python 3.10+ and a [fresh agent build](../README.md#build-and-inspect):
 
 ```sh
 python3 -B test/verify-reporting.py bin/agent --example | python3 -B scripts/compare-rails.py --suggest-hcas
@@ -116,6 +116,9 @@ attempt identity and supply each worker's independent `grant` record. See
 - `gpuPCI` and `nicPCI` lists of granted canonical guest PCI addresses. Supply
   `gpuUUIDs` and `nicGUIDs` in the same order as their respective lists. Verify
   each using the current allocation, not the requested claim or host inventory.
+- `peerInstances`: the exact list of other machine incarnations checked for
+  reachability by this worker, excluding itself, without duplicates. Recheck
+  every peer if the cohort changes, even within one workload attempt.
 - `authorized`, `reachable` and `capacityVerified` set to true only after
   independently confirming fabric authorization, peer connectivity and the
   necessary exclusive capacity for the job. Confirm `hostNamesVerified` (same

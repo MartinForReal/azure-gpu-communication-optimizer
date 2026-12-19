@@ -203,9 +203,15 @@ def suggest(request, result):
         return plan
     now = datetime.now(timezone.utc)
     deadline = timestamp(result['expiresAt'])
+    cohort = {worker['instance'] for worker in workers}
     try:
         for worker in workers:
             grant, devices = worker['grant'], worker['pciMap']['devices']
+            peers = grant.get('peerInstances')
+            if (not isinstance(peers, list) or len(peers) != len(cohort) - 1
+                    or not all(valid_id(peer) for peer in peers)
+                    or set(peers) != cohort - {worker['instance']}):
+                return {'status': 'withheld', 'reason': 'unverified_peers'}
             if (not valid_id(request['workload']) or grant['workload'] != request['workload']
                     or grant['instance'] != worker['instance']
                     or not all(grant[k] is True for k in ('authorized', 'reachable', 'capacityVerified'))

@@ -1,6 +1,6 @@
 # Paired AKS GPU performance replay
 
-Run [`scripts/compare-runs.py`](../scripts/compare-runs.py) with Python 3.11+ to
+Run [`scripts/compare-runs.py`](../scripts/compare-runs.py) with Python 3.10+ to
 screen baseline A against one candidate B offline. It implements a coarse subset
 of the [public proposal](https://github.com/MartinForReal/azure-gpu-communication-optimizer/issues/6#issuecomment-7861747104)
 and complements the [rail comparison plan](rail-comparison.md). It neither queries
