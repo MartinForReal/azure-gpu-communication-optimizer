@@ -97,6 +97,8 @@ the agent and on the host for actual runtime mounts.
 
 For a read-only comparison, use [the diagnostics guide](docs/diagnostics.md).
 `--pci-map` and `--check-path` require this source build, not v0.1.0.
+For multiple NDv5 workers, [compare required rails and plan a GPU-local NIC trial](docs/rail-comparison.md),
+then [measure time to a correct result](docs/performance-replay.md). Both tools run offline.
 
 ## Install on a dedicated validation pool
 

@@ -23,6 +23,15 @@ It never pushes to GHCR. The Markdown check validates
 local file targets, not remote URLs or anchors. See [validation](../VALIDATION.md)
 for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
 
+### When changing rail evidence or GPU pairing
+
+Follow [the acceptance matrix](rail-comparison.md#offline-replay) against a
+fresh Linux build. Exercise the JSON command through the reporting fixture,
+not imported comparison helpers. For each new failure mode keep a negative
+case and a neighboring valid control. Redact identifiers even on parse errors.
+A replay verifies evidence handling; use the [hardware pilot](aks-infiniband-pilot.md)
+for performance claims.
+
 ### Check the agent and examples separately
 
 1. Run [local diagnostics](../VALIDATION.md#local-diagnostics) and `python3 test/verify-reporting.py bin/agent` with the built binary.

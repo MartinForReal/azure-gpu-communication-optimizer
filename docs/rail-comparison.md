@@ -1,0 +1,159 @@
+# Improve GPU-to-NIC communication on AKS
+
+**Goal: reduce time to a correct result, not just increase the number of active NICs.**
+Start with homogeneous NDv5 NVIDIA workers. Compare the node-local path and the
+inter-node fabric separately before changing a job.
+
+```text
+Within each worker                     Across the worker group
+GPU -> PCIe -> granted HCA port   ->   rail -> leaf -> ... -> remote port
+ |                  |                    |       |
+reference pair   actual selection      port ID   operator evidence
+```
+
+**Try it:** [offline example](#offline-replay) | [real inputs](#input-contract) |
+[performance screen](performance-replay.md). These are source tools, not
+services or features of an installed release.
+
+## Plan and ownership
+
+1. **Measure a baseline.** Record rank placement, device grants, loaded XML,
+   message sizes, transport logs and isolated counter intervals. Check GPU-only
+   communication separately from GPU-to-NIC transfer. A same-NUMA grant is not a
+   unique PCIe pair. A switch match is not GPU-direct evidence.
+2. **Diagnose offline.** Use the existing [guest inventory](node-discovery.md)
+   and [path checks](diagnostics.md), plus fresh operator evidence. Compare all
+   workers on exactly the requested rails. Flag mismatches and unverified paths.
+   AGCO owns the comparison; drivers retain device ownership.
+3. **Trial one change.** First compare local vs nonlocal allocations on the same
+   nodes. Then hold local pairing fixed and compare matched vs different leaves
+   on multiple equivalent node pairs. Use only grants already authorized by the
+   operator. Keep capacity and fabric eligibility separate from preferences.
+4. **Decide on measured results.** Compare submit-to-correct-result time under
+   equal load, including queue delay, startup, retries and failures. Report
+   median, p95 and uncertainty. Retain the baseline if performance does not
+   improve or correctness, tail latency or eligibility regresses. No automatic
+   tuning or scheduling changes.
+
+## Offline replay
+
+From this checkout on Linux with Python 3.11+ and a [fresh agent build](../README.md#build-and-inspect):
+
+```sh
+python3 -B test/verify-reporting.py bin/agent --example | python3 -B scripts/compare-rails.py --suggest-hcas
+python3 -B test/verify-reporting.py bin/agent
+python3 -B -m unittest discover -s test -p 'test_*.py'
+```
+
+The example creates a temporary synthetic sysfs tree, runs the real agent's
+`--pci-map` and adds simulated workers, grants and operator data. It never
+reads your devices. The comparison reads stdin, emits JSON, and changes no
+configuration. The example should return `match` and a `candidate` with
+`=mlx5_ib7:1,mlx5_ib6:1` on each worker. The extra authorized but nonlocal
+adapter is deliberately excluded. Rerun the generator for fresh timestamps.
+
+| Case | Expected evidence |
+| --- | --- |
+| A=(X,Y), B=(X,Y); report order differs | `match` on rails 0 and 1 |
+| Add C=(X,Z) | `different` at index 1; `match` if only rail 0 is requested |
+| D=(X,missing), mixed generations or expired inventory | `unknown`, never a trial filter |
+| Required link down or outside the specified fabric | `ineligible` with otherwise valid evidence |
+| Complete match but one worker lacks a local grant | `match` with `trial.status=withheld` |
+| Missing or reset counter | Unusable interval, not a zero measurement |
+
+## Input contract
+
+Use `--example` to see the full schema. Protect real files and restrict outputs to
+the operator. Supply one UTF-8 JSON object (maximum 16 MiB, unique keys).
+The caller must establish source trust, grant ownership, device health, node
+identity, and authorized reachability independently. Matching IDs and digests
+check consistency, not authenticity. Use synchronized clocks.
+
+- `authority`, `generation`, `fabric`: the expected inventory owner, snapshot
+  ID and eligible IB fabric. Use opaque tokens, not hostnames. IDs start with
+  an ASCII letter or digit, then letters, digits, dots, hyphens or underscores
+  (128 characters total). `unknown`, `none` and `null` are placeholders.
+- `requiredRails`: one to eight distinct operator rail IDs in the desired
+  comparison order. Never shrink the set to ports visible on every host.
+- `workers`: at least two distinct machine incarnations of the same NDv5 SKU.
+  Each has `instance`, `observedAt` and `pciMap`. Record the actual capture time,
+  not the time of assembly. `pciMap` is the unmodified output of
+  [the live rail inventory command](node-discovery.md#optional-trusted-rail-inventory-ndv5).
+  It must match the pinned profile and provide eight distinct native IB ports.
+  The rank's granted subset may be smaller than the host inventory.
+- `workers[].evidence`: an independently maintained operator record with the
+  same `instance`, `authority`, `generation`, `fabric`, and its own `observedAt`,
+  `expiresAt` and `ports`. Each port has `pci`, `number` (1), `guid`, `rail` and
+  `leaf` as observed for that endpoint. Include every required rail. Use the
+  [canonical PCI, GUID and rail formats](node-discovery.md#optional-trusted-rail-inventory-ndv5).
+  Never derive leaf membership from HCA names, layout hashes or NUMA. Compare
+  ID values only within one fabric and generation.
+- Use timezone-aware ISO timestamps. Input windows must be current and no longer
+  than 24 hours. A report expires at the earliest input expiry or three minutes
+  from the first current guest capture. Regenerate after device or node changes.
+- Optional `workers[].before`: the earlier `instance`, `observedAt` and `pciMap`
+  from the same machine. Its rail mapping must still be valid at the later
+  capture. An isolated run is necessary for attribution. `traffic` follows worker
+  order; each entry gives `intervalSeconds` and per-rail TX/RX byte deltas in
+  request order. `null` means unavailable. Divide by the interval for bytes/s;
+  the agent already converted the Linux IB counter units. A reset that recovers
+  above the initial value between samples cannot be detected here.
+
+Exit 0 means a report, **not** a match. Inspect `status`, `reason` when present,
+`differentRailIndexes` (zero-based) and `expiresAt`. Malformed input exits 2
+without echoing it. Keep the independent fabric gate even if evidence is absent.
+
+## Run an opt-in NIC filter trial
+
+Only for a symmetric, exclusive GPU job, supply each worker's `grant`:
+
+```json
+{"gpuPCI":["000c:00:00.0","000b:00:00.0"],
+ "nicPCI":["0107:00:00.0","0108:00:00.0","0101:00:00.0"],
+ "hcaFilterUnset":true,"hostNamesVerified":true}
+```
+
+These are synthetic addresses. Supply actual visible allocations, not the full
+host inventory or a requested claim. Confirm that HCA names resolve identically
+in the container and the host, no NCCL HCA override exists in the environment or
+configuration files, and no process shares the devices. Leave the attestations
+unset if uncertain. Recheck at launch: the tool cannot observe reallocation.
+
+Run `python3 -B scripts/compare-rails.py --suggest-hcas < private-input.json`.
+Only `trial.status=candidate` provides `trial.workers[].hcaFilter`, in input
+worker order. Otherwise inspect the withholding reason and use the baseline.
+No candidate is emitted by default. A candidate limits eligible adapters; it is
+**not** rank binding, a rail assignment in NCCL, or proof of GPU-direct transfer.
+
+1. **A:** record the unmodified workload, including existing topology XML.
+2. **B:** before NCCL initialization, set each worker's `NCCL_IB_HCA` to its own
+   exact candidate value only for that run. Preserve the leading `=`. Avoid a
+   launcher-wide setting if worker names differ. Do not change `NCCL_CROSS_NIC`
+   at the same time. [NCCL selection syntax](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2327/user-guide/docs/env.html#nccl-ib-hca).
+3. Verify the [actual allocated and selected path](diagnostics.md) and compare
+   isolated counters. A narrower list can reduce usable bandwidth. If the
+   default already selects the same paths, stop; do not claim a gain.
+4. **Rollback:** remove the trial-only value and restart only the trial workers
+   with their original settings. Repeat with matched, randomized blocks and
+   [screen the full elapsed times](performance-replay.md).
+
+## Separate the bottlenecks
+
+- **GPU pairs:** check peer access and link state, then compare the same two-rank
+  collective within one node and across two. [DCGM profiling](https://docs.nvidia.com/datacenter/dcgm/latest/learn/modules/profiling.html)
+  NVLink and PCIe throughput fields are interval rates, not cumulative IB counters.
+  Verify supported metrics first. Keep GPU clocks, CPU masks and memory placement
+  constant. A missing sample is not evidence of inactivity.
+- **Local GPU to NIC:** compare one rank per node, then scale up. Check the loaded
+  topology and per-channel sends and receives: [NCCL checks GPU-direct eligibility](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/paths.cc#L494-L556),
+  not just PCI distance. A transport log is not a byte counter.
+- **Fabric:** compare equivalent pairs of nodes, not just repeated runs on a fixed
+  pair. Change leaf placement separately from grants. For symmetric mappings,
+  compare default cross-NIC behavior with `0` in a separate experiment. The
+  [NCCL search](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L667-L690)
+  distinguishes rail and plane. Never infer either from a device suffix.
+- **Serving:** keep tensor-parallel NCCL and [NIXL KV transfer](https://docs.vllm.ai/en/v0.34.0/features/nixl_connector_usage/)
+  experiments separate. An NCCL HCA filter does not configure UCX. Verify
+  [payload transport](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/nixl/check-the-transport),
+  not only handshake success. Hold traffic, batching and cache state constant;
+  measure time to first token, inter-token tails and goodput at a fixed SLO.

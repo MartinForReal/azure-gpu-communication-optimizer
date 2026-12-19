@@ -54,7 +54,8 @@ jobs:
       - name: Check one-shot GPU and IB diagnostics with synthetic sysfs
         run: |
           python3 test/verify-diagnostics.py bin/release/v0.0.0-ci/agco-linux-amd64
-          python3 test/verify-reporting.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-reporting.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B -m unittest discover -s test -p 'test_*.py'
 
   chart:
     name: Helm configuration and policy validation

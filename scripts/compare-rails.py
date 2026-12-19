@@ -1,0 +1,214 @@
+"""Compare operator-supplied IB leaves across a fixed set of worker rails."""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+from xml.etree import ElementTree
+
+from locality_plan import trial_plan
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILE = json.loads((ROOT / 'chart/profiles.json').read_text(encoding='utf-8'))['ndv5']
+
+
+def reference_devices():
+    xml = (ROOT / 'profiles/ndv5-topo.xml').read_bytes()
+    if hashlib.sha256(xml).hexdigest() != PROFILE['sha256']:
+        raise ValueError('reference digest')
+    kinds = {'0x030200': 'gpu', '0x020700': 'ib'}
+    return {dev.get('busid'): (kinds[dev.get('class')], f'ndv5-{i:02}')
+            for i, bridge in enumerate(ElementTree.fromstring(xml).findall('cpu/pci'), 1)
+            for dev in bridge.findall('pci')}
+
+
+def valid_id(value):
+    return (isinstance(value, str) and value.lower() not in ('unknown', 'none', 'null')
+            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', value))
+
+
+def interval(observation, expiry, now):
+    start, end = datetime.fromisoformat(observation), datetime.fromisoformat(expiry)
+    if not start <= now < end or end - start > timedelta(hours=24):
+        raise ValueError('invalid evidence window')
+    return end
+
+
+def unknown(reason):
+    return {'status': 'unknown', 'reason': reason}
+
+
+def index_ports(report, reference, seen_guids):
+    devices = report['devices']
+    if devices.keys() != reference.keys():
+        raise ValueError('profile endpoints')
+    # Mirror attachRails in rails.go using profile order, never JSON insertion order.
+    # This detects inconsistent copies; the digest is not proof of authorship.
+    layout = hashlib.sha256(f"{PROFILE['sha256']} {report['fabric']}\n".encode())
+    ports, adapters = {}, set()
+    for pci, (kind, group) in reference.items():
+        device = devices[pci]
+        if (device['kind'], device['localityGroup']) != (kind, group):
+            raise ValueError('profile group')
+        if kind != 'ib':
+            continue
+        port, = device['ports']
+        rail, guid, adapter = port['rail'], port['guid'], port['adapter']
+        if (not valid_id(rail) or rail in ports or not valid_id(adapter) or adapter in adapters
+                or not re.fullmatch('[0-9a-f]{16}', guid) or int(guid, 16) == 0 or guid in seen_guids
+                or port['layer'] != 'InfiniBand' or type(port['number']) is not int or port['number'] != 1):
+            raise ValueError('ambiguous port')
+        seen_guids.add(guid)
+        adapters.add(adapter)
+        ports[rail] = (pci, port)
+        layout.update(f'{pci} {rail}\n'.encode())
+    if report['railProfile'] != layout.hexdigest()[:32]:
+        raise ValueError('inconsistent rail profile')
+    return ports
+
+
+def leaf_row(evidence, ports, rails):
+    leaves = {}
+    for record in evidence['ports']:
+        rail = record['rail']
+        if rail in leaves or rail not in ports:
+            raise ValueError('ambiguous rail')
+        pci, port = ports[rail]
+        if (record['pci'] != pci or record['guid'] != port['guid'] or
+                type(record['number']) is not int or record['number'] != port['number']):
+            raise ValueError('identity mismatch')
+        leaves[rail] = record.get('leaf')
+    return [leaves.get(rail) for rail in rails]
+
+
+def counter_delta(device, current):
+    previous, = device['ports']
+    if (previous.get('state') != '4: ACTIVE' or previous.get('layer') != 'InfiniBand'
+            or any(previous.get(k) != current[k] for k in ('adapter', 'number', 'guid', 'rail'))):
+        return None
+    delta = {}
+    for key in ('txBytes', 'rxBytes'):
+        start, end = previous.get(key), current.get(key)
+        if type(start) is not int or type(end) is not int or not 0 <= start <= end < 2**64:
+            return None
+        delta[key] = end - start
+    return delta
+
+
+def traffic(worker, ports, rails, reference):
+    # Counter evidence never upgrades or invalidates an independent leaf observation.
+    try:
+        before = worker['before']
+        report = before['pciMap']
+        end = datetime.fromisoformat(worker['observedAt'])
+        start = datetime.fromisoformat(before['observedAt'])
+        if (before['instance'] != worker['instance'] or start >= end or start.tzinfo is None
+                or report['profileMatched'] is not True or report.get('incompletePorts', False) is not False
+                or any(report[k] != worker['pciMap'][k] for k in ('source', 'fabric', 'sku', 'profileSHA256'))):
+            return None
+        interval(before['observedAt'], report['expiresAt'], end)
+        index_ports(report, reference, set())
+        deltas = []
+        for rail in rails:
+            pci, port = ports[rail]
+            deltas.append(counter_delta(report['devices'][pci], port))
+        return {'intervalSeconds': (end - start).total_seconds(), 'rails': deltas}
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def compare(request):
+    rails, workers = request['requiredRails'], request['workers']
+    if (not isinstance(rails, list) or not 1 <= len(rails) <= 8
+            or not all(valid_id(r) for r in rails) or len(set(rails)) != len(rails)):
+        return unknown('invalid_required_rails')
+    if not isinstance(workers, list) or len(workers) < 2 or len({w['instance'] for w in workers}) != len(workers):
+        return unknown('need_distinct_workers')
+    now = datetime.now(timezone.utc)
+    if not all(valid_id(request[k]) for k in ('authority', 'generation', 'fabric')):
+        return unknown('invalid_scope')
+    sku = workers[0]['pciMap']['sku']
+    deadlines = []
+    for worker in workers:
+        evidence, report = worker['evidence'], worker['pciMap']
+        if (not valid_id(worker['instance']) or worker['instance'] != evidence['instance']
+                or any(request[k] != evidence[k] for k in ('authority', 'generation'))
+                or not valid_id(evidence['fabric']) or evidence['fabric'] != report['fabric']):
+            return unknown('inconsistent_scope')
+        if (report['source'] != 'guest+profile' or report['profileMatched'] is not True
+                or report.get('incompletePorts', False) is not False
+                or sku not in PROFILE['skus'] or report['sku'] != sku
+                or report['profileSHA256'] != PROFILE['sha256']):
+            return unknown('invalid_profile')
+        try:
+            capture_limit = datetime.fromisoformat(worker['observedAt']) + timedelta(minutes=3)
+            if now >= capture_limit:
+                return unknown('stale_capture')
+            deadlines.append(capture_limit)
+            deadlines.append(interval(worker['observedAt'], report['expiresAt'], now))
+            deadlines.append(interval(evidence['observedAt'], evidence['expiresAt'], now))
+        except (TypeError, ValueError):
+            return unknown('invalid_window')
+    if any(w['pciMap']['fabric'] != request['fabric'] for w in workers):
+        return {'status': 'ineligible', 'reason': 'outside_fabric'}
+    reference, guids = reference_devices(), set()
+    try:
+        inventories = [index_ports(w['pciMap'], reference, guids) for w in workers]
+    except (KeyError, ValueError):
+        return unknown('invalid_port_identity')
+    states = [ports[r][1].get('state') for ports in inventories for r in rails if r in ports]
+    if '1: DOWN' in states:
+        return {'status': 'ineligible', 'reason': 'required_port_down'}
+    if len(states) != len(workers) * len(rails) or any(s != '4: ACTIVE' for s in states):
+        return unknown('unverified_required_port')
+    try:
+        rows = [leaf_row(w['evidence'], ports, rails) for w, ports in zip(workers, inventories)]
+    except (KeyError, ValueError):
+        return unknown('invalid_evidence_join')
+    if not all(valid_id(leaf) for row in rows for leaf in row):
+        return unknown('missing_leaf')
+    differences = [i for i, column in enumerate(zip(*rows)) if len(set(column)) > 1]
+    result = {'status': 'different' if differences else 'match', 'differentRailIndexes': differences,
+              'expiresAt': min(deadlines).isoformat()}
+    if any('before' in w for w in workers):
+        result['traffic'] = [traffic(w, ports, rails, reference) for w, ports in zip(workers, inventories)]
+    return result
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError('duplicate key')
+    return obj
+
+
+def reject_constant(_):
+    raise ValueError('invalid JSON number')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--suggest-hcas', action='store_true',
+                        help='include a per-worker NCCL filter for a verified trial only')
+    args = parser.parse_args()
+    try:
+        limit = 16 * 1024 * 1024
+        raw = sys.stdin.buffer.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError('oversized document')
+        request = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object,
+                             parse_constant=reject_constant)
+        result = compare(request)
+        if args.suggest_hcas:
+            if result['status'] == 'match':
+                result['trial'] = trial_plan(request['workers'], request['requiredRails'])
+            else:
+                result['trial'] = {'status': 'withheld', 'reason': 'no_verified_match'}
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        print('invalid comparison input', file=sys.stderr)
+        sys.exit(2)
+    print(json.dumps(result))

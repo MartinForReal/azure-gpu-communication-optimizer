@@ -10,6 +10,8 @@ import tempfile
 import time
 import urllib.request
 
+from verify_locality import check_comparison
+
 
 SKU = 'Standard_ND96isr_H100_v5'
 
@@ -38,7 +40,7 @@ def fixture(root):
     (root / 'features.d').mkdir()
 
 
-def check(agent, root, export):
+def check(agent, root, export, example=False):
     fixture(root)
     features = root / 'features.d/agco'
     args = [agent, '--sku', SKU, '--sysfs', root / 'sys', '--gpu-proc', root / 'proc',
@@ -62,6 +64,9 @@ def check(agent, root, export):
     report = json.loads(subprocess.check_output([*args, '--pci-map']))
     if not report.get('railProfile') or report.get('fabric') != 'lab':
         raise RuntimeError('no validated rail profile')
+    check_comparison(report, example)
+    if example:
+        return
     nic = report['devices']['0104:00:00.0']
     if not report['profileMatched'] or nic['ports'][0]['rail'] != 'r4' or nic['localityGroup'] != 'ndv5-04':
         raise RuntimeError('failed to resolve independently supplied rail')
@@ -109,6 +114,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('agent', type=Path)
     parser.add_argument('--export', type=Path, help='save a synthetic feature file for an NFD worker test')
+    parser.add_argument('--example', action='store_true', help='print a synthetic comparison input and exit')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        check(args.agent.resolve(strict=True), Path(work), args.export)
+        check(args.agent.resolve(strict=True), Path(work), args.export, args.example)

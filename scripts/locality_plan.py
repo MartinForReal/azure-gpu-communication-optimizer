@@ -1,0 +1,101 @@
+"""Build an advisory HCA filter for an already verified NDv5 trial."""
+
+import re
+
+
+_BDF = re.compile(r'[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]')
+_RAIL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+# Keep exact names short and exclude NCCL delimiters and shell metacharacters.
+_HCA = re.compile(r'[A-Za-z][A-Za-z0-9_.-]{0,14}')
+_MAX_RAILS = 8  # One rail per GPU/NIC pair on the verified NDv5 profile.
+
+
+def _unique_labels(values, pattern):
+    return (isinstance(values, list) and bool(values)
+            and all(isinstance(value, str) and pattern.fullmatch(value) for value in values)
+            and len(set(values)) == len(values))
+
+
+def _valid_grant_pcis(values, kind, devices):
+    return (_unique_labels(values, _BDF)
+            and all(pci in devices and devices[pci]['kind'] == kind for pci in values))
+
+
+def _inventory_groups(devices):
+    if not isinstance(devices, dict) or not devices:
+        return None
+    groups = {}
+    for pci, device in devices.items():
+        if not isinstance(pci, str) or not _BDF.fullmatch(pci) or not isinstance(device, dict):
+            return None
+        kind, group = device.get('kind'), device.get('localityGroup')
+        if kind not in ('gpu', 'ib') or not isinstance(group, str) or not group:
+            return None
+        groups.setdefault(group, {'gpu': [], 'ib': []})[kind].append(pci)
+    return groups
+
+
+def _withheld(reason):
+    return {'status': 'withheld', 'reason': reason}
+
+
+def trial_plan(workers, rails):
+    """Return filters in worker order, or one static withholding reason.
+
+    The caller must first verify complete, current NDv5 inventory against the
+    reference and trust the matching leaf evidence for every requested rail.
+    The grants attest to the workload's allocation, visible host adapter
+    names, and unset NCCL_IB_HCA. A filter limits NCCL's eligible ports; it
+    does not bind ranks to ports or establish effective transport.
+    """
+    if (not isinstance(workers, list) or not workers or not _unique_labels(rails, _RAIL)
+            or len(rails) > _MAX_RAILS):
+        return _withheld('invalid_request')
+    required_rails = set(rails)
+    plans = []
+    ranks = None
+    for worker in workers:
+        if not isinstance(worker, dict):
+            return _withheld('invalid_request')
+        report = worker.get('pciMap')
+        if (not isinstance(report, dict) or report.get('source') != 'guest+profile'
+                or report.get('profileMatched') is not True
+                or report.get('incompletePorts', False) is not False):
+            return _withheld('invalid_inventory')
+        devices = report.get('devices')
+        groups = _inventory_groups(devices)
+        if groups is None:
+            return _withheld('invalid_inventory')
+        grant = worker.get('grant')
+        if (not isinstance(grant, dict) or grant.get('hcaFilterUnset') is not True
+                or grant.get('hostNamesVerified') is not True
+                or not _valid_grant_pcis(grant.get('gpuPCI'), 'gpu', devices)
+                or not _valid_grant_pcis(grant.get('nicPCI'), 'ib', devices)):
+            return _withheld('invalid_grant')
+        if ranks is not None and ranks != len(grant['gpuPCI']):
+            return _withheld('rank_count_mismatch')
+        ranks = len(grant['gpuPCI'])
+        granted_nics = set(grant['nicPCI'])
+        names = {}
+        for gpu in grant['gpuPCI']:
+            group = groups[devices[gpu]['localityGroup']]
+            if len(group['gpu']) != 1 or len(group['ib']) != 1 or group['ib'][0] not in granted_nics:
+                return _withheld('unverified_local_path')
+            ports = devices[group['ib'][0]].get('ports')
+            if not isinstance(ports, list) or len(ports) != 1 or not isinstance(ports[0], dict):
+                return _withheld('unverified_local_path')
+            port = ports[0]
+            if (port.get('layer') != 'InfiniBand' or port.get('state') != '4: ACTIVE'
+                    or type(port.get('number')) is not int or port['number'] != 1):
+                return _withheld('unverified_local_path')
+            rail = port.get('rail')
+            if not isinstance(rail, str) or rail not in required_rails or rail in names:
+                return _withheld('rail_set_mismatch')
+            adapter = port.get('adapter')
+            if not isinstance(adapter, str) or not _HCA.fullmatch(adapter) or adapter in names.values():
+                return _withheld('unsafe_hca')
+            names[rail] = adapter
+        if names.keys() != required_rails:
+            return _withheld('rail_set_mismatch')
+        plans.append({'hcaFilter': '=' + ','.join(f'{names[rail]}:1' for rail in rails)})
+    return {'status': 'candidate', 'workers': plans}

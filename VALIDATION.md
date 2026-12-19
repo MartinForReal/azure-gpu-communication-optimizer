@@ -17,6 +17,10 @@ and cleanup. A separate offline NFD v0.20.1 worker (`-oneshot -no-publish`)
 read six generated labels and ignored an expired file. This did not test
 NFD master reconciliation, physical rails or production host mounts.
 
+Run the [multi-worker replay](docs/rail-comparison.md#offline-replay) for the
+cross-node join and grant filters. The [paired performance screen](docs/performance-replay.md)
+uses separate workload timings. Neither synthetic run qualifies real hardware.
+
 ## Scheduler validation
 
 Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.
