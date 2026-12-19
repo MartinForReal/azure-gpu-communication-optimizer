@@ -41,7 +41,7 @@ def fixture(root):
     (root / 'features.d').mkdir()
 
 
-def check(agent, root, export, example=False):
+def check(agent, root, export, example=False, aligned=False):
     fixture(root)
     features = root / 'features.d/agco'
     args = [agent, '--sku', SKU, '--sysfs', root / 'sys', '--gpu-proc', root / 'proc',
@@ -72,7 +72,7 @@ def check(agent, root, export, example=False):
     inventory.write_text(json.dumps(sample_layout | {'ports': swapped}))
     other_report = json.loads(subprocess.check_output([*args, '--pci-map']))
     inventory.write_text(json.dumps(sample_layout))
-    check_comparison(report, other_report, example)
+    check_comparison(report, report if aligned else other_report, example)
     if example:
         return
     nic = report['devices']['0104:00:00.0']
@@ -123,6 +123,9 @@ if __name__ == '__main__':
     parser.add_argument('agent', type=Path)
     parser.add_argument('--export', type=Path, help='save a synthetic feature file for an NFD worker test')
     parser.add_argument('--example', action='store_true', help='print a synthetic comparison input and exit')
+    parser.add_argument('--aligned', action='store_true', help='use matching PCI-to-rail layouts with --example')
     args = parser.parse_args()
+    if args.aligned and not args.example:
+        parser.error('--aligned requires --example')
     with tempfile.TemporaryDirectory() as work:
-        check(args.agent.resolve(strict=True), Path(work), args.export, args.example)
+        check(args.agent.resolve(strict=True), Path(work), args.export, args.example, args.aligned)

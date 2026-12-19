@@ -100,6 +100,36 @@ def _ib_ports(summary, virtual):
     return ports
 
 
+def rail_groups(text, adapters, tagged):
+    """Return the equivalence classes in requested order, not the numeric labels.
+
+    src/graph/topo.cc:1776-1825 logs both the graph ID and the plugin input.
+    Missing, contradictory or unsupported records are not distinct rails.
+    """
+    found = {}
+    for line in text.splitlines():
+        _, marker, details = line.partition('NCCL INFO ncclTopoPopulateNics : Filled ')
+        if not marker or details.split(' ', 1)[0] not in adapters:
+            continue
+        match = re.fullmatch(r'(\S+) in topo with pciPath=\S+ net=1 gin=\S+ rma=\S+ keep=\S+ coll=\S+ '
+                             r'rail=([0-9]{1,6}) \((-1|[0-9]{1,5})\) plane=65536 \(-1\)', details)
+        if not match:
+            return None
+        name, effective, supplied = match.groups()
+        value = int(effective)
+        if tagged:
+            if value != adapters.index(name) or int(supplied) != value:
+                return None
+        elif supplied != '-1' or not 65536 <= value < 131072:
+            return None
+        if found.setdefault(name, value) != value:
+            return None
+    if not adapters or len(found) != len(adapters):
+        return None
+    ids = [found[name] for name in adapters]
+    return tuple(ids.index(value) for value in ids)
+
+
 def connector_key(channel):
     return (channel['channel'], channel['connection'], channel['sender'], channel['receiver'])
 

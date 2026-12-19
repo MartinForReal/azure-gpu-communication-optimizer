@@ -41,7 +41,7 @@ def bind_grant_ids(worker):
 
 
 def nccl_runtime():
-    return dict(version='2.32.7', net='built-in-ib', crossNic=2,
+    return dict(version='2.32.7', net='built-in-ib', crossNic=2, crossNicUnset=True,
                 unmerged=True, singlePlaneVerified=True, loadedBuildVerified=True, xmlTagsAbsent=True)
 
 

@@ -18,6 +18,7 @@ class Mode(NamedTuple):
     arm: str | None
     filtered: bool
     tagged: bool = False
+    cross_nic: int | None = None
 
 
 MODES = {
@@ -26,6 +27,8 @@ MODES = {
     'prune-candidate': Mode('prune', 'candidate', True),
     'rail-control': Mode('rail', 'control', True),
     'rail-candidate': Mode('rail', 'candidate', True, tagged=True),
+    'cross-control': Mode('cross', 'control', True, cross_nic=2),
+    'cross-candidate': Mode('cross', 'candidate', True, cross_nic=0),
 }
 
 
@@ -108,4 +111,6 @@ def check_plan(plan, mode, identity, size, snapshot, start):
     policy = MODES[mode]
     ports = [f'{by_rail[i]}:{i}' if policy.tagged else by_rail[i] for i in range(size)]
     expected = '=' + ','.join(ports) if policy.filtered else None
-    require(plan['hcaFilter'] == expected and (policy.experiment != 'rail' or size >= 2), 'wrong_filter')
+    require(plan['hcaFilter'] == expected and (policy.experiment == 'prune' or size >= 2), 'wrong_filter')
+    if policy.cross_nic is not None:
+        require(type(plan['crossNic']) is int and plan['crossNic'] == policy.cross_nic, 'wrong_cross_nic')

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from typing import NamedTuple
 
-from nccl_channels import NCCL_VERSION, connector_key, parse_rank
+from nccl_channels import NCCL_VERSION, connector_key, parse_rank, rail_groups
 from nccl_results import parse_results
 from trial_input import read_input
 from trial_profile import MODES, PROFILE, Withheld, check_plan, counter_delta, require, timestamp, valid_id
@@ -20,11 +20,19 @@ class RankCapture(NamedTuple):
     record: dict
 
 
+class Endpoint(NamedTuple):
+    slot: int
+    rail: int | None
+    gdr: bool
+
+
 class Analysis(NamedTuple):
     report: dict
     workload: str
     communicator: str
     inputs: dict
+    edges: dict | None
+    groups: dict
 
 
 def roster(roots):
@@ -67,7 +75,7 @@ def evidence(path, record):
     return raw
 
 
-def read_rank(folder, record):
+def read_rank(folder, record, reasons):
     try:
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
         log = parse_rank(raw)
@@ -79,6 +87,18 @@ def read_rank(folder, record):
     require(loaded == expected, 'topology_load_mismatch')
     if record['plan'] is not None:
         require(log['filter'] == record['plan']['hcaFilter'], 'wrong_effective_filter')
+    policy = MODES[record['mode']]
+    log['groups'] = None
+    if policy.experiment in ('rail', 'cross'):
+        selected = sorted((n['rail'], n['port'].split(':')[0]) for n in record['plan']['nics'].values()
+                          if n['rail'] is not None)
+        log['groups'] = rail_groups(raw, [name for _, name in selected], policy.tagged)
+    if policy.cross_nic is not None:
+        # The ENV line reports the parameter, not necessarily the graph that won.
+        settings = re.findall(r'NCCL INFO NCCL_CROSS_NIC (.*)$', raw, re.MULTILINE)
+        require(settings == [f'set by environment to {policy.cross_nic}.'], 'wrong_effective_cross_nic')
+    if re.search(r'NCCL INFO Could not find a path for pattern [0-9]+, falling back to simple order', raw):
+        reasons.add('graph_fallback')
     return log
 
 
@@ -164,17 +184,20 @@ def transport(ranks, logs, inventories, mode, reasons):
             rail = port['railIndex']
             if mode != 'baseline' and ch['rail'] != (rail if MODES[mode].tagged else None):
                 reasons.add('rail_tag_mismatch')
-            edge[direction] = rail
+            edge[direction] = Endpoint(port['slot'], rail, ch['gdr'])
         paths[worker].append(dict(rank=rank, gpuSlot=gpus[log['gpu']],
                                   sendSlots=sorted(selected['send']), receiveSlots=sorted(selected['receive'])))
-    unresolved = not edges
+    complete = bool(edges) and len(inventories) == 2
+    unknown_rails = False
     for endpoints in edges.values():
         if set(endpoints) != {'send', 'receive'}:
             reasons.add('unpaired_channel')
-            unresolved = True
+            complete = False
         elif None in endpoints.values():
-            unresolved = True
-        elif endpoints['send'] != endpoints['receive']:
+            complete = False
+        elif any(end.rail is None for end in endpoints.values()):
+            unknown_rails = True
+        elif endpoints['send'].rail != endpoints['receive'].rail:
             counts['crossRail'] += 1
     if counts['crossRail']:
         reasons.add('different_rail_endpoints')
@@ -194,9 +217,9 @@ def transport(ranks, logs, inventories, mode, reasons):
                 elif not (port['send'] or port['receive']) and (port['txBytes'] or port['rxBytes']):
                     reasons.add('unexplained_port_activity')
         workers.append({'ports': rows, 'paths': paths[index]})
-    if unresolved:
+    if not complete or unknown_rails:
         counts['crossRail'] = None
-    return counts, workers
+    return counts, workers, edges if complete else None
 
 
 def analyze(roots):
@@ -212,7 +235,7 @@ def analyze(roots):
     require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
     reasons = set()
     logs, inventories, seen = {}, [], set()
-    targets, inputs = [], {}
+    targets, inputs, groups = [], {}, {}
     for i in range(len(roots)):
         local = [(folder, rec) for w, folder, rec in ranks.values() if w == i]
         leader, first = next((folder, rec) for folder, rec in local if rec['localRank'] == 0)
@@ -239,7 +262,7 @@ def analyze(roots):
             if type(record['exitCode']) is not int or record['exitCode'] != 0:
                 reasons.add('failed_process')
             rank = record['rank']
-            log = logs[rank] = read_rank(folder, record)
+            log = logs[rank] = read_rank(folder, record, reasons)
             process = result['processes'][rank]
             require(process.host == host and process.pid not in pids
                     and log['process'] == f'{host}:{process.pid}'
@@ -250,13 +273,24 @@ def analyze(roots):
             used.add(gpu)
             plan = record['plan']
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
-            selection = (plan['crossNic'], plan['nics'], plan['placement']) if plan else log['filter']
+            selection = log['filter']
+            if plan:
+                # Retain every input except the one deliberately varied in this pair.
+                fixed = plan['hcaFilter'] if MODES[mode].experiment == 'cross' else plan['crossNic']
+                selection = (fixed, plan['nics'], plan['placement'])
             inputs[rank] = (target['instance'], record['localRank'], record['sku'], gpu, identities,
                             record['setupSha256'], selection)
+        observed = {logs[rec['rank']]['groups'] for _, rec in local}
+        groups[target['instance']] = observed.pop() if len(observed) == 1 else None
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
     if not result['correct']:
         reasons.add('incorrect_result')
-    counts, workers = transport(ranks, logs, inventories, mode, reasons)
+    counts, workers, edges = transport(ranks, logs, inventories, mode, reasons)
+    for target, worker in zip(targets, workers, strict=True):
+        group = groups[target['instance']]
+        worker['railGroupCount'] = len(set(group)) if group else None
+        if group is None and MODES[mode].experiment == 'cross':
+            reasons.add('unknown_rail_groups')
     digest = base['xmlSha256']
     report = dict(
         kind='nccl_trial_capture', mode=mode, ranks=len(ranks), nccl=result['nccl'],
@@ -265,11 +299,25 @@ def analyze(roots):
         status='diagnostic_only' if reasons else 'observed', reasons=sorted(reasons),
         correct=result['correct'], rows=result['rows'], channels=counts, workers=workers,
     )
-    return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs)
+    return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs, edges, groups)
 
 
 def inspect(roots):
     return analyze(roots).report
+
+
+def connector_delta(a, b):
+    # A numeric rail tag alone is not a different port. Match the two actual
+    # connector endpoints by channel, connection, sender rank and receiver rank.
+    if a is None or b is None:
+        return None
+    common = a.keys() & b.keys()
+    ports = gdr = 0
+    for key in common:
+        ports += any(a[key][d].slot != b[key][d].slot for d in ('send', 'receive'))
+        gdr += any(a[key][d].gdr != b[key][d].gdr for d in ('send', 'receive'))
+    return dict(added=len(b) - len(common), removed=len(a) - len(common), common=len(common),
+                portChanges=ports, gdrChanges=gdr)
 
 
 def pair(control, candidate):
@@ -285,6 +333,10 @@ def pair(control, candidate):
         matched = (control_mode.arm, candidate_mode.arm) == ('control', 'candidate')
     require(matched and mode == candidate_mode.experiment and a['ranks'] == b['ranks'], 'unmatched_arms')
     require(before.inputs == after.inputs, 'unmatched_inputs')
+    grouping_changed = None
+    if None not in before.groups.values() and None not in after.groups.values():
+        grouping_changed = before.groups != after.groups
+        require(mode != 'cross' or not grouping_changed, 'unmatched_rail_groups')
 
     def rank_ports(run):
         return {path['rank']: path for worker in run['workers'] for path in worker['paths']}
@@ -301,5 +353,6 @@ def pair(control, candidate):
                              busBwChangePct=round(100 * (right['busBw'] / left['busBw'] - 1), 3)))
     return dict(kind='nccl_trial_pair', experiment=mode, rankPortsChanged=rank_ports(a) != rank_ports(b),
                 status='diagnostic_only' if reasons else 'observed', reasons=reasons, rows=rows,
+                railGroupingChanged=grouping_changed, connectorDelta=connector_delta(before.edges, after.edges),
                 control=a['channels'], candidate=b['channels'],
                 controlReasons=a['reasons'], candidateReasons=b['reasons'])

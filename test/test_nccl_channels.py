@@ -3,9 +3,9 @@
 import unittest
 
 try:
-    from nccl_channels import parse_rank
+    from nccl_channels import parse_rank, rail_groups
 except ModuleNotFoundError:  # unittest discovery from the repository root
-    from scripts.nccl_channels import parse_rank
+    from scripts.nccl_channels import parse_rank, rail_groups
 
 
 def sample_log(rank: int, world: int, gpu: str, hca_filter: str | None,
@@ -30,6 +30,28 @@ _GPU = '000c:00:00.0'
 _SEND = 'Channel 00/0 : 0[0] -> 2[0] [send] via NET/IB/0/GDRDMA'
 _SINGLETON = ('NET/IB : Made virtual device [0] name=mlx5_ib7 speed=400000 '
               'ndevs=1 rail=3 plane=-1')
+
+
+class GraphRailGroups(unittest.TestCase):
+    def test_compare_group_membership_not_numeric_order(self):
+        # Pinned graph/topo.cc:1822-1825. A graph can supply the same fallback
+        # ID for two devices even when their physical port GUIDs differ.
+        def record(name, assigned, supplied=-1):
+            return (f'node:51:52 [0] NCCL INFO ncclTopoPopulateNics : Filled {name} in topo '
+                    f'with pciPath=/private net=1 gin=(null) rma=(null) keep=1 coll=(null) '
+                    f'rail={assigned} ({supplied}) plane=65536 (-1)\n')
+
+        names = ['ib0', 'ib1', 'ib2']
+        raw = record('ib2', 65537) + record('ib1', 65536) + record('ib0', 65537)
+        self.assertEqual(rail_groups(raw, names, False), (0, 1, 0))
+        self.assertIsNone(rail_groups(raw + record('ib0', 65538), names, False))
+        self.assertIsNone(rail_groups(raw.replace('plane=65536', 'plane=3'), names, False))
+        self.assertIsNone(rail_groups(raw, names, True))
+        self.assertIsNone(rail_groups(raw, names + ['ib3'], False))
+        explicit = ''.join(record(name, i, i) for i, name in enumerate(names))
+        self.assertEqual(rail_groups(explicit, names, True), (0, 1, 2))
+        self.assertIsNone(rail_groups(explicit, names[::-1], True))
+        self.assertIsNone(rail_groups(explicit, names, False))
 
 
 class RankLogTest(unittest.TestCase):

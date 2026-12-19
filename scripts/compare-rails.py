@@ -11,7 +11,7 @@ import sys
 from locality_plan import attested_nccl_settings, trial_plan, valid_rails
 from nccl_channels import NCCL_VERSION
 from trial_input import read_input
-from trial_profile import PROFILE, Withheld, check_plan, counter_delta, reference_devices, timestamp, valid_id
+from trial_profile import MODES, PROFILE, Withheld, check_plan, counter_delta, reference_devices, timestamp, valid_id
 
 
 def interval(observation, expiry, now):
@@ -231,7 +231,7 @@ def placement_id(request):
     return fingerprint(scope)
 
 
-def worker_plan(request, result, target, arm, tag_rails):
+def worker_plan(request, result, target, mode):
     # Send just this target's grant to the benchmark. Keep peer records and
     # fabric inventory at the operator. A digest detects mixed input snapshots.
     settings = {attested_nccl_settings(w['grant']) for w in request['workers']}
@@ -240,7 +240,16 @@ def worker_plan(request, result, target, arm, tag_rails):
     version, cross_nic = settings.pop()
     if version != NCCL_VERSION:
         sys.exit('benchmark plan withheld')
-    mode = ('rail-' if tag_rails else 'prune-') + arm
+    policy = MODES[mode]
+    if policy.cross_nic is not None:
+        # Equal leaves by rail do not imply equally wired workers. Reserve this
+        # experiment for a symmetric layout and an untouched default policy.
+        workers = request['workers']
+        if (cross_nic != 2 or 'NCCL_CROSS_NIC' in os.environ
+                or any(w['grant']['nccl'].get('crossNicUnset') is not True for w in workers)
+                or len({w['pciMap']['railProfile'] for w in workers}) != 1):
+            sys.exit('cross-NIC plan withheld')
+        cross_nic = policy.cross_nic
     common = dict(schema=1, crossNic=cross_nic, mode=mode, expiresAt=result['expiresAt'],
                   cohort=fingerprint(request), placement=placement_id(request))
     # Do not distribute a partial plan if even an extra granted port on a peer
@@ -249,7 +258,8 @@ def worker_plan(request, result, target, arm, tag_rails):
     try:
         for worker, advice in zip(request['workers'], result['trial']['workers'], strict=True):
             local = local_grant(worker, request['requiredRails'])
-            plan = dict(common, **local, hcaFilter=arm_filter(advice, arm))
+            hca = advice['hcaFilter'] if policy.cross_nic is not None else arm_filter(advice, policy.arm)
+            plan = dict(common, **local, hcaFilter=hca)
             check_plan(plan, mode, plan['target'], len(plan['gpus']), worker['pciMap'], datetime.now(timezone.utc))
             plans[worker['instance']] = plan
     except (Withheld, KeyError, ValueError, TypeError, AttributeError, OverflowError):
@@ -285,6 +295,8 @@ if __name__ == '__main__':
                        help='limit a verified trial to GPU-local allocated HCAs')
     trial.add_argument('--suggest-rail-ids', action='store_true',
                        help='compare identical HCAs with and without explicit NCCL rail IDs')
+    trial.add_argument('--compare-cross-nic', action='store_true',
+                       help='plan 2 vs 0 on the same ports of aligned workers; requires --worker-plan')
     parser.add_argument('--require-reduction', action='store_true',
                         help='with --suggest-hcas, withhold unchanged active grant sets')
     output = parser.add_mutually_exclusive_group()
@@ -293,9 +305,13 @@ if __name__ == '__main__':
     output.add_argument('--worker-plan', action='append', choices=('control', 'candidate'),
                         help='emit a private short-lived plan for one benchmark worker')
     args = parser.parse_args()
+    if args.compare_cross_nic and not args.worker_plan:
+        parser.error('cross-NIC comparisons require a worker plan')
     selection = args.worker_filter or args.worker_plan
+    experiment = ('cross' if args.compare_cross_nic else 'rail' if args.suggest_rail_ids
+                  else 'prune' if args.suggest_hcas else None)
     if selection:
-        if len(selection) != 1 or not (args.suggest_hcas or args.suggest_rail_ids):
+        if len(selection) != 1 or not experiment:
             parser.error('select exactly one arm and trial mode')
         if args.worker_filter == ['control'] and not args.suggest_rail_ids:
             parser.error('HCA pruning uses the unmodified workload as control')
@@ -306,7 +322,7 @@ if __name__ == '__main__':
     try:
         request = read_input(sys.stdin.buffer)
         result = compare(request)
-        if args.suggest_hcas or args.suggest_rail_ids:
+        if experiment:
             result['trial'] = suggest(request, result, args)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         print('invalid comparison input', file=sys.stderr)
@@ -318,6 +334,6 @@ if __name__ == '__main__':
         if args.worker_filter:
             print(arm_filter(target[1], selection[0]))
         else:
-            print(json.dumps(worker_plan(request, result, target, selection[0], args.suggest_rail_ids)))
+            print(json.dumps(worker_plan(request, result, target, experiment + '-' + selection[0])))
     else:
         print(json.dumps(result))

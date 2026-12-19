@@ -73,16 +73,17 @@ def rank_evidence(gpus, rank, log, control=False):
     return log, table
 
 
-def stand_in(folder, rank, log, results, expected=None):
+def stand_in(folder, rank, log, results, expected=None, cross=None):
     # Real overlapping worker processes. Do not synthesize timestamps in good runs.
-    (folder / f'input-{rank}.json').write_text(json.dumps([expected, log, results]))
+    (folder / f'input-{rank}.json').write_text(json.dumps([expected, cross, log, results]))
     return executable(folder / 'all_reduce_perf', """import json, os, time
 from pathlib import Path
 rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
 world = int(os.environ['OMPI_COMM_WORLD_SIZE'])
 folder = Path(__file__).parent
-expected, log, results = json.loads((folder / f'input-{rank}.json').read_text())
+expected, cross, log, results = json.loads((folder / f'input-{rank}.json').read_text())
 assert os.getenv('NCCL_IB_HCA') == expected
+assert os.getenv('NCCL_CROSS_NIC') == cross
 barrier = Path(os.environ['FIXTURE_WORLD'])
 (barrier / f'ready-{rank}').touch()
 for _ in range(500):
@@ -112,6 +113,9 @@ def rehearse(root, bundle, env, mode):
     for worker in workers:
         worker['grant']['workload'] = bundle['workload'] = 'try-' + mode
     gpu = ['000c:00:00.0', '000b:00:00.0', '000b:00:00.0', '000c:00:00.0']
+    cross = {'cross-control': '2', 'cross-candidate': '0'}.get(mode)
+    if cross is not None:
+        gpu = gpu[:2] * 2
     outputs, jobs = [], []
     for index, worker in enumerate(workers):
         folder = root / mode / str(index)
@@ -121,7 +125,8 @@ def rehearse(root, bundle, env, mode):
         if baseline:
             source = ['baseline', '--sku', worker['pciMap']['sku']]
         else:
-            flag = '--suggest-rail-ids' if mode.startswith('rail-') else '--suggest-hcas'
+            flag = {'rail': '--suggest-rail-ids', 'prune': '--suggest-hcas',
+                    'cross': '--compare-cross-nic'}[mode.split('-')[0]]
             selection = call(PLANNER + [flag, '--worker-plan', arm], env | target(worker), data=bundle)
             plan = folder / 'plan.json'
             plan.write_text(selection.stdout)
@@ -139,7 +144,7 @@ if (root / 'completed').exists():
 print(json.dumps(snapshot))
 """)
         tags = mode == 'rail-candidate'
-        order = [7, 6] if not index else [6, 7]
+        order = [7, 6] if not index or cross is not None else [6, 7]
         names = [f'mlx5_ib{number}:1' + (f':{rail}' if tags else '') for rail, number in enumerate(order)]
         expected = None if baseline or mode == 'prune-control' else '=' + ','.join(names)
         for local in range(2):
@@ -148,6 +153,14 @@ print(json.dumps(snapshot))
             if mode == 'xml-control':
                 del job['NCCL_TOPO_FILE']
             opens = ['Loading topology file ' + job['NCCL_TOPO_FILE']] if 'NCCL_TOPO_FILE' in job else []
+            if mode.startswith(('rail-', 'cross-')):
+                for rail, name in enumerate(order):
+                    effective, supplied = (rail, rail) if tags else (65536 + rail, -1)
+                    opens.append(f'ncclTopoPopulateNics : Filled mlx5_ib{name} in topo with pciPath=/private '
+                                 'net=1 gin=(null) rma=(null) keep=1 coll=(null) '
+                                 f'rail={effective} ({supplied}) plane=65536 (-1)')
+            if cross is not None:
+                opens.append(f'NCCL_CROSS_NIC set by environment to {cross}.')
             log = sample_log(rank, 4, gpu[rank], expected, sorted(names), opens + [
                 f'Channel 00/0 : {rank}[0] -> {peer}[0] [send] via NET/IB/{net}/GDRDMA',
                 f'Channel 00/0 : {peer}[0] -> {rank}[0] [receive] via NET/IB/{net}/GDRDMA/flush=Always',
@@ -155,7 +168,7 @@ print(json.dumps(snapshot))
             if arm == 'control':
                 log = log.replace('commId 0xabc', 'commId 0xdef')
             log, results = rank_evidence(gpu, rank, log, arm == 'control')
-            bench = stand_in(folder, rank, log, results, expected)
+            bench = stand_in(folder, rank, log, results, expected, cross)
             job['FIXTURE_WORLD'] = str(root / mode)
             cmd = TRIAL + ['run', *source, '--agent', probe, '--binary', bench, '--output', outputs[index]]
             jobs.append((cmd, job))
@@ -237,9 +250,117 @@ def fixture_file(path, content):
         manifest.write_text(json.dumps(record))
 
 
+def check_cross_plans(agent, swapped, env):
+    # Same leaf on every rail does not imply the same PCI-to-rail wiring.
+    command = PYTHON + [ROOT / 'test/verify-reporting.py', agent, '--example', '--aligned']
+    aligned = json.loads(call(command, env).stdout)
+    launch = env | target(aligned['workers'][1])
+    planner = PLANNER + ['--compare-cross-nic', '--worker-plan']
+    for arm, expected in [('control', 2), ('candidate', 0)]:
+        plan = json.loads(call(planner + [arm], launch, data=aligned).stdout)
+        if (plan['mode'] != 'cross-' + arm or plan['crossNic'] != expected
+                or plan['hcaFilter'] != '=mlx5_ib7:1,mlx5_ib6:1'):
+            raise RuntimeError('cross-NIC trial must hold the exact untagged port set fixed')
+        if call(planner + [arm], launch, 1, swapped).stdout:
+            raise RuntimeError('a leaf match was substituted for an aligned layout')
+    reversed_input = aligned | {'workers': aligned['workers'][::-1]}
+    key = json.loads(call(planner + ['candidate'], launch, data=reversed_input).stdout)
+    if key['target'] != plan['target'] or key['hcaFilter'] != plan['hcaFilter'] or key['crossNic'] != 0:
+        raise RuntimeError('worker ordering changed the selected cross-NIC policy')
+    retired = deepcopy(aligned)
+    retired['workers'][1]['grant']['podUID'] = 'replacement'
+    if call(planner + ['candidate'], launch, 1, retired).stdout:
+        raise RuntimeError('retired Pod received a policy')
+    missing = deepcopy(aligned)
+    del missing['workers'][0]['grant']['nccl']['crossNicUnset']
+    call(planner + ['control'], launch, 1, missing)
+    for key, value in [('crossNicUnset', False), ('crossNicUnset', 1), ('crossNic', 0)]:
+        altered = deepcopy(aligned)
+        for worker in altered['workers']:
+            worker['grant']['nccl'][key] = value
+        call(planner + ['candidate'], launch, 1, altered)
+    call(planner + ['candidate'], launch | {'NCCL_CROSS_NIC': '2'}, 1, aligned)
+    call(PLANNER + ['--compare-cross-nic', '--worker-filter', 'candidate'], launch, 2, aligned)
+    call(PLANNER + ['--compare-cross-nic'], launch, 2, aligned)
+    return aligned
+
+
+def check_cross(root, aligned, env):
+    a = rehearse(root, aligned, env, 'cross-control')
+    b = rehearse(root, aligned, env, 'cross-candidate')
+    cmd = TRIAL + ['pair', '--control', *a, '--candidate', *b]
+    initial = json.loads(call(cmd, env).stdout)
+    if initial['railGroupingChanged'] is not False:
+        raise RuntimeError('unchanged implicit groups were not recognized')
+    if initial['experiment'] != 'cross' or initial['connectorDelta'] != {
+            'added': 0, 'removed': 0, 'common': 4, 'portChanges': 0, 'gdrChanges': 0}:
+        raise RuntimeError('missing controlled cross-NIC comparison')
+    # Do not mistake absent topology records for a clean grouping match.
+    path = a[0] / 'rank-0/nccl.log'
+    content = path.read_text()
+    fixture_file(path, content.replace('ncclTopoPopulateNics', 'unrelated', 1))
+    unknown = json.loads(call(TRIAL + ['inspect', *a], env, 1).stdout)
+    if unknown['workers'][0]['railGroupCount'] is not None or 'unknown_rail_groups' not in unknown['reasons']:
+        raise RuntimeError('missing graph rail metadata was given a value')
+    fixture_file(path, content)
+    # The fixture uses different workload IDs for each arm; preflight the
+    # actual target again without writing into the retained output directory.
+    worker = b[0].parent
+    job = env | rank_env(aligned['workers'][0], 0) | {'AGCO_TRIAL_WORKLOAD': 'try-cross-candidate'}
+    preflight = TRIAL + ['check', 'cross-candidate', '--plan', worker / 'plan.json', '--output', root / 'pre',
+                         '--agent', worker / 'agent', '--binary', worker / 'all_reduce_perf']
+    call(preflight, job)
+    for setting in ('NCCL_CROSS_NIC', 'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'):
+        call(preflight, job | {setting: '0'}, 1)
+        conf = root / '.nccl.conf'
+        conf.write_text(setting + '=0\n')
+        call(preflight, job, 1)
+        conf.unlink()
+    # The cross policy can only be isolated with identical effective rail groups.
+    previous = {p: p.read_text() for p in a[0].glob('rank-*/nccl.log')}
+    for p, raw in previous.items():
+        fixture_file(p, raw.replace('rail=65537 (-1)', 'rail=65536 (-1)'))
+    if 'unmatched_rail_groups' not in call(cmd, env, 1).stdout:
+        raise RuntimeError('cross-NIC comparison combined two changes')
+    for p, raw in previous.items():
+        fixture_file(p, raw)
+    trace = b[0] / 'rank-0/nccl.log'
+    original = trace.read_text()
+    setting = 'NCCL_CROSS_NIC set by environment to 0.'
+    for replacement in ('unrelated', 'NCCL_CROSS_NIC set by environment to 2.'):
+        fixture_file(trace, original.replace(setting, replacement))
+        if 'wrong_effective_cross_nic' not in call(cmd, env, 1).stdout:
+            raise RuntimeError('missing or conflicting NCCL cross-NIC evidence was ignored')
+    fixture_file(trace, original + 'worker-000:1000:123 [0] NCCL INFO Could not find a path '
+                 'for pattern 4, falling back to simple order\n')
+    refusal = json.loads(call(cmd, env, 1).stdout)
+    if 'graph_fallback' not in refusal['reasons'] or refusal['rows']:
+        raise RuntimeError('graph fallback passed as a controlled search')
+    fixture_file(trace, original)
+    fixture_file(trace, original.replace('NET/IB/1/', 'NET/IB/0/', 1))
+    moved = json.loads(call(cmd, env, 1).stdout)
+    if moved['connectorDelta']['portChanges'] != 1 or moved['rows']:
+        raise RuntimeError('wrong port change count on a nonlocal candidate')
+    fixture_file(trace, original.replace('NET/IB/1/', 'NET/IB/1(1)/', 1))
+    if json.loads(call(cmd, env, 1).stdout)['connectorDelta'] is not None:
+        raise RuntimeError('unresolved proxy was compared as a direct endpoint')
+    fixture_file(trace, original)
+    # Same rank-level port sets, but two directed edges moved to another channel.
+    for rank in (0, 2):
+        path = b[rank // 2] / f'rank-{rank}/nccl.log'
+        fixture_file(path, path.read_text().replace('Channel 00/', 'Channel 01/'))
+    changed = json.loads(call(cmd, env).stdout)
+    if changed['rankPortsChanged'] or changed['connectorDelta'] != {
+            'added': 2, 'removed': 2, 'common': 2, 'portChanges': 0, 'gdrChanges': 0}:
+        raise RuntimeError('per-channel changes were hidden by identical port sets')
+    print('PASS: cross-NIC 2 vs 0 on the same untagged local ports, directed channel changes')
+
+
 def check(agent, root, mpi):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
     bundle = json.loads(call(PYTHON + [ROOT / 'test/verify-reporting.py', agent, '--example'], env).stdout)
+    aligned = check_cross_plans(agent, bundle, env)
+    check_cross(root, aligned, env)
     check_launch(root, bundle, env, mpi)
     workers = rehearse(root, bundle, env, 'rail-candidate')
     check_inspection(root, workers, env)
@@ -459,8 +580,19 @@ def check_pairs(root, workers, bundle, env):
     pair = TRIAL + ['pair', '--control', *control[::-1], '--candidate', *workers]
     comparison = json.loads(call(pair, env).stdout)
     if (comparison['experiment'] != 'rail' or comparison['rankPortsChanged']
+            or comparison['connectorDelta']['portChanges'] or comparison['connectorDelta']['added']
             or comparison['rows'][0]['timeChangePct'] != 0 or comparison['rows'][-1]['busBwChangePct'] != 0):
         raise RuntimeError('unchanged rank-local paths presented as a gain')
+    if comparison['railGroupingChanged'] is not False:
+        raise RuntimeError('distinct group relabeling shown as a grouping change')
+    sources = {p: p.read_text() for p in control[0].glob('rank-*/nccl.log')}
+    for path, content in sources.items():
+        fixture_file(path, content.replace('rail=65537 (-1)', 'rail=65536 (-1)'))
+    grouped = json.loads(call(pair, env).stdout)
+    if grouped['railGroupingChanged'] is not True or grouped['rankPortsChanged']:
+        raise RuntimeError('changing effective groups was confused with a connector change')
+    for path, content in sources.items():
+        fixture_file(path, content)
     call(TRIAL + ['pair', '--control', *workers, '--candidate', *control], env, 1)
     if 'reused_attempt' not in call(TRIAL + ['pair', '--control', *workers, '--candidate', *workers], env, 1).stdout:
         raise RuntimeError('repeated attempt was not diagnosed')
@@ -526,7 +658,8 @@ def check_pairs(root, workers, bundle, env):
                      .replace('131.07', '65.54', 1).replace('196.61', '98.30', 1))
     diagnostic = json.loads(call(unfiltered, env, 1).stdout)
     if (diagnostic['status'] != 'diagnostic_only' or diagnostic['controlReasons'] != ['non_gdr_channel']
-            or diagnostic['rows'][0]['timeChangePct'] != -50 or diagnostic['candidateReasons']):
+            or diagnostic['rows'][0]['timeChangePct'] != -50 or diagnostic['candidateReasons']
+            or diagnostic['connectorDelta']['gdrChanges'] != 1):
         raise RuntimeError('known GDR change was lost or presented as a clean comparison')
     for name in ('before.json', 'after.json'):
         path = right[0] / 'rank-0' / name

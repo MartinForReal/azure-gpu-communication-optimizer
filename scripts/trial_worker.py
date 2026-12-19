@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 
 from trial_input import MAX_INPUT_BYTES, read_input
-from trial_profile import PROFILE, check_plan, reference_devices, require, timestamp, valid_id
+from trial_profile import MODES, PROFILE, check_plan, reference_devices, require, timestamp, valid_id
 
 
 ARGS = '-b 16M -e 1G -f 4 -g 1 -t 1 -w 5 -n 20 -c 1 -d float -o sum'.split()
@@ -65,7 +65,11 @@ def environment(folder, plan):
     env = os.environ.copy()
     debug = {'NCCL_DEBUG': 'INFO', 'NCCL_DEBUG_SUBSYS': 'INIT,NET,GRAPH,ENV',
              'NCCL_DEBUG_FILE': str(folder / 'nccl.log')}
-    restricted = set(debug) | {'NCCL_TOPO_FILE'}
+    # Imported graphs bypass search. Dump paths can collide across ranks or
+    # trigger a second XML load. Collect dumps in a separate diagnostic run.
+    external = {'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'}
+    require(external.isdisjoint(env), 'graph_override')
+    restricted = set(debug) | external | {'NCCL_TOPO_FILE'}
     if plan is not None:
         restricted.update(('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE', 'NCCL_NET'))
     config_files = []
@@ -82,6 +86,12 @@ def environment(folder, plan):
     require(all(key not in env or env[key] == value for key, value in debug.items())
             and 'NCCL_DEBUG_FILE' not in env, 'debug_override')
     if plan is not None:
+        # Only the dedicated cross-NIC experiment supplies this setting. Both
+        # arms must start from an unset worker policy, even for the default 2.
+        cross = MODES[plan['mode']].cross_nic
+        if cross is not None:
+            require('NCCL_CROSS_NIC' not in env, 'transport_override')
+            env['NCCL_CROSS_NIC'] = str(cross)
         require(type(plan['crossNic']) is int and plan['crossNic'] in (0, 2)
                 and env.get('NCCL_CROSS_NIC', '2') == str(plan['crossNic'])
                 and 'NCCL_IB_HCA' not in env and env.get('NCCL_IB_DISABLE', '0') == '0'
