@@ -32,6 +32,60 @@ that it cannot count as NCCL evidence. The rehearsal checks concurrent rank
 lifetimes, process identity, both endpoint ordinals and file digests. It does
 **not** load CUDA or NCCL. Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
 
+### Native NCCL path model
+
+**A local path can change even when vNUMA stays the same. Relabeling distinct
+rails alone need not change a ring.** This optional CPU regression uses pinned
+[NCCL 2.32.7-1 source](https://github.com/NVIDIA/nccl/tree/351f33fd087e0c4d0cfb99f1c61dc13da7996c28).
+It is separate from the simulated log tests in CI. It does not measure speed.
+
+```text
+Same endpoints, same two CPU groups       Nearest NET choices per GPU
+NDv5 reference  GPU -- bridge -- IB       1 PIX     direct eligible
+Flat control    GPU -- CPU ---- 4 IB      4 PHB     direct ineligible
+```
+
+The [fixture](test/verify-nccl-model.py) attaches synthetic GPU and network
+records to a copy of the reference XML. The flat control removes only the
+intermediate bridges. It is a counterexample, not a claim about all Azure
+guests. All eight reference pairs were unique, including when two NIC device
+numbers were swapped. With the NIC capability off on one slot, seven kept
+their unique PIX path. These are [NCCL path and GDR decisions](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/paths.cc#L734-L877),
+not proof that a VM supports GPUDirect RDMA.
+
+The [host harness](test/nccl-model.cc) assumes working GPU peer access. The
+ring case adds synthetic NVSwitch links and calls NCCL's [local ring search](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1245-L1468)
+for one host of a multi-host job. With eight distinct effective rail IDs on
+one plane, assigning a different permutation of distinct IDs changed **none**
+of the eight local rank/NET sequences under either policy. For this fixture,
+`NCCL_CROSS_NIC=2` chose different start and end NICs on 8/8 local channels;
+`0` did so on 0/8. As a sensitivity check, assigning all eight ports one
+synthetic rail ID instead changed the strict search to 8/8 different endpoint
+NICs: the constraint is rail equality, not NIC equality. This is **not** a
+recommended assignment or a claim about a real fabric. None of these ratios
+are inter-host crossing counts: the
+[connect stage](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/connect.cc)
+can exchange rings. The test does not run that stage, device discovery, real
+peer checks, transport setup or any collective. Compare [both ends on real
+workers](docs/nccl-trial.md#did-nccl-actually-change-the-path) before tuning.
+
+From this checkout on Linux, supply a trusted, clean NVIDIA/NCCL checkout,
+CUDA 12.8 headers (including CRT, CCCL and NVML), GNU Make, G++ with C++17
+and Python 3.10+. Check the source pin yourself before running the build:
+
+```sh
+set -eu
+test "$(git -C "$NCCL_ROOT" rev-parse HEAD)" = 351f33fd087e0c4d0cfb99f1c61dc13da7996c28
+test -z "$(git -C "$NCCL_ROOT" status --porcelain)"
+sh test/run-nccl-model.sh "$NCCL_ROOT" "$CUDA_HOME/include"
+```
+
+The [optional builder](test/run-nccl-model.sh) compiles selected host-side
+translation units in a temporary directory. It does not fetch a dependency,
+link a GPU runtime or load your NCCL configuration. Use only the synthetic
+input generator. Do not feed it guest captures or reuse its mock NVML table in
+a worker. The hardware kit does not depend on this test.
+
 ## Scheduler validation
 
 Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.

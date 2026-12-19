@@ -44,7 +44,10 @@ its final lines. Exercise a nonlocal send with a local receive, a reset counter
 and a job that exits cleanly but reports wrong values. Swap only the result
 file, then change just a remote GPU ordinal in a coherent fixture: neither can
 qualify. Rehearse both matching inputs and a changed generation. A complete diagnostic is
-not a clean pair. Never put worker captures or real identifiers in fixtures.
+not a clean pair. For cross-NIC work, keep aligned and swapped layouts as
+separate controls. Check a channel permutation that preserves the rank's port
+set. Changes to the graph model or NCCL pin also need the [native CPU check](../VALIDATION.md#native-nccl-path-model).
+Never put worker captures or real identifiers in fixtures.
 
 ### Check the agent and examples separately
 

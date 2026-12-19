@@ -100,7 +100,9 @@ For a read-only comparison, use [the diagnostics guide](docs/diagnostics.md).
 For multiple NDv5 workers, [compare required rails and plan a GPU-local NIC trial](docs/rail-comparison.md),
 [run an opt-in benchmark](docs/nccl-trial.md), then
 [measure time to a correct result](docs/performance-replay.md). Start without a
-switch map. Only the explicit benchmark launch runs a collective.
+switch map. Only the explicit benchmark launch runs a GPU collective.
+[Model the path on a CPU](VALIDATION.md#native-nccl-path-model) to see why
+changing rail numbers alone can leave every local ring unchanged.
 
 ## Install on a dedicated validation pool
 

@@ -90,9 +90,13 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   selects one value by workload attempt, machine incarnation and worker Pod
   UID after validating the full group. The operator retains launch authority.
 - [Benchmark kit](docs/nccl-trial.md) for an operator-managed NDv5 allocation:
-  compare no XML vs reference XML, HCA pruning or explicit rail identity, one
-  change per pair. `check` must not launch. Only `run` starts a fixed checked
-  AllReduce in the worker. An optional private, expiring `--worker-plan` binds
+  compare no XML vs reference XML, HCA pruning, explicit rail identity or
+  cross-NIC policy, one change per pair. Cross-NIC is a separate opt-in
+  `2` vs `0` experiment on two aligned workers with no existing override and
+  identical untagged HCA sets within each worker. Verify the effective policy
+  on every rank; distinguish rail grouping from directed connector changes.
+  `check` must not launch. Only `run` starts a fixed checked AllReduce in the
+  worker. An optional private, expiring `--worker-plan` binds
   the workload, machine and Pod to a local grant. Preserve existing overrides.
   Keep raw captures private. Offline inspection must join every rank, the
   correct result, the loaded topology, both connector directions and traffic

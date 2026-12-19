@@ -34,6 +34,8 @@ python3 -B test/verify-trial.py bin/agent --mpi
 The rehearsal uses synthetic PCI data, logs and results. `--mpi` also runs a
 real two-process **CPU** Allreduce on localhost. A CPU result must fail NCCL
 inspection. Neither command needs a cluster, GPU, RDMA device or live inventory.
+For source-level decisions rather than synthetic log handling, see the
+[optional native CPU model](../VALIDATION.md#native-nccl-path-model).
 
 ## Prepare an existing worker pool
 
@@ -58,7 +60,10 @@ inspection. Neither command needs a cluster, GPU, RDMA device or live inventory.
 - Use one MPI process per GPU. On each worker all ranks must see the **same**
   ordered list of granted GPUs. Match the hostfile slots, actual grants and
   local rank count. Keep CPU affinity, network settings and load fixed. Do not
-  set `NCCL_TESTS_*`, a debug file or conflicting debug settings. The wrapper
+  set `NCCL_TESTS_*`, a debug file or conflicting debug settings. This wrapper
+  also rejects `NCCL_GRAPH_FILE`, `NCCL_GRAPH_DUMP_FILE` and `NCCL_TOPO_DUMP_FILE`
+  in the environment or NCCL configuration. Imported graphs can skip search;
+  collect dumps separately to avoid overwrites or a second XML load. The wrapper
   sets `NCCL_DEBUG=INFO` and `NCCL_DEBUG_SUBSYS=INIT,NET,GRAPH,ENV` for the child.
 
 ### Keep identity and captures private
@@ -132,25 +137,38 @@ the pinned reference XML, using [one delivery method](aks-infiniband-pilot.md).
 Keep both HCA settings identical. Verify the actual paths that NCCL opened.
 An A/B difference here measures topology configuration, not injection overhead.
 
-## 2. Change only the adapter set or the rail IDs
+## 2. Test one network change
 
 Skip this step without trusted rail and leaf evidence. Start with the same
 reference XML in both arms. Prepare a fresh [two-worker input](rail-comparison.md#input-contract)
 for **each** attempt. Include [current grants and peer Pod UIDs](rail-comparison.md#select-a-worker-by-identity)
 and [native NCCL attestations](rail-comparison.md#compare-rail-identity-without-changing-ports)
-for both modes. The launcher accepts only 2.32.7. Inspect the normal JSON report
-first. Require `match` and a candidate. Never edit a plan to make it pass.
+for every mode. The launcher accepts only 2.32.7. Inspect the normal JSON report
+first. Require `match` on all required leaves. Then require a valid plan for
+every worker in the arm. Never edit a plan to make it pass.
 
 ```text
 Question             Planner flag         A                    B
 Exclude extra HCAs?  --suggest-hcas       prune-control        prune-candidate
 Name common rails?   --suggest-rail-ids   rail-control         rail-candidate
+Restrict crossing?   --compare-cross-nic  cross-control        cross-candidate
 ```
+
+**Choose the test that can change a decision.** If every granted port is already
+local, skip pruning. If the control already gives each NIC a separate rail,
+assigning new numbers may make no difference. For symmetric wiring, try the
+[cross-NIC comparison](rail-comparison.md#compare-cross-nic-policy) separately.
+It holds the exact untagged port set fixed and changes the search policy from
+`2` to `0`. It requires `grant.nccl.crossNic=2`, `grant.nccl.crossNicUnset=true`
+on both workers and the same verified PCI-to-rail layout. Do not set the
+variable yourself. The wrapper sets it only for the child in those two modes.
 
 On the **operator** side select one plan per live target, using independent
 identity values and the same immutable cohort input. Every granted port on **both** workers
 must be active, including extra grants. This example selects the
-rail candidate. Use `control` for A. Keep the output in a fresh private directory.
+rail candidate. Use `control` for A. For the crossing test, substitute
+`--compare-cross-nic` and use `cross-control` or `cross-candidate` in `arm`.
+Keep the output in a fresh private directory.
 
 ```bash
 umask 077
@@ -224,6 +242,22 @@ bus bandwidth at each size. Negative time change is faster. `rankPortsChanged`
 compares observed local port sets per direction, not physical routes. A known
 bad path in A can still show diagnostic deltas with exit 1. Incorrect results,
 missing evidence or a problematic B do not produce a clean pair.
+
+### Did NCCL actually change the path?
+
+- `workers[].railGroupCount` counts local NCCL groups for the tested ports,
+  not physical switches. `railGroupingChanged` compares which ports NCCL groups
+  together, not the ID numbers. These fields are `null` for missing or
+  conflicting graph evidence, baseline or pruning runs. The cross-NIC comparison
+  also requires a matching policy log per rank and unchanged groups across arms.
+- `connectorDelta` matches directed edges by channel, connection, sender and
+  receiver. `added`/`removed` include channel renumbering. Of the `common` edges,
+  `portChanges` and `gdrChanges` count changes at either endpoint. A port can
+  change on a channel without changing the set of ports used by the rank.
+  `null` means no comparable complete direct IB edges, not zero changes.
+- When only the names changed and the connectors stayed identical, stop the
+  tag experiment. A change in connector setup is a reason to measure, not proof
+  that the workload transferred more data or completed sooner.
 
 **Do not select a default from one pair.** Repeat randomized blocks at equal load.
 Test placement across equivalent node pairs separately, holding local pairing

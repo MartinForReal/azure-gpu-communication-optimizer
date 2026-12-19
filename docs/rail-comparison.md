@@ -12,7 +12,8 @@ reference pair   allocated port        rail ID   operator evidence
 ```
 
 **Try it:** [offline example](#offline-replay) | [real inputs](#input-contract) |
-[rail identity trial](#compare-rail-identity-without-changing-ports) |
+[rail identity](#compare-rail-identity-without-changing-ports) |
+[cross-NIC policy](#compare-cross-nic-policy) |
 [run and inspect the benchmark](nccl-trial.md) |
 [performance screen](performance-replay.md). These are source tools, not
 services or features of an installed release.
@@ -211,6 +212,48 @@ The CLI checks these declarations; it cannot inspect a remote process.
    experiments. Undo both trial values after the run. Report end-to-end timing
    with the [paired screen](performance-replay.md); a parsed tag is not a gain.
 
+## Compare cross-NIC policy
+
+**Giving every port a different number does not necessarily change the graph.**
+NCCL can [generate a local rail per distinct device key](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/topo.cc#L413-L463).
+The native IB key uses the system image GUID, not AGCO's GID-derived port ID.
+[Local selection](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/topo.cc#L2304-L2385)
+groups equal rail IDs by first occurrence. Renumbering already-distinct groups
+need not change this. It does not give NCCL an inter-worker switch map.
+Inspect [the graph input](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/topo.cc#L1818-L1827)
+separately from connector setup: a shared group becoming two distinct groups
+can affect the search, while swapping two unique numbers may not.
+
+```text
+One local segment of a ring, not a measured link between hosts
+Policy 2   NET A -> GPU ... GPU -> NET B   crossing can be selected
+Policy 0   NET A -> GPU ... GPU -> NET A   if every rail has one NET
+```
+
+[Search starts with a non-crossing preference](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1260-L1268).
+The default `2` can [retry eligible graphs with crossing](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1407-L1415).
+`0` [requires equal local start and return rails](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L670-L690).
+Neither setting guarantees an end-to-end route. Restricting search can cost
+bandwidth. See the [native CPU model and limitations](../VALIDATION.md#native-nccl-path-model).
+
+Try this **only on two matching workers** with at least two rails and identical
+validated `railProfile` values across the entire NDv5 inventory. A leaf match
+alone is insufficient. Use the same runtime checks as the rail-ID trial plus
+`grant.nccl.crossNicUnset=true` after confirming the policy is unset in every
+worker and configuration file. The effective starting value must be `2`.
+
+```sh
+python3 -B test/verify-reporting.py bin/agent --example --aligned |
+  AGCO_TRIAL_WORKLOAD=job-a AGCO_TRIAL_INSTANCE=worker-2 AGCO_TRIAL_POD_UID=pod-worker-2 \
+  python3 -B scripts/compare-rails.py --compare-cross-nic --worker-plan candidate
+```
+
+The synthetic candidate has `crossNic: 0`; `control` has `crossNic: 2` and
+both use `=mlx5_ib7:1,mlx5_ib6:1`. Without `--aligned`, the example swaps two
+rails and the planner withholds the file. The command only emits a private
+worker plan. Follow [the trial runbook](nccl-trial.md#2-test-one-network-change)
+to launch it and check the effective settings and directed connectors.
+
 ## Select a worker by identity
 
 [Open MPI ranking](https://docs.open-mpi.org/en/v5.0.10/man-openmpi/man1/mpirun.1.html#mapping-ranking-and-binding-oh-my)
@@ -259,7 +302,7 @@ For a real trial, run the selector **on the trusted operator side**:
    interface and input schema stay unchanged.
 
 To carry the selection into a controlled two-worker benchmark, see
-[short-lived worker plans](nccl-trial.md#2-change-only-the-adapter-set-or-the-rail-ids).
+[short-lived worker plans](nccl-trial.md#2-test-one-network-change).
 `--worker-plan` and `--worker-filter` are separate, mutually exclusive outputs.
 The plan is private JSON, not an environment string. It requires the benchmark's
 narrower build pin and runtime attestations even for pruning. All earlier
