@@ -1,4 +1,4 @@
-"""Rehearse the benchmark CLI on Linux using synthetic devices and ranks only."""
+"""Rehearse with synthetic inputs. Optionally test native startup with GPUs hidden."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -18,6 +17,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
+    from scripts.nccl_results import check_startup_failure
     from test_nccl_channels import filled_record, sample_log
     from test_nccl_results import sample_output
 finally:
@@ -211,15 +211,18 @@ LOCAL_MPI = ['mpirun', '--host', 'localhost:2', '-np', '2', '--bind-to', 'none',
              '--map-by', 'ppr:2:node:oversubscribe', '--timeout', '30']
 
 
+def baseline_args(root, worker, output, binary):
+    return ['baseline', '--sku', worker['pciMap']['sku'], '--output', output,
+            '--agent', root / 'agent', '--binary', binary]
+
+
 def check_native(root, worker, env, binary):
     """Run the real MPI test through the worker with CUDA devices hidden."""
     launch = env | target(worker) | {'CUDA_VISIBLE_DEVICES': '-1'}
     if 'LD_LIBRARY_PATH' in os.environ:
         launch['LD_LIBRARY_PATH'] = os.environ['LD_LIBRARY_PATH']
     output = root / 'native'
-    command = LOCAL_MPI + ['-x', 'CUDA_VISIBLE_DEVICES', *TRIAL, 'run', 'baseline',
-                           '--sku', worker['pciMap']['sku'], '--output', output,
-                           '--agent', root / 'agent', '--binary', binary]
+    command = LOCAL_MPI + ['-x', 'CUDA_VISIBLE_DEVICES', *TRIAL, 'run', *baseline_args(root, worker, output, binary)]
     result = subprocess.run(command, env=launch, capture_output=True, timeout=45)
     if result.returncode != 1:
         raise RuntimeError('expected the two worker wrappers to reject missing CUDA devices')
@@ -228,21 +231,13 @@ def check_native(root, worker, env, binary):
         record = json.loads((folder / 'record.json').read_text())
         stdout = (folder / 'stdout.txt').read_text()
         stderr = (folder / 'stderr.txt').read_text()
-        if not record['exitCode'] or not (
-                "Test CUDA failure util.cu:781 'CUDA driver version is insufficient for CUDA runtime version'" in stdout
-                or "Test CUDA failure util.cu:781 'no CUDA-capable device is detected'" in stdout
-                or 'Invalid number of GPUs:' in stderr and 'only 0 were found.' in stderr):
-            raise RuntimeError('benchmark did not stop at the expected CUDA enumeration boundary')
-        if rank == 0:
-            banner = re.match(r'# nccl-tests version 2\.22\.0 \(([a-f0-9]{7,40})\) nccl-headers=23207 '
-                              r'nccl-library=23207\n# Collective test starting: all_reduce_perf\n', stdout)
-            if not banner or not '826b3e67e00e479cba37196806a5e310bf1adb20'.startswith(banner[1]):
-                raise RuntimeError('wrong test source, NCCL header, library or executable name')
-        elif '# nccl-tests version' in stdout:
-            raise RuntimeError('both ranks printed the banner; check MPI=1')
+        try:
+            check_startup_failure(rank, stdout, stderr, record['exitCode'])
+        except ValueError:
+            raise RuntimeError('unexpected startup: check MPI=1, pinned versions and CUDA visibility') from None
     result = call(TRIAL + ['inspect', output], env, 1)
-    if json.loads(result.stdout)['status'] != 'incomplete':
-        raise RuntimeError('incomplete CUDA launch counted as GPU evidence')
+    if json.loads(result.stdout) != {'status': 'incomplete', 'reasons': ['invalid_results']}:
+        raise RuntimeError('expected an incomplete benchmark, not a different inspection outcome')
     print('PASS: native MPI startup, tests 2.22.0, NCCL headers/library 23207; no GPU result')
 
 
@@ -267,8 +262,7 @@ int main(int argc, char **argv) {
     subprocess.run(['mpicc', '-o', binary, source], check=True, timeout=30)
     command = LOCAL_MPI + TRIAL
     output = root / 'mpi'
-    options = ['baseline', '--sku', worker['pciMap']['sku'], '--output', output,
-               '--agent', root / 'agent', '--binary', binary]
+    options = baseline_args(root, worker, output, binary)
     for action in ('check', 'run'):
         subprocess.run(command + [action, *options], env=env | target(worker), check=True, timeout=40)
     for i in range(2):

@@ -7,6 +7,7 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 src=$(realpath -e -- "$1")
 out=$2
 [ ! -e "$out" ] && [ ! -L "$out" ] || fail 'Use a new output directory.'
+case "$(realpath -m -- "$out")/" in "$src"/*) fail 'Keep output outside the checkout.' ;; esac
 : "${CUDA_HOME:?Set CUDA_HOME}" "${NCCL_HOME:?Set NCCL_HOME}" "${MPI_HOME:?Set MPI_HOME}"
 MPI_INCLUDE=${MPI_INCLUDE:-$MPI_HOME/include}
 # Upstream Make expands these values in compiler command lines.
@@ -22,7 +23,8 @@ grep -Eq '^#define NCCL_VERSION_CODE +23207$' "$NCCL_HOME/include/nccl.h" || fai
 pin=826b3e67e00e479cba37196806a5e310bf1adb20
 [ "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ] || fail 'Use the checkout root.'
 [ "$(git -C "$src" rev-parse HEAD)" = "$pin" ] || fail 'Wrong nccl-tests revision.'
-changes=$(git -C "$src" status --porcelain --ignored)
+# The operator's status.showUntrackedFiles must not hide local headers.
+changes=$(git -C "$src" status --porcelain --ignored --untracked-files=all)
 [ -z "$changes" ] || fail 'Use a fresh nccl-tests checkout without old build products.'
 
 work=$(mktemp -d /tmp/agco-bench.XXXXXXXX)
@@ -35,9 +37,10 @@ exe=$work/all_reduce_perf
 stamp=$(sed -n 's/^#define NCCL_TESTS_GIT_VERSION "\([0-9a-f]*\)"$/\1/p' "$work/obj/include/nccl_tests_git_version.h")
 case "$pin" in "$stamp"*) [ "${#stamp}" -ge 7 ] || fail 'Missing git stamp.' ;; *) fail 'Wrong git stamp.' ;; esac
 readelf -d "$exe" > "$work/needed"
-for lib in libmpi.so libnccl.so.2 libcudart.so; do
-    grep -Fq "[$lib" "$work/needed" || fail "Missing dynamic dependency: $lib"
+for lib in libmpi libcudart; do
+    grep -E "\(NEEDED\).*\[$lib\.so(\.[0-9]+)*\]$" "$work/needed" >/dev/null || fail "Missing dependency: $lib"
 done
+grep -Fq '[libnccl.so.2]' "$work/needed" || fail 'Missing dependency: libnccl.so.2'
 "$CUDA_HOME/bin/cuobjdump" --list-elf "$exe" > "$work/arch"
 grep -Fq '.sm_90.cubin' "$work/arch" || fail 'Missing Hopper device code.'
 mkdir -m 700 -- "$out"

@@ -110,19 +110,45 @@ def _footer(lines, ranks):
     return ok and not failures
 
 
-def parse_results(text: str) -> dict:
-    """Parse unstripped stdout. A completed failure is a result, not a parse error."""
-    lines = _lines(text)
+def _preamble(lines):
     version = _VERSION.fullmatch(next(lines, ''))
     _require(version and _REVISION.startswith(version[1]))
     # NCCL 2.9+ uses major * 10000 + minor * 100 + patch.
     code = int(version[3])
     _require(int(version[2]) >= 20900 and code >= 20900)
-    nccl = f'{code // 10000}.{code // 100 % 100}.{code % 100}'
     _expect(lines, '# Collective test starting: all_reduce_perf',
             '# nThread 1 nGpus 1 minBytes 16777216 maxBytes 1073741824 step: 4(factor) '
             'warmup iters: 5 iters: 20 agg iters: 1 validation: 1 graph: 0 unalign: 0',
             '#', '# Using devices')
+    return int(version[2]), code
+
+
+def check_startup_failure(rank, stdout, stderr, exit_code):
+    """Validate the pinned two-rank negative control. Never a benchmark result."""
+    _require(type(rank) is int and rank in (0, 1) and type(exit_code) is int and exit_code in (2, 5))
+    lines = _lines(stdout)
+    if rank == 0:
+        _require(_preamble(lines) == (23207, 23207))
+    # nccl-tests src/common.h:91-111 and src/util.cu:781-790.
+    if exit_code == 2:  # testCudaError at cudaGetDeviceCount
+        failure = re.fullmatch(r"([\w.-]+): Test CUDA failure (?:\S*[/\\])?util\.cu:781 "
+                               r"'(?:CUDA driver version is insufficient for CUDA runtime version|"
+                               r"no CUDA-capable device is detected)'", next(lines, ''))
+        _require(failure and not stderr)
+    else:  # testNotImplemented: driver present but no visible device
+        _require(stderr == f'Invalid number of GPUs: {rank + 1} requested but only 0 were found.\n'
+                           'Please check the number of processes and GPUs per process.\n')
+    trace = _FAILURE.fullmatch(next(lines, ''))
+    _require(trace and next(lines, None) is None)
+    if exit_code == 2:
+        _require(trace[1].split()[0] == failure[1])
+
+
+def parse_results(text: str) -> dict:
+    """Parse unstripped stdout. A completed failure is a result, not a parse error."""
+    lines = _lines(text)
+    _, code = _preamble(lines)
+    nccl = f'{code // 10000}.{code // 100 % 100}.{code % 100}'
     gpus, processes = _devices(lines)
     _expect(lines, '# out-of-place in-place',
             '# size count type redop root time algbw busbw #wrong time algbw busbw #wrong',

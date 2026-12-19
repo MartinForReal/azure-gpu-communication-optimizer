@@ -58,7 +58,8 @@ sh scripts/build-trial-benchmark.sh "$NCCL_TESTS_ROOT" "$PWD/bin/benchmark"
 (cd bin/benchmark && sha256sum -c SHA256SUMS)
 ```
 
-Use a fresh output directory outside the source checkout of nccl-tests.
+Use a new output directory outside the source checkout of nccl-tests.
+The builder refuses existing output, untracked files and ignored build products.
 Copy `all_reduce_perf`, `LICENSE.txt` and `SHA256SUMS` together. The executable
 is dynamically linked: supply compatible CUDA, Open MPI and NCCL shared libraries
 in the worker image. Verify checksums there. Keep the command name
@@ -75,8 +76,9 @@ python3 -B test/verify-trial.py bin/agent --benchmark "$PWD/bin/benchmark/all_re
 This separate test launches two local processes through the wrapper with GPUs
 hidden. It expects one rank-zero banner with the pinned Git revision and both
 NCCL codes `23207`, a controlled device-enumeration failure on both ranks and
-an **incomplete** inspection. A serial build, missing libraries or an unrelated
-failure cannot substitute for this check. A pass proves only startup on that
+an **incomplete** inspection. Only the pinned device-enumeration exits (`2` for
+the expected CUDA error or `5` for zero visible devices) match. A serial
+build, missing libraries or a crash cannot substitute for this check. A pass proves only startup on that
 test host. It does not qualify a GPU driver, live image, network or collective.
 Do not run this negative control inside an existing MPI allocation.
 

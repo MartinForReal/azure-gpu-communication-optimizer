@@ -48,7 +48,9 @@ not a clean pair. For cross-NIC work, keep aligned and swapped layouts as
 separate controls. Check a channel permutation that preserves the rank's port
 set. Changes to the graph model or NCCL pin also need the [native CPU check](../VALIDATION.md#native-nccl-path-model).
 For build, MPI or result-header changes, run the [native startup check](../VALIDATION.md#native-benchmark-startup)
-on a CPU-only host, including a serial-build negative control. Never put worker
+on a CPU-only host. Test the [builder](../scripts/build-trial-benchmark.sh) and
+parser pins together. Keep the serial-build and dirty-checkout negatives, even
+when Git hides untracked files. A crash after a CUDA message must fail. Never put worker
 captures or real identifiers in fixtures.
 
 ### Check the agent and examples separately

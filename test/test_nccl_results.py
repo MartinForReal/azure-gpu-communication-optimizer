@@ -7,7 +7,7 @@ import unittest
 # Keep sample_output importable by standalone integration scripts in test/.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 try:
-    from nccl_results import parse_results
+    from nccl_results import check_startup_failure, parse_results
 finally:
     sys.path.pop(0)
 
@@ -200,3 +200,33 @@ class NcclResults(unittest.TestCase):
         trace = ' .. worker-000 pid 1000: Test failure common.cu:1530\n'
         with self.assertRaises(ValueError):
             parse_results(sample_output(GPUS) + trace * 2)
+
+
+class NativeStartup(unittest.TestCase):
+    # src/util.cu:728-790, src/common.h:91-111, src/common.cu:1530.
+    banner = sample_output(GPUS).split('# Using devices')[0] + '# Using devices\n'
+    error = "worker: Test CUDA failure util.cu:781 'CUDA driver version is insufficient for CUDA runtime version'\n"
+    trace = ' .. worker pid 37: Test failure common.cu:1530\n'
+
+    def test_requires_matching_cuda_exit_and_a_single_rank_zero_banner(self):
+        failure = self.error + self.trace
+        check_startup_failure(0, self.banner + failure, '', 2)
+        check_startup_failure(1, failure, '', 2)
+        for rank, text, code in [(0, self.banner + failure, -11), (0, self.banner + failure, 5),
+                                 (0, self.banner * 2 + failure, 2), (1, self.banner + failure, 2),
+                                 (0, self.banner.replace('23207', '23004') + failure, 2),
+                                 (1, failure + 'aborted\n', 2), (1, 'not a real ' + failure, 2),
+                                 (1, self.error, 2), (1, failure, 0)]:
+            with self.subTest(rank=rank, code=code), self.assertRaises(ValueError):
+                check_startup_failure(rank, text, '', code)
+        with self.assertRaises(ValueError):
+            parse_results(self.banner + failure)
+
+    def test_driver_with_zero_visible_devices_reports_a_different_failure(self):
+        message = ('Invalid number of GPUs: 2 requested but only 0 were found.\n'
+                   'Please check the number of processes and GPUs per process.\n')
+        check_startup_failure(1, self.trace, message, 5)
+        check_startup_failure(0, self.banner + self.trace, message.replace('2 requested', '1 requested'), 5)
+        for code, error in ((2, message), (5, message.replace('0 were', '1 were')), (5, message + 'crash\n')):
+            with self.assertRaises(ValueError):
+                check_startup_failure(1, self.trace, error, code)
