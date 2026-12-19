@@ -6,57 +6,34 @@ import (
 	"io/fs"
 	"net/netip"
 	"os"
-	"path"
+	"regexp"
 	"strconv"
 	"strings"
-	"time"
-
-	sdk "github.com/MartinForReal/azure-gpu-communication-optimizer/topology"
 )
 
-// These are observations, not the runtime's validated, immutable mount snapshot.
-type nodeCapture struct {
-	Name       string                    `json:"name,omitempty"`
-	UID        string                    `json:"uid"`
-	SKU        string                    `json:"sku"`
-	ObservedAt time.Time                 `json:"observedAt"`
-	Devices    map[string]pciObservation `json:"devices"`
-	Grants     []grant                   `json:"grants,omitempty"`
-}
+var guestBDF = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$`)
 
 type pciObservation struct {
 	Vendor          string   `json:"vendor"`
 	Class           string   `json:"class"`
-	DeviceID        string   `json:"deviceID,omitempty"`
-	Path            string   `json:"path,omitempty"`
 	NUMA            *int     `json:"numa,omitempty"`
 	UUID            string   `json:"uuid,omitempty"`
 	Verbs           []string `json:"verbs,omitempty"`
-	Interfaces      []string `json:"interfaces,omitempty"`
 	Ports           []ibPort `json:"ports,omitempty"`
 	IncompletePorts bool     `json:"incompletePorts,omitempty"`
 }
 
 type ibPort struct {
-	SwitchID string   `json:"switchID,omitempty"` // optional external evidence, not inferred
-	RailID   string   `json:"railID,omitempty"`
-	Adapter  string   `json:"adapter"`
-	Number   int      `json:"number"`
-	GUID     string   `json:"guid,omitempty"`
-	Layer    string   `json:"layer"`
-	State    string   `json:"state"`
-	Rate     string   `json:"rate,omitempty"`
-	PKeys    []string `json:"pkeys,omitempty"`
-}
-
-// Optional evidence from the allocator. A shared allocation is not a NIC ID.
-type grant struct {
-	ID      string `json:"id"`
-	PCI     string `json:"pciBusID,omitempty"`
-	DRAPCI  string `json:"pciAddress,omitempty"`
-	Adapter string `json:"rdmaDevice,omitempty"`
-	UUID    string `json:"uuid,omitempty"`
-	Shared  bool   `json:"shared,omitempty"`
+	Rail    string   `json:"rail,omitempty"`
+	TxBytes *uint64  `json:"txBytes,omitempty"`
+	RxBytes *uint64  `json:"rxBytes,omitempty"`
+	Adapter string   `json:"adapter"`
+	Number  int      `json:"number"`
+	GUID    string   `json:"guid,omitempty"`
+	Layer   string   `json:"layer"`
+	State   string   `json:"state"`
+	Rate    string   `json:"rate,omitempty"`
+	PKeys   []string `json:"pkeys,omitempty"`
 }
 
 type deviceTree struct{ fs.FS }
@@ -78,8 +55,23 @@ func (s deviceTree) entries(name string) []string {
 	return result
 }
 
+// Linux IB data counters use four-octet units. Missing, malformed or
+// overflowing values are unknown, not zero.
+func (s deviceTree) portBytes(file string) *uint64 {
+	v, err := strconv.ParseUint(s.read(file), 10, 62)
+	if err != nil {
+		return nil
+	}
+	bytes := v * 4
+	return &bytes
+}
+
 func (s deviceTree) readPort(dir, adapter string, number int) ibPort {
 	p := ibPort{Adapter: adapter, Number: number, Layer: s.read(dir + "/link_layer"), State: s.read(dir + "/state"), Rate: s.read(dir + "/rate")}
+	if p.Layer == "InfiniBand" {
+		p.TxBytes = s.portBytes(dir + "/counters/port_xmit_data")
+		p.RxBytes = s.portBytes(dir + "/counters/port_rcv_data")
+	}
 	// For native IB use only the default link-local GID's interface ID. A
 	// node GUID, a RoCE address or an arbitrary GID is not a port identity.
 	if gid, err := netip.ParseAddr(s.read(dir + "/gids/0")); err == nil && gid.Is6() && gid.Zone() == "" && p.Layer == "InfiniBand" {
@@ -126,20 +118,9 @@ func (s deviceTree) observePorts(dir string, d *pciObservation) {
 	}
 }
 
-// captureNode never looks up metadata, contacts Kubernetes, or publishes XML.
-func captureNode(o options, uid string, at time.Time) (nodeCapture, error) {
-	var n nodeCapture
-	if strings.TrimSpace(uid) == "" || o.sku == "" {
-		return n, fmt.Errorf("inventory needs a node UID and explicit SKU")
-	}
-	if _, err := lookup(o.sku); err != nil {
-		return n, err
-	}
-	return capturePCI(o, uid, at)
-}
-
-func capturePCI(o options, uid string, at time.Time) (nodeCapture, error) {
-	n := nodeCapture{UID: uid, SKU: o.sku, ObservedAt: at, Devices: make(map[string]pciObservation)}
+// Read only the guest inventory needed for local diagnostics.
+func capturePCI(o options) (map[string]pciObservation, error) {
+	n := make(map[string]pciObservation)
 	root, err := os.OpenRoot(o.sys)
 	if err != nil {
 		return n, err
@@ -157,11 +138,11 @@ func capturePCI(o options, uid string, at time.Time) (nodeCapture, error) {
 	hasGPU := false
 	devices, err := fs.ReadDir(s, base)
 	if err != nil {
-		return nodeCapture{}, fmt.Errorf("read PCI inventory: %w", err)
+		return nil, fmt.Errorf("read PCI inventory: %w", err)
 	}
 	for _, entry := range devices {
 		bdf := entry.Name()
-		if !sdk.ValidBDF(bdf) {
+		if !guestBDF.MatchString(bdf) {
 			continue
 		}
 		dir := base + "/" + bdf
@@ -178,7 +159,6 @@ func capturePCI(o options, uid string, at time.Time) (nodeCapture, error) {
 				}
 			}
 		case d.Vendor == "0x15b3" && strings.HasPrefix(d.Class, "0x02"):
-			d.Interfaces = s.entries(dir + "/net")
 			d.Verbs = s.entries(dir + "/infiniband_verbs")
 			s.observePorts(dir, &d)
 		default:
@@ -187,14 +167,10 @@ func capturePCI(o options, uid string, at time.Time) (nodeCapture, error) {
 		if v, e := strconv.Atoi(s.read(dir + "/numa_node")); e == nil && v >= 0 {
 			d.NUMA = &v
 		}
-		d.DeviceID = s.read(dir + "/device")
-		if link, e := root.Readlink(dir); e == nil {
-			d.Path = path.Join(base, link)
-		}
-		n.Devices[bdf] = d
+		n[bdf] = d
 	}
 	if !hasGPU {
-		return nodeCapture{}, fmt.Errorf("no NVIDIA GPU visible in PCI inventory")
+		return nil, fmt.Errorf("no NVIDIA GPU visible in PCI inventory")
 	}
 	return n, nil
 }

@@ -1,0 +1,69 @@
+{
+  "apiVersion": "resource.k8s.io/v1",
+  "kind": "ResourceClaimTemplate",
+  "metadata": {
+    "name": "ndv5-derived"
+  },
+  "spec": {
+    "spec": {
+      "devices": {
+        "requests": [
+          {
+            "name": "gpu",
+            "exactly": {
+              "deviceClassName": "gpu.nvidia.com",
+              "count": 1,
+              "selectors": [
+                {
+                  "cel": {
+                    "expression": "\"pciBusID\" in device.attributes[\"resource.kubernetes.io\"] && device.attributes[\"resource.kubernetes.io\"][\"pciBusID\"] in {\"0001:00:00.0\":\"ndv5-01\",\"0002:00:00.0\":\"ndv5-02\",\"0003:00:00.0\":\"ndv5-03\",\"0008:00:00.0\":\"ndv5-04\",\"0009:00:00.0\":\"ndv5-05\",\"000a:00:00.0\":\"ndv5-06\",\"000b:00:00.0\":\"ndv5-07\",\"000c:00:00.0\":\"ndv5-08\"} && !(\"localityGroup\" in device.attributes[\"derived\"])"
+                  }
+                }
+              ],
+              "derivedAttributes": [
+                {
+                  "expression": "{\"0001:00:00.0\":\"ndv5-01\",\"0002:00:00.0\":\"ndv5-02\",\"0003:00:00.0\":\"ndv5-03\",\"0008:00:00.0\":\"ndv5-04\",\"0009:00:00.0\":\"ndv5-05\",\"000a:00:00.0\":\"ndv5-06\",\"000b:00:00.0\":\"ndv5-07\",\"000c:00:00.0\":\"ndv5-08\"}[device.attributes[\"resource.kubernetes.io\"][\"pciBusID\"]]",
+                  "name": "derived/localityGroup"
+                }
+              ]
+            }
+          },
+          {
+            "name": "nic",
+            "exactly": {
+              "deviceClassName": "dranet.net",
+              "count": 1,
+              "selectors": [
+                {
+                  "cel": {
+                    "expression": "\"rdma\" in device.attributes[\"dra.net\"] && device.attributes[\"dra.net\"][\"rdma\"] == true"
+                  }
+                },
+                {
+                  "cel": {
+                    "expression": "\"pciAddress\" in device.attributes[\"dra.net\"] && device.attributes[\"dra.net\"][\"pciAddress\"] in {\"0101:00:00.0\":\"ndv5-01\",\"0102:00:00.0\":\"ndv5-02\",\"0103:00:00.0\":\"ndv5-03\",\"0104:00:00.0\":\"ndv5-04\",\"0105:00:00.0\":\"ndv5-05\",\"0106:00:00.0\":\"ndv5-06\",\"0107:00:00.0\":\"ndv5-07\",\"0108:00:00.0\":\"ndv5-08\"} && !(\"localityGroup\" in device.attributes[\"derived\"])"
+                  }
+                }
+              ],
+              "derivedAttributes": [
+                {
+                  "expression": "{\"0101:00:00.0\":\"ndv5-01\",\"0102:00:00.0\":\"ndv5-02\",\"0103:00:00.0\":\"ndv5-03\",\"0104:00:00.0\":\"ndv5-04\",\"0105:00:00.0\":\"ndv5-05\",\"0106:00:00.0\":\"ndv5-06\",\"0107:00:00.0\":\"ndv5-07\",\"0108:00:00.0\":\"ndv5-08\"}[device.attributes[\"dra.net\"][\"pciAddress\"]]",
+                  "name": "derived/localityGroup"
+                }
+              ]
+            }
+          }
+        ],
+        "constraints": [
+          {
+            "requests": [
+              "gpu",
+              "nic"
+            ],
+            "matchAttribute": "derived/localityGroup"
+          }
+        ]
+      }
+    }
+  }
+}

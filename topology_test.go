@@ -133,7 +133,7 @@ func TestPublishConcurrently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := os.ReadFile("profiles/ndv5-topo.xml")
+	want, err := data.ReadFile("profiles/ndv5-topo.xml")
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatal("published invalid topology")
 	}

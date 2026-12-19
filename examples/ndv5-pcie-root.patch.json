@@ -1,0 +1,12 @@
+[
+  {"op":"test", "path":"/metadata/name", "value":"ndv5-derived"},
+  {"op":"test", "path":"/spec/spec/devices/requests/0/name", "value":"gpu"},
+  {"op":"test", "path":"/spec/spec/devices/requests/1/name", "value":"nic"},
+  {"op":"test", "path":"/spec/spec/devices/constraints/0/matchAttribute", "value":"derived/localityGroup"},
+  {"op":"test", "path":"/spec/spec/devices/requests/0/exactly/derivedAttributes/0/name", "value":"derived/localityGroup"},
+  {"op":"test", "path":"/spec/spec/devices/requests/1/exactly/derivedAttributes/0/name", "value":"derived/localityGroup"},
+  {"op":"replace", "path":"/metadata/name", "value":"ndv5-shadow"},
+  {"op":"replace", "path":"/spec/spec/devices/requests/0/exactly/derivedAttributes/0/name", "value":"resource.kubernetes.io/pcieRoot"},
+  {"op":"replace", "path":"/spec/spec/devices/requests/1/exactly/derivedAttributes/0/name", "value":"resource.kubernetes.io/pcieRoot"},
+  {"op":"replace", "path":"/spec/spec/devices/constraints/0/matchAttribute", "value":"resource.kubernetes.io/pcieRoot"}
+]

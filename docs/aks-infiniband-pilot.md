@@ -11,6 +11,11 @@ for `v0.1.0` or `v0.1.0-beta.1`. With the published `v0.1.0-alpha.4` agent use t
 [matching example](https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/v0.1.0-alpha.4/examples/check-pod.yaml)
 instead. Set the same annotation to `"false"` for the controls.
 
+**Need runnable controls?** [Rehearse and capture a fixed AllReduce](nccl-trial.md)
+with the source tools. Use the pinned worker image requirements there, not
+the historical report's build. First isolate XML delivery. Test rail identity
+and HCA selection in separate experiments.
+
 ## Reuse the upstream control
 
 The [AKS RDMA InfiniBand sample](https://github.com/Azure/aks-rdma-infiniband/tree/94b59125afce4ad876aea23a74a73c3d293a20fa/tests)

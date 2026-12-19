@@ -1,0 +1,59 @@
+"""Run one private NCCL benchmark rank or inspect a completed capture."""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+from trial_profile import MODES, Withheld
+from trial_worker import run
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, 'invalid benchmark options; see --help\n')
+
+
+def main():
+    parser = Parser(description=__doc__, allow_abbrev=False)
+    actions = parser.add_subparsers(dest='action', required=True)
+    for command, desc in [('check', 'preflight without launching'), ('run', 'launch one benchmark rank')]:
+        worker = actions.add_parser(command, help=desc, allow_abbrev=False)
+        worker.add_argument('mode', choices=MODES)
+        source = worker.add_mutually_exclusive_group(required=True)
+        source.add_argument('--plan', type=Path, help='private short-lived worker plan')
+        source.add_argument('--sku', help='explicit NDv5 SKU for baseline only')
+        worker.add_argument('--identity-dir', type=Path, help='mounted workload, instance and podUID files')
+        worker.add_argument('--output', type=Path, required=True, help='private, fresh directory for this attempt')
+        worker.add_argument('--agent', type=Path, required=True, help='trusted AGCO binary with --pci-map')
+        worker.add_argument('--binary', type=Path, required=True, help='trusted MPI all_reduce_perf executable')
+    report = actions.add_parser('inspect', help='inspect one or two private worker captures offline')
+    report.add_argument('workers', nargs='+', type=Path, help='one directory per worker in this run')
+    comparison = actions.add_parser('pair', help='compare one matched control and candidate offline', allow_abbrev=False)
+    for arm in ('control', 'candidate'):
+        comparison.add_argument('--' + arm, type=Path, nargs='+', required=True, help='one directory per worker')
+    args = parser.parse_args()
+    offline = args.action in ('inspect', 'pair')
+    try:
+        if offline:
+            from trial_report import inspect, pair
+            result = inspect(args.workers) if args.action == 'inspect' else pair(args.control, args.candidate)
+            print(json.dumps(result, allow_nan=False))
+            return int(result['status'] != 'observed')
+        return run(args)
+    except Withheld as exc:
+        if offline:
+            print(json.dumps({'status': 'incomplete', 'reasons': [str(exc)]}))
+            return 1
+        sys.exit(f'benchmark withheld: {exc}')
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError,
+            RecursionError, subprocess.SubprocessError):
+        if offline:
+            print(json.dumps({'status': 'incomplete', 'reasons': ['invalid_capture']}))
+            return 1
+        sys.exit('benchmark withheld; check private worker inputs')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

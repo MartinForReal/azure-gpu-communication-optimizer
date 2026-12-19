@@ -1,0 +1,141 @@
+"""Synthetic NDv5 paths and one host's NCCL ring search, not a hardware benchmark.
+
+Model the XML after discovery, not IB parsing, postset, peers or traffic. Assume
+SM90, GDR-capable devices and working P2P. Only the ring fixture adds NVLinks.
+"""
+
+from copy import deepcopy
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree as ET
+
+
+ROOT = Path(__file__).resolve().parents[1]
+# Synthetic zero-based ranks and HCA slots, independent of XML order and wiring.
+PAIRS = tuple((f'{domain:04x}:00:00.0', f'{0x101 + slot:04x}:00:00.0')
+              for slot, domain in enumerate((1, 2, 3, 8, 9, 10, 11, 12)))
+SLOTS = tuple(range(len(PAIRS)))
+SWAPPED = (0, 1, 2, 3, 4, 5, 7, 6)
+# ncclTopoGetSystemFromXml expects populated rail/plane attributes. For
+# untagged devices model NCCL's bit-16 placeholders: eight distinct GUIDs,
+# one port per NIC, one implicit plane. These are not observed fabric IDs.
+IMPLICIT = 1 << 16
+IMPLICIT_RAILS = tuple(IMPLICIT | dev for dev in SLOTS)
+
+
+def topology(*, rings=False, devs=SLOTS):
+    tree = ET.parse(ROOT / 'profiles/ndv5-topo.xml')
+    endpoints = tree.findall('cpu/pci/pci')
+    by_bdf = {pci.get('busid'): pci for pci in endpoints}
+    if len(endpoints) != 2 * len(PAIRS) or by_bdf.keys() != {bdf for pair in PAIRS for bdf in pair}:
+        raise RuntimeError('expected the 16 distinct NDv5 endpoint BDFs')
+    for index, (gpu_bdf, nic_bdf) in enumerate(PAIRS):
+        gpu, nic = by_bdf[gpu_bdf], by_bdf[nic_bdf]
+        if gpu.get('class') != '0x030200' or nic.get('class') != '0x020700':
+            raise RuntimeError(f'wrong PCI class in slot {index}')
+        endpoint = ET.SubElement(gpu, 'gpu', rank=str(index), dev=str(index), sm='90', gdr='1')
+        if rings:
+            # 18 synthetic links per GPU to one shared NVSwitch.
+            ET.SubElement(endpoint, 'nvlink', count='18', tclass='0x068000')
+        dev = devs[index]
+        ET.SubElement(ET.SubElement(nic, 'nic'), 'net', dev=str(dev), name=f'ib{dev}',
+                      speed='400000', port='1', gdr='1', guid=str(index + 1),
+                      rail=str(IMPLICIT_RAILS[dev]), plane=str(IMPLICIT))
+    return tree
+
+
+def check_paths(rows, devs=SLOTS, *, flat=False, disabled=None):
+    # The channel-zero tie breaker can vary with discovery order. Check GDR in
+    # both directions for every tied NET, including the disabled one itself.
+    for rank, row in zip(SLOTS, sorted(rows), strict=True):
+        gpu, selected, path, *nearest = row.split()
+        if flat or rank == disabled:
+            start = rank // 4 * 4
+            candidates = devs[start:start + 4]
+            kind, modes = 'PHB', '0:0'
+        else:
+            candidates = (devs[rank],)
+            kind, modes = 'PIX', '1:1'
+        expected = sorted(f'{dev}:{modes}' for dev in candidates)
+        if (int(gpu) != rank or int(selected) not in candidates or path != kind
+                or sorted(nearest) != expected):
+            raise RuntimeError(f'rank {rank}: expected {kind} {expected}; got {row!r}')
+
+
+def ring_paths(rows, policy, rails):
+    # Strict policy constrains the rail, not necessarily the device.
+    one_per_rail = len(set(rails)) == len(SLOTS)
+    channels = []
+    for row in rows:
+        cross, rail, plane, first, *ranks, last = map(int, row.split())
+        if (cross != policy or tuple(sorted(ranks)) != SLOTS or first != ranks[0]
+                or last != (first if policy == 0 and one_per_rail else ranks[-1])):
+            raise RuntimeError(f'invalid CROSS_NIC={policy} channel: {row!r}')
+        # Check the inputs as parsed by NCCL; compare only rank/NET sequences.
+        if (rail, plane) != (rails[first], IMPLICIT):
+            raise RuntimeError(f'NET {first}: unexpected native rail/plane {rail}/{plane}')
+        channels.append((first, *ranks, last))
+    # For this fixture every NET appears exactly once at each end. With 2,
+    # consecutive channels run in opposite directions between distinct NETs.
+    if any(tuple(sorted(c[end] for c in channels)) != SLOTS for end in (0, -1)):
+        raise RuntimeError(f'expected all eight NETs at both ends: {channels}')
+    if policy == 2 and any(a != b[::-1] for a, b in zip(channels[::2], channels[1::2])):
+        raise RuntimeError(f'expected four reciprocal channel pairs: {channels}')
+    return channels
+
+
+def check(exe, tmp):
+    def observe(tree, *args):
+        model = tmp / 'system.xml'
+        tree.write(model)
+        report = subprocess.check_output([exe, model, *args], text=True, timeout=10)
+        return report.splitlines()
+
+    for devs in (SLOTS, SWAPPED):
+        check_paths(observe(topology(devs=devs)), devs)
+    flat = topology()
+    for cpu in flat.findall('cpu'):
+        for bridge in cpu.findall('pci'):
+            cpu.remove(bridge)
+            cpu.extend(bridge.findall('pci'))
+    check_paths(observe(flat), flat=True)
+    disabled = topology()
+    disabled.find(".//net[@dev='3']").set('gdr', '0')
+    check_paths(observe(disabled), disabled=3)
+    print('PASS: 8 unique PIX pairs (also with NETs 6/7 swapped); 4 same-NUMA PHB ties per GPU '
+          'when flat; disabling NET 3 GDR leaves 7 PIX pairs')
+
+    # Unlike the enumeration control, change ONLY rail IDs, not NETs or plane.
+    base = topology(rings=True)
+    explicit = deepcopy(base)
+    for net in explicit.iter('net'):
+        net.set('rail', str(SWAPPED[int(net.attrib['dev'])]))
+
+    default = ring_paths(observe(base, 'ring'), 2, IMPLICIT_RAILS)
+    for policy in (2, 0):
+        rings = ring_paths(observe(base, 'ring', str(policy)), policy, IMPLICIT_RAILS)
+        if policy == 2 and rings != default:
+            raise RuntimeError('unset CROSS_NIC differs from explicit 2')
+        tagged = ring_paths(observe(explicit, 'ring', str(policy)), policy, SWAPPED)
+        if tagged != rings:
+            raise RuntimeError(f'rail IDs changed local CROSS_NIC={policy} rank/NET sequences')
+        different = sum(c[0] != c[-1] for c in rings)
+        print(f'PASS: CROSS_NIC={policy}: {different}/{len(rings)} local channels use distinct '
+              'endpoint NETs; rank/NET sequences unchanged by explicit rail IDs')
+
+    # Sensitivity control outside the planner: deliberately give every NIC
+    # the same explicit rail. This changes membership, not just the numbering.
+    shared = deepcopy(base)
+    for net in shared.iter('net'):
+        net.set('rail', '0')
+    grouped = ring_paths(observe(shared, 'ring', '0'), 0, (0,) * 8)
+    if not all(c[0] != c[-1] for c in grouped):
+        raise RuntimeError('expected distinct NETs on the same synthetic rail')
+    print('PASS: changing group membership changed strict search on all eight channels')
+
+
+if __name__ == '__main__':
+    with TemporaryDirectory() as temp:
+        check(Path(sys.argv[1]).resolve(), Path(temp))

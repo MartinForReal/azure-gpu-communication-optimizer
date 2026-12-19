@@ -12,96 +12,133 @@ from pathlib import Path
 
 IMAGE = "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 SKU = "Standard_ND96isr_H100_v5"
-GROUP = "gpu-topology.aks.azure.com/localityGroup"
+ROOT = "resource.kubernetes.io/pcieRoot"
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
 def fixtures(node):
-    # Deliberately different order; the first GPU and the first NIC do not match.
-    for kind, key, addresses in (
-        ("gpu", "resource.kubernetes.io/pciBusID", {4: "0008", 1: "0001", 2: "0002", 5: "0009", 6: "000a"}),
-        ("nic", "dra.net/pciAddress", {1: "0101", 4: "0104", 5: "0105", 2: "0102", 6: "0106"}),
+    # Conflicting guest PCI roots for each local pair; never match them by accident.
+    for kind, driver, key, addresses in (
+        ("gpu", "gpu.nvidia.com", "resource.kubernetes.io/pciBusID", {5: "0009", 4: "0008", 1: "0001", 2: "0002"}),
+        ("nic", "dra.net", "dra.net/pciAddress", {1: "0101", 4: "0104", 5: "0105", 3: "0103"}),
     ):
-        driver = f"agco-{kind}.test"
         yield {"apiVersion": "resource.k8s.io/v1", "kind": "DeviceClass",
-               "metadata": {"name": driver},
+               "metadata": {"name": "dranet.net" if kind == "nic" else driver},
                "spec": {"selectors": [{"cel": {"expression": f'device.driver == "{driver}"'}}]}}
-        devices = [{"name": f"{kind}-{i:02}", "attributes": {
-            key: {"string": addr + ":00:00.0"}, GROUP: {"string": f"ndv5-{i:02}"}}}
-            for i, addr in addresses.items()]
+        devices = [{"name": f"{kind}-{i:02}", "attributes": {key: {"string": addr + ":00:00.0"},
+                    ROOT: {"string": "pci" + addr + ":00"}}}
+                   for i, addr in addresses.items()]
+        if kind == "nic":
+            for dev in devices:
+                dev["attributes"]["dra.net/rdma"] = {"bool": True}
+            # A non-RDMA device would otherwise complete the last free GPU pair.
+            devices.append({"name": "non-rdma", "attributes": {key: {"string": "0102:00:00.0"},
+                                                               "dra.net/rdma": {"bool": False}}})
         yield {"apiVersion": "resource.k8s.io/v1", "kind": "ResourceSlice",
                "metadata": {"name": driver}, "spec": {"driver": driver, "nodeName": node,
                "pool": {"name": node, "generation": 1, "resourceSliceCount": 1}, "devices": devices}}
 
 
-def check(agent, kubectl, node):
+def check(kubectl, node):
     def create(obj):
         kubectl("create", "-f", "-", stdin=json.dumps(obj))
 
-    def submit(name, *args, reserve=False):
-        cmd = [agent, "--sku", SKU, "--name", name, "--gpu-class", "agco-gpu.test",
-               "--nic-class", "agco-nic.test", "--worker-image", "registry.k8s.io/pause:3.10",
-               "--domain", "lab-a", *args]
-        resources = json.loads(subprocess.check_output(cmd))
-        if reserve:
-            # Occupy just the NIC so a cross-pairing bug could allocate the free GPU.
-            requests = resources["items"][0]["spec"]["spec"]["devices"]["requests"]
-            requests.pop(0)
-        create(resources)
-
-    def allocation(name, count):
+    def verify(name, mode, group=None):
+        create({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name}, "spec": {
+            "nodeSelector": {"node.kubernetes.io/instance-type": SKU, "kubernetes.io/os": "linux"},
+            "resourceClaims": [{"name": "pair", "resourceClaimTemplateName": "ndv5-" + mode}],
+            "containers": [{"name": "worker", "image": "registry.k8s.io/pause:3.10",
+                            "resources": {"claims": [{"name": "pair"}]}}]}})
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            claims = json.loads(kubectl("get", "resourceclaims", "-o", "json"))["items"]
-            for claim in claims:
-                if not claim["metadata"]["name"].startswith(name + "-"):
+            pod = json.loads(kubectl("get", "pod", name, "-o", "json"))
+            status = pod.get("status", {})
+            for ref in status.get("resourceClaimStatuses", []):
+                if not ref.get("resourceClaimName"):
                     continue
-                result = claim.get("status", {}).get("allocation", {}).get("devices", {}).get("results", [])
-                if len(result) == count:
-                    return {r["request"]: r["device"] for r in result}
+                claim = json.loads(kubectl("get", "resourceclaim", ref["resourceClaimName"], "-o", "json"))
+                spec = claim["spec"]["devices"]
+                if mode == "annotated" and claim["metadata"].get("annotations", {}).get(ROOT) != "ndv5-05":
+                    raise RuntimeError("template annotation did not reach the claim")
+                if mode == "derived" and (not all(r["exactly"].get("derivedAttributes") for r in spec["requests"])
+                                          or spec["constraints"][0]["matchAttribute"] != "derived/localityGroup"):
+                    raise RuntimeError("apiserver dropped the derived pairing rule")
+                if mode == "shadow" and not all(r["exactly"]["derivedAttributes"][0]["name"] == ROOT
+                                                for r in spec["requests"]):
+                    raise RuntimeError("missing PCI root override")
+                grant = claim.get("status", {}).get("allocation")
+                bound = pod["spec"].get("nodeName")
+                if not group:
+                    if grant or bound:
+                        raise RuntimeError(f"allocated a forbidden pair for {name}")
+                    if any(c.get("reason") == "Unschedulable" and "cannot allocate all claims" in c.get("message", "")
+                           for c in status.get("conditions", [])):
+                        print(name, "correctly blocked")
+                        return
+                elif grant and bound == node:
+                    results = grant["devices"]["results"]
+                    if len(results) != 2 or {r["request"]: r["device"] for r in results} != {
+                            "gpu": "gpu-" + group, "nic": "nic-" + group}:
+                        raise RuntimeError(f"unexpected allocation: {results}")
+                    print(name, "matched pair", group)
+                    return
             time.sleep(1)
-        raise RuntimeError(f"No expected allocation for {name}: {kubectl('get', 'events')}")
+        raise RuntimeError(f"unexpected result for {name}: {kubectl('get', 'events')}")
 
-    kubectl("label", "node", node, "node.kubernetes.io/instance-type=" + SKU, "ib/fabric=lab-a")
+    kubectl("label", "node", node, "node.kubernetes.io/instance-type=" + SKU)
     for obj in fixtures(node):
         create(obj)
-    submit("exact", "--claim", "exact", "--groups", "ndv5-04")
-    if allocation("exact", 2) != {"gpu-0": "gpu-04", "nic-0": "nic-04"}:
-        raise RuntimeError("exact pair was not honored")
-    submit("reserve", "--claim", "exact", "--groups", "ndv5-02", reserve=True)
-    if allocation("reserve", 1) != {"nic-0": "nic-02"}:
-        raise RuntimeError("NIC reservation failed")
-    submit("blocked", "--claim", "exact", "--groups", "ndv5-02")
-    # Check the negative control while unrelated NICs are still free.
-    deadline = time.monotonic() + 45
-    while True:
-        pods = json.loads(kubectl("get", "pods", "-l", "job-name=blocked", "-o", "json"))["items"]
-        if any(p["spec"].get("nodeName") for p in pods):
-            raise RuntimeError("scheduled the blocked pair")
-        if any(c.get("reason") == "Unschedulable" and "cannot allocate all claims" in c.get("message", "")
-               for pod in pods for c in pod.get("status", {}).get("conditions", [])):
-            break
-        if time.monotonic() >= deadline:
-            raise RuntimeError("blocked job did not fail for the expected reason")
-        time.sleep(1)
-    allocation("blocked", 0)
-    selected = set()
-    for mode, pairs, args in [("derived", 2, []), ("attribute", 1, ["--locality-attribute", GROUP])]:
-        submit(mode, "--claim", mode, "--pairs", str(pairs), *args)
-        assigned = allocation(mode, 2 * pairs)
-        for index in range(pairs):
-            group = assigned[f"gpu-{index}"].removeprefix("gpu-")
-            if group in selected or assigned[f"nic-{index}"] != "nic-" + group:
-                raise RuntimeError(f"incorrect pair: {assigned}")
-            selected.add(group)
-        print(mode, assigned)
-    if selected != {"01", "05", "06"}:
-        raise RuntimeError(f"unexpected groups: {selected}")
-    print("PASS: exact, blocked, derived, attribute. Scheduler only; no device drivers registered.")
+    for mode in ("exact", "derived"):
+        create(json.loads((EXAMPLES / f"ndv5-{mode}.json").read_text()))
+
+    def root_template(name, shadow, filter_root=False):
+        template = json.loads(kubectl("patch", "--local", "-f", str(EXAMPLES / "ndv5-derived.json"),
+                                      "--type=json", "--patch-file", str(EXAMPLES / "ndv5-pcie-root.patch.json"),
+                                      "-o", "json"))
+        if template["metadata"]["name"] != "ndv5-shadow":
+            raise RuntimeError("expected a new template name")
+        template["metadata"]["name"] = "ndv5-" + name
+        if name == "annotated":
+            # Negative control: a claim annotation is metadata, not a device attribute.
+            template["spec"]["metadata"] = {"annotations": {ROOT: "ndv5-05"}}
+        devices = template["spec"]["spec"]["devices"]
+        if devices["constraints"][0]["matchAttribute"] != ROOT:
+            raise RuntimeError("override did not target PCI root equality")
+        for request in devices["requests"]:
+            rule = request["exactly"]
+            if not shadow:
+                del rule["derivedAttributes"]
+            # Restrict this comparison to the same two candidates in each trial.
+            domain, key, bdf = ("resource.kubernetes.io", "pciBusID", "0009") if request["name"] == "gpu" else (
+                "dra.net", "pciAddress", "0105")
+            rule["selectors"].append({"cel": {"expression":
+                f'device.attributes["{domain}"]["{key}"] == "{bdf}:00:00.0"'}})
+            if filter_root and request["name"] == "nic":
+                rule["selectors"].append({"cel": {"expression":
+                    'device.attributes["resource.kubernetes.io"]["pcieRoot"] == "pci0009:00"'}})
+        create(template)
+
+    root_template("guest", shadow=False)
+    root_template("annotated", shadow=False)
+    root_template("filtered", shadow=True, filter_root=True)
+    root_template("shadow", shadow=True)
+    verify("guest", "guest")
+    verify("annotated", "annotated")
+    verify("filtered", "filtered")
+    verify("shadow", "shadow", "05")
+    for driver, device, expected in (("gpu.nvidia.com", "gpu-05", "pci0009:00"), ("dra.net", "nic-05", "pci0105:00")):
+        inventory = json.loads(kubectl("get", "resourceslice", driver, "-o", "json"))["spec"]["devices"]
+        if next(d for d in inventory if d["name"] == device)["attributes"][ROOT]["string"] != expected:
+            raise RuntimeError("driver inventory changed")
+    verify("fixed", "exact", "04")
+    verify("busy", "exact")  # 01 is still free, but 04 was requested.
+    verify("flexible", "derived", "01")
+    verify("unpaired", "derived")  # GPU 02 and NIC 03 remain.
+    print("PASS: native allocation without AGCO. Synthetic devices; no drivers registered.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("agent", type=Path)
     parser.add_argument("--kind", default="kind")
     args = parser.parse_args()
     name = "agco-dra-" + secrets.token_hex(8)
@@ -122,7 +159,7 @@ def main():
             node = name + "-control-plane"
             if kubectl("get", "nodes", "-o", "name").strip() != "node/" + node:
                 raise RuntimeError("unexpected kind node")
-            check(args.agent.resolve(strict=True), kubectl, node)
+            check(kubectl, node)
         finally:
             subprocess.run([args.kind, "delete", "cluster", *target], check=True, env=env)
 
