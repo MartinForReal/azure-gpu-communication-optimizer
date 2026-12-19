@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -206,6 +207,45 @@ def check_local(root, worker, env):
         raise RuntimeError('GPU-only control asserted fabric evidence')
 
 
+LOCAL_MPI = ['mpirun', '--host', 'localhost:2', '-np', '2', '--bind-to', 'none',
+             '--map-by', 'ppr:2:node:oversubscribe', '--timeout', '30']
+
+
+def check_native(root, worker, env, binary):
+    """Run the real MPI test through the worker with CUDA devices hidden."""
+    launch = env | target(worker) | {'CUDA_VISIBLE_DEVICES': '-1'}
+    if 'LD_LIBRARY_PATH' in os.environ:
+        launch['LD_LIBRARY_PATH'] = os.environ['LD_LIBRARY_PATH']
+    output = root / 'native'
+    command = LOCAL_MPI + ['-x', 'CUDA_VISIBLE_DEVICES', *TRIAL, 'run', 'baseline',
+                           '--sku', worker['pciMap']['sku'], '--output', output,
+                           '--agent', root / 'agent', '--binary', binary]
+    result = subprocess.run(command, env=launch, capture_output=True, timeout=45)
+    if result.returncode != 1:
+        raise RuntimeError('expected the two worker wrappers to reject missing CUDA devices')
+    for rank in range(2):
+        folder = output / f'rank-{rank}'
+        record = json.loads((folder / 'record.json').read_text())
+        stdout = (folder / 'stdout.txt').read_text()
+        stderr = (folder / 'stderr.txt').read_text()
+        if not record['exitCode'] or not (
+                "Test CUDA failure util.cu:781 'CUDA driver version is insufficient for CUDA runtime version'" in stdout
+                or "Test CUDA failure util.cu:781 'no CUDA-capable device is detected'" in stdout
+                or 'Invalid number of GPUs:' in stderr and 'only 0 were found.' in stderr):
+            raise RuntimeError('benchmark did not stop at the expected CUDA enumeration boundary')
+        if rank == 0:
+            banner = re.match(r'# nccl-tests version 2\.22\.0 \(([a-f0-9]{7,40})\) nccl-headers=23207 '
+                              r'nccl-library=23207\n# Collective test starting: all_reduce_perf\n', stdout)
+            if not banner or not '826b3e67e00e479cba37196806a5e310bf1adb20'.startswith(banner[1]):
+                raise RuntimeError('wrong test source, NCCL header, library or executable name')
+        elif '# nccl-tests version' in stdout:
+            raise RuntimeError('both ranks printed the banner; check MPI=1')
+    result = call(TRIAL + ['inspect', output], env, 1)
+    if json.loads(result.stdout)['status'] != 'incomplete':
+        raise RuntimeError('incomplete CUDA launch counted as GPU evidence')
+    print('PASS: native MPI startup, tests 2.22.0, NCCL headers/library 23207; no GPU result')
+
+
 def check_mpi(root, worker, env):
     """Real CPU rendezvous and Allreduce. This binary deliberately emits no NCCL log."""
     binary = root / 'all_reduce_perf'
@@ -225,8 +265,7 @@ int main(int argc, char **argv) {
 }
 """)
     subprocess.run(['mpicc', '-o', binary, source], check=True, timeout=30)
-    command = ['mpirun', '--host', 'localhost:2', '-np', '2', '--bind-to', 'none',
-               '--map-by', 'ppr:2:node:oversubscribe', '--timeout', '30', *TRIAL]
+    command = LOCAL_MPI + TRIAL
     output = root / 'mpi'
     options = ['baseline', '--sku', worker['pciMap']['sku'], '--output', output,
                '--agent', root / 'agent', '--binary', binary]
@@ -413,18 +452,18 @@ def check_cross(root, aligned, env):
     print('PASS: cross-NIC 2 vs 0 on the same untagged local ports, directed channel changes')
 
 
-def check(agent, root, mpi):
+def check(agent, root, mpi, benchmark):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
     bundle = json.loads(call(PYTHON + [ROOT / 'test/verify-reporting.py', agent, '--example'], env).stdout)
     aligned = check_cross_plans(agent, bundle, env)
     check_cross(root, aligned, env)
-    check_launch(root, bundle, env, mpi)
+    check_launch(root, bundle, env, mpi, benchmark)
     workers = rehearse(root, bundle, env, 'rail-candidate')
     check_inspection(root, workers, env)
     check_pairs(root, workers, bundle, env)
 
 
-def check_launch(root, bundle, env, mpi):
+def check_launch(root, bundle, env, mpi, benchmark):
     first, second = bundle['workers']
     launch = env | target(second)
     cmd = PLANNER + ['--suggest-hcas', '--worker-plan', 'control']
@@ -508,6 +547,21 @@ print('private-results')
             or slot.stat().st_mode & 0o077):
         raise RuntimeError('incomplete or exposed benchmark capture')
     call(run, job, 1)  # An existing rank capture cannot be reused or overwritten.
+    # The pinned program prints argv[0]'s basename. Preserve the operator's
+    # unsuffixed entry point, even for an image with an MPI-specific file name.
+    tools = root / 'tools'
+    tools.mkdir()
+    target_exe = executable(tools / 'all_reduce_perf_mpi', """import sys
+from pathlib import Path
+print(Path(sys.argv[0]).name)
+""")
+    entry = tools / 'all_reduce_perf'
+    entry.symlink_to(target_exe.name)
+    linked = TRIAL + ['run', 'rail-candidate', '--plan', private, '--output', root / 'linked',
+                     '--agent', probe, '--binary', entry]
+    call(linked, job)
+    if (root / 'linked/rank-2/stdout.txt').read_text().strip() != 'all_reduce_perf':
+        raise RuntimeError('launcher changed the benchmark name in the results header')
     executable(bench, """import os
 assert os.environ['NCCL_IB_HCA'] == '=user:1'
 print('local baseline')
@@ -523,6 +577,8 @@ print('local baseline')
     partial = call(TRIAL + ['inspect', root / 'local'], env, 1)
     if json.loads(partial.stdout) != {'status': 'incomplete', 'reasons': ['incomplete_ranks']}:
         raise RuntimeError('partial GPU-only run not flagged')
+    if benchmark is not None:
+        check_native(root, second, env, benchmark)
     if mpi:
         check_mpi(root, second, env)
     check_local(root, second, env)
@@ -745,6 +801,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('agent', type=Path)
     parser.add_argument('--mpi', action='store_true', help='also run a real two-process CPU Open MPI test on localhost')
+    parser.add_argument('--benchmark', type=Path, help='test trusted MPI all_reduce_perf with GPU visibility disabled')
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
-        check(args.agent.resolve(strict=True), Path(tmp), args.mpi)
+        check(args.agent.resolve(strict=True), Path(tmp), args.mpi, args.benchmark)

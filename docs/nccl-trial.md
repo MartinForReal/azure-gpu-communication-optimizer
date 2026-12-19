@@ -37,6 +37,49 @@ inspection. Neither command needs a cluster, GPU, RDMA device or live inventory.
 For source-level decisions rather than synthetic log handling, see the
 [optional native CPU model](../VALIDATION.md#native-nccl-path-model).
 
+### Build and check the real benchmark before allocating GPUs
+
+Use a trusted Linux x86-64 build environment, not the installed AGCO agent
+image. The [optional builder](../scripts/build-trial-benchmark.sh) compiles
+**only** MPI `all_reduce_perf` for H100/H200 (`sm_90`). It does not fetch
+packages or install a driver. The operator supplies a clean Git checkout of
+[nccl-tests 2.22.0](https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20),
+Git, GNU Make, G++, `readelf`, CUDA Toolkit with `nvcc` and `cuobjdump`, Open MPI
+and the matching **full** NCCL 2.32.7 development and runtime packages.
+A single `nccl.h` is insufficient. See [tested versions](../VALIDATION.md#native-benchmark-startup).
+
+```sh
+# Example Linux layout; use the actual absolute install roots, without spaces.
+export CUDA_HOME=/usr/local/cuda
+export NCCL_HOME=/usr
+export MPI_HOME=/usr/lib/x86_64-linux-gnu/openmpi
+# Set MPI_INCLUDE separately if mpi.h is not in $MPI_HOME/include.
+sh scripts/build-trial-benchmark.sh "$NCCL_TESTS_ROOT" "$PWD/bin/benchmark"
+(cd bin/benchmark && sha256sum -c SHA256SUMS)
+```
+
+Use a fresh output directory outside the source checkout of nccl-tests.
+Copy `all_reduce_perf`, `LICENSE.txt` and `SHA256SUMS` together. The executable
+is dynamically linked: supply compatible CUDA, Open MPI and NCCL shared libraries
+in the worker image. Verify checksums there. Keep the command name
+`all_reduce_perf`; the wrapper preserves that entry name even through a symlink.
+
+On a **CPU-only** Linux test host, run as a non-root user with Open MPI and two
+local slots. Use the same runtime libraries as the planned worker. If necessary,
+set `LD_LIBRARY_PATH` to the trusted library directories first.
+
+```sh
+python3 -B test/verify-trial.py bin/agent --benchmark "$PWD/bin/benchmark/all_reduce_perf"
+```
+
+This separate test launches two local processes through the wrapper with GPUs
+hidden. It expects one rank-zero banner with the pinned Git revision and both
+NCCL codes `23207`, a controlled device-enumeration failure on both ranks and
+an **incomplete** inspection. A serial build, missing libraries or an unrelated
+failure cannot substitute for this check. A pass proves only startup on that
+test host. It does not qualify a GPU driver, live image, network or collective.
+Do not run this negative control inside an existing MPI allocation.
+
 ## Prepare an existing worker pool
 
 - Use one, then two matching `Standard_ND96isr_H100_v5` or
@@ -45,8 +88,7 @@ For source-level decisions rather than synthetic log handling, see the
   No MIG, time slicing, fused adapters, port renaming or network plugins.
 - Pin the same image and driver on both workers. Use Open MPI, Python 3.10+,
   [NCCL 2.32.7-1](https://github.com/NVIDIA/nccl/tree/351f33fd087e0c4d0cfb99f1c61dc13da7996c28)
-  and [nccl-tests 2.22.0](https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20)
-  built with `MPI=1` from a clean Git checkout. Keep the name `all_reduce_perf`.
+  and [the checked MPI benchmark](#build-and-check-the-real-benchmark-before-allocating-gpus).
   Its [version header](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/Makefile)
   must identify the pinned commit, not `unknown` or a dirty build. Other log
   formats need separate qualification. The [upstream MPIJob](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/k8s/templates/mpi-job.yaml#L35-L60)

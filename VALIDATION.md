@@ -32,6 +32,23 @@ that it cannot count as NCCL evidence. The rehearsal checks concurrent rank
 lifetimes, process identity, both endpoint ordinals and file digests. It does
 **not** load CUDA or NCCL. Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
 
+### Native benchmark startup
+
+[Build and check the benchmark](docs/nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus)
+separately from the synthetic CI tests. A local, non-root Linux x86-64 build
+used Ubuntu 24.04, GCC 13.3, CUDA 12.9, Open MPI 4.1.6 and matching NCCL
+2.32.7 development/runtime packages. The pinned MPI executable contained
+`sm_90` device code and loaded `libmpi.so.40`, `libcudart.so.12` and
+`libnccl.so.2`. Two ranks reached NVIDIA's [device-report boundary](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/util.cu#L728-L792)
+without a GPU driver. The version banner matched the [test pin](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/Makefile#L86-L92);
+CUDA enumeration failed, so AGCO correctly withheld a result. A separate
+non-MPI build failed the startup check. No NCCL collective ran.
+
+In these builds CUDA 12.9 headers conflicted with the math declarations on a
+glibc 2.41 builder. The Ubuntu builder used glibc 2.39. A source-only header
+copy also lacked a required GPUNetIO header; use the full development package.
+These are observed build constraints, not a platform support matrix.
+
 ### Native NCCL path model
 
 **A local path can change even when vNUMA stays the same. Relabeling distinct

@@ -152,7 +152,9 @@ def run(args):
         start = datetime.now(timezone.utc)
         if plan is not None:
             require(start < timestamp(plan['expiresAt']), 'invalid_window')
-        result = subprocess.run([args.binary.resolve(), *ARGS], env=env, stdout=out, stderr=err)
+        # nccl-tests uses the basename of argv[0] in both report markers.
+        # Keep an absolute executable path without changing a symlink's name.
+        result = subprocess.run([args.binary.absolute(), *ARGS], env=env, stdout=out, stderr=err)
     end = datetime.now(timezone.utc)
     if local == 0:
         (folder / 'after.json').write_text(json.dumps(capture(agent, sku)))
