@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Do these workers share a leaf? | AGCO offline prototype</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f8;color:#172834;font:16px/1.46 system-ui,sans-serif}main{width:min(1030px,94%);margin:32px auto}h1{font-size:clamp(26px,4.3vw,42px);line-height:1.15;letter-spacing:-.04em;margin:8px 0}h2{font-size:20px;margin:0 0 8px}p{margin:7px 0 12px}.k,th{font-size:12px;font-weight:750;letter-spacing:.09em;text-transform:uppercase;color:#456072}.k{color:#07635b}header p{max-width:830px}section,aside{background:#fff;padding:20px;border-radius:14px;border:1px solid #d7e0e5}article{display:grid;grid-template-columns:1.25fr 1fr;gap:14px;margin:18px 0 14px}aside{background:#092f35;color:#fff}aside .k{color:#a1dfd0}aside h2{margin:6px 0;font-size:28px;letter-spacing:-.02em}aside p{font-size:15px}hr{border:0;border-top:1px solid #416469;margin:16px 0}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:10px 5px;border-bottom:1px solid #e2e9ea}td{font-variant-numeric:tabular-nums}tr.selected{background:#e3f4ee}td small{display:block}small,footer{color:#4f6571;font-size:13px}button,select{background:#fff;border:1px solid #bdcdd2;color:#182f37;padding:8px 11px;border-radius:8px;cursor:pointer;font:inherit;font-size:14px;font-weight:600}button:hover,select:hover{border-color:#08756c}button[aria-pressed=true],#advance{background:#08665e;border-color:#08665e;color:white}button:focus-visible,select:focus-visible{outline:3px solid #e88929;outline-offset:2px}.row{display:flex;gap:7px;flex-wrap:wrap;align-items:center}.field{display:grid;gap:6px}#controls{display:grid;grid-template-columns:1fr 1fr;gap:13px 18px;margin-bottom:14px}label{font-size:14px;font-weight:600}select{width:100%;max-width:100%}.tab{font-size:14px}#guide{margin:12px 0}footer{margin:13px auto 24px}#policy{margin:0}#note{margin:12px 0 0}#strips{display:grid;gap:5px}.rail{padding:7px 10px;background:#1b474b;border-radius:6px;font:14px/1.45 ui-monospace,monospace;overflow-wrap:anywhere}#start{margin-left:auto}.field:last-child{grid-column:1/-1}.sub{font-size:14px;color:#4f6571}button:disabled{cursor:default;opacity:.6}@media(max-width:740px){article,#controls{grid-template-columns:1fr}main{margin:18px auto}section,aside{padding:14px}td,th{font-size:13px;padding:7px 4px}#start{margin-left:0}table{table-layout:fixed}th:nth-child(4){width:32%}select{white-space:normal}}
+</style></head>
+<body><main>
+<header><div class="k">AGCO &nbsp; / &nbsp; Offline prototype &nbsp; / &nbsp; Synthetic data</div>
+<h1>Do these workers share a leaf?</h1>
+<p>Each rail is a separate set of network links. A leaf is the first switch on that path. Can we prefer a group of workers without treating a partial match or an old record as proof?</p></header>
+<article><section><div class="row"><h2>Port inventory</h2><button id="start">Reset</button></div>
+<div class="sub">Same PCI-to-rail layout on all four nodes. Shaded rows are the proposed workers.</div>
+<table><thead><tr><th>Node</th><th>Rail 0</th><th>Rail 1</th><th>Evidence</th></tr></thead><tbody id="inventory"></tbody></table>
+<p id="note" class="sub"></p></section>
+<aside aria-live="polite"><div class="k" id="group"></div><h2 id="verdict"></h2><div id="strips"></div><p id="reason"></p><hr><div class="k">Placement consequence</div><p id="policy"></p><p id="tier"></p></aside></article>
+<section id="controls"><div class="field"><label for="workers">Workers</label><select id="workers"><option>AB</option><option>AC</option><option>AD</option><option>ABC</option><option>ABD</option><option>ABCD</option></select></div>
+<div class="field"><label for="rails">Rails required by the job</label><select id="rails"><option value="01">Both rails</option><option value="0">Rail 0 only</option><option value="1">Rail 1 only</option><option value="">Not specified</option></select></div>
+<div class="field"><label for="event">Change the last worker</label><select id="event"><option value="normal">Original inventory</option><option value="expired">Record expired</option><option value="new">Node replaced</option><option value="epoch">Different snapshot</option><option value="duplicate">Duplicate port identity</option><option value="different">Different fabric</option><option value="untrusted">No trusted source</option><option value="unavailable">Rail 1 port down</option><option value="absent">Tier label missing</option><option value="stuck">Expired, label still present</option><option value="order">Record order reversed</option><option value="swapped">Swap leaf assignments</option></select></div>
+<div class="field"><label for="mode">Locality policy</label><select id="mode"><option value="prefer">Prefer a complete match</option><option value="require">Require a complete match</option><option value="observe">Observe only</option></select></div>
+<div class="field"><small>One evidence change at a time. The example assumes all other job constraints pass. Select a different worker group to clear the change.</small></div></section>
+<section><h2>Try a guided comparison</h2><div class="row" id="tabs"></div><p id="guide"></p><div class="row"><button id="advance"></button><button id="restart">Restart example</button></div></section>
+<footer>Planning aid only. No network calls, cluster access, or saved state. A shared leaf does not prove bandwidth, the selected adapter, or the packet route. This models a proposed policy, not a scheduler. The label example assumes Kueue v0.21.2.</footer>
+</main>
+<script>
+// Throwaway model: one candidate worker group, one port per required rail.
+function evaluate({workers,rails,event,mode}) {
+ const last=workers.slice(-1), selected=[...workers], required=[...rails];
+ const nodes={A:{0:'X',1:'Y'},B:{0:'X',1:'Y'},C:{0:'X',1:'Z'},D:{0:'X',1:null}};
+ const fault={expired:'Expired',new:'Replaced',epoch:'Other epoch',duplicate:'Ambiguous ID',different:'Fabric F2',untrusted:'Untrusted',unavailable:'Rail 1 down',absent:'No tier label',stuck:'Stale label',order:'Reordered',swapped:'Rewired'};
+ const read=id=>{
+   let pairs=Object.entries(nodes[id]);
+   if(id===last && event==='order')pairs.reverse();
+   if(id===last && event==='swapped')pairs=pairs.map(([r,v])=>[String(1-Number(r)),v]);
+   return Object.fromEntries(pairs);
+ };
+ const rows=Object.keys(nodes).map(id=>({id,ports:read(id),selected:selected.includes(id),label:(id===last && fault[event])||(id==='D'?'Partial':'Current')}));
+ const lines=required.map(r=>({rail:r,values:selected.map(id=>read(id)[r])}));
+ const invalid={stuck:'The label still exists, but its source has expired.',expired:'The record reached its expiry time.',new:'The machine identity changed. Match its new ports to a fresh inventory.',epoch:'Do not combine different snapshots.',duplicate:'A port identity cannot resolve to two endpoints.',untrusted:'The switch data has no trusted owner.'};
+ let status='Match',reason='Every worker reaches the same leaf as its peers on each required rail.';
+ if(event==='different'){status='Ineligible';reason='The last worker is outside the permitted fabric, even if switch names agree.'}
+ else if(event==='unavailable' && required.includes('1')){status='Ineligible';reason='A required port is known to be down. This is a device constraint, not a missing leaf.'}
+ else if(!required.length){status='Unknown';reason='No rail contract was specified. An empty set is not a match.'}
+ else if(invalid[event]){status='Unknown';reason=invalid[event]+' The table shows the last report only.'}
+ else if(lines.some(l=>l.values.includes(null))){status='Unknown';reason='At least one required port has no verified leaf. Missing evidence is not a shared group.'}
+ else if(lines.some(l=>new Set(l.values).size>1)){status='Different';reason='The records are complete, but at least one required rail reaches different leaves.'}
+ const tier=event==='absent'?'Missing tier: the worker cannot count toward this topology-aware flavor, even with preferred placement.':event==='stuck'?'Stale label: a label check alone cannot see expiry. Stop using the tier and refresh before readmission.':'';
+ const action=status==='Ineligible'?'Exclude this group under every policy.':mode==='observe'?'Report the evidence. Do not change scheduling.':status==='Match'?(mode==='require'?'This group passes the locality gate.':'Prefer this group only if admission constraints also pass.'):mode==='require'?'Do not use this group. Wait for a verified fit or reach the job deadline.':'No locality bonus. Use the independent baseline only if eligible. An unlabelled node is not an automatic fallback.';
+ return {rows,lines,status,reason,action,tier};
+}
+</script>
+<script>
+const $=id=>document.getElementById(id), keys=['workers','rails','event','mode'];
+const demos=[
+ ['First leaf trap','X matches on rail 0. Switch the second worker, then inspect only the rail the job actually needs.',[['Compare A and C','workers','AC'],['Require a match','mode','require'],['Use rail 0 only','rails','0']]],
+ ['Missing evidence','A missing leaf is not a mismatch or a shared group. Watch what changes when a strict policy is selected.',[['Compare A and D','workers','AD'],['Require both','mode','require'],['Return to A and B','workers','AB']]],
+ ['Stale evidence','A worker name can survive a machine replacement. The old leaf names must not count.',[['Expire B','event','expired'],['Replace B','event','new'],['Restore fresh mapping','event','normal']]],
+ ['Rail identity','Reversing the order of records is harmless. Reassigning leaves to different rail IDs is not.',[['Reverse record order','event','order'],['Swap the leaves','event','swapped'],['Try another fabric','event','different']]],
+ ['Kueue labels','Assume a Kueue topology level for the worker group. Leaf evidence and the presence of a label are two separate checks.',[['Remove the label','event','absent'],['Keep a stale label','event','stuck'],['Refresh both','event','normal']]],
+ ['Whole group','All workers must agree. A single outlier or an unverified port changes the claim.',[['Add C','workers','ABC'],['Use D instead of C','workers','ABD'],['Mark D rail 1 down','event','unavailable']]]
+];
+let tab=0,step=0;
+function draw(){
+ const s=Object.fromEntries(keys.map(k=>[k,$(k).value]));const result=evaluate(s);
+ $('inventory').innerHTML=result.rows.map(r=>`<tr class="${r.selected?'selected':''}"><td><b>${r.id}</b></td><td>${r.ports[0]||'?'}</td><td>${r.ports[1]||'?'}</td><td>${r.label}</td></tr>`).join('');
+ $('group').textContent=[...s.workers].join(' + ')+' / '+$('rails').selectedOptions[0].text;
+ $('note').textContent='Baseline: fabric F1, snapshot 1, trusted current records. ? = missing leaf, not a missing port.';
+ $('verdict').textContent=result.status;
+ $('strips').innerHTML=result.lines.map(l=>`<div class="rail">Rail ${l.rail}: ${l.values.map((v,i)=>s.workers[i]+' > '+(v||'?')).join(' / ')}</div>`).join('');
+ $('reason').textContent=result.reason;$('policy').textContent=result.action;$('tier').textContent=result.tier;$('tier').hidden=!result.tier;
+ $('tabs').innerHTML=demos.map((d,i)=>`<button class="tab" data-index="${i}" aria-pressed="${tab===i}">${d[0]}</button>`).join('');
+ const d=demos[tab];$('guide').textContent=d?d[1]:'Free play. Choose an example to reset the inputs and follow its steps.';
+ $('advance').hidden=!d;$('restart').hidden=!d;
+ if(d){const next=d[2][step];$('advance').disabled=!next;$('advance').textContent=next?`${step+1}/${d[2].length}  ${next[0]}`:'Example complete';}
+}
+function start(i=0){tab=i;step=0;keys.forEach(k=>$(k).selectedIndex=0);draw()}
+$('tabs').onclick=e=>{if(e.target.dataset.index!==undefined) start(Number(e.target.dataset.index))};
+$('advance').onclick=()=>{const [,key,val]=demos[tab][2][step++];$(key).value=val;draw()};
+$('restart').onclick=()=>start(tab);$('start').onclick=()=>start();
+keys.forEach(k=>$(k).onchange=()=>{tab=-1;if(k==='workers')$('event').value='normal';draw()});start();
+</script></body></html>
