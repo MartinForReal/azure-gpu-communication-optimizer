@@ -97,6 +97,7 @@ def check_worker_filters(bundle):
     launch = env | {'AGCO_TRIAL_POD_UID': 'pod-replacement'}
     select('candidate', None, request=replacement, launch=launch)
     replacement['workers'][1]['grant']['peerPodUIDs'] = ['pod-replacement']
+    select('candidate', None, request=replacement)  # Original Pod UID must not be reused.
     select('candidate', '=mlx5_ib6:1:0,mlx5_ib7:1:1', request=replacement, launch=launch)
     for field, value in [('podUID', None), ('podUID', 'unknown'), ('podUID', 'bad/uid'),
                          ('peerPodUIDs', None), ('peerPodUIDs', ['pod-worker-1', 'pod-worker-2']),
@@ -116,9 +117,7 @@ def check_worker_filters(bundle):
     select('candidate', None, request=stale)
     select('control', None, request=stale)
     unchanged = deepcopy(bundle)
-    for worker in unchanged['workers']:
-        worker['grant']['nicPCI'].pop()
-        worker['grant']['nicGUIDs'].pop()
+    drop_extra_grants(unchanged['workers'])
     select('candidate', None, mode='--suggest-hcas', request=unchanged)
 
 
