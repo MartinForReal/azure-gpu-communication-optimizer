@@ -5,12 +5,6 @@
 !LICENSE
 !profiles/
 !profiles/**
-!topology/
-!topology/*.go
 !chart/
 chart/*
 !chart/profiles.json
-!chart/catalog.go
-!examples/
-examples/*
-!examples/topology-evidence.json

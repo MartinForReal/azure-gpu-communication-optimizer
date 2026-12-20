@@ -1,6 +1,4 @@
 {{- $skus := list -}}
-{{- if or (not (kindIs "bool" .Values.provider.enabled)) (not (kindIs "bool" .Values.provider.railInventory)) }}{{ fail "provider settings must be boolean" }}{{ end -}}
-{{- if and .Values.provider.railInventory (not .Values.provider.enabled) }}{{ fail "railInventory requires provider.enabled" }}{{ end -}}
 {{- range $family, $profile := .Files.Get "profiles.json" | fromJson -}}
   {{- $skus = concat $skus $profile.skus -}}
 {{- end -}}
@@ -13,6 +11,8 @@
 {{- if not (has $policy (list "opt-in" "auto")) }}{{ fail "injection.policy must be opt-in or auto" }}{{ end -}}
 {{- if and (eq $policy "auto") (eq (toString .Values.admission.enabled) "true") }}{{ fail "auto requires admission.enabled=false" }}{{ end -}}
 {{- if not (regexMatch "^[0-9]{2}$" (toString .Values.nriIndex)) }}{{ fail "nriIndex must have two digits" }}{{ end -}}
+{{- if not (and (kindIs "bool" .Values.ibMetrics) (kindIs "bool" .Values.nfd.enabled) (kindIs "bool" .Values.nfd.railInventory)) }}{{ fail "ibMetrics, nfd.enabled and nfd.railInventory must be boolean" }}{{ end -}}
+{{- if and .Values.nfd.railInventory (not .Values.nfd.enabled) }}{{ fail "railInventory requires nfd.enabled" }}{{ end -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -56,6 +56,15 @@ spec:
             - --sku={{ .Values.sku }}
             - --inference={{ .Values.inference }}
             - {{ printf "--exclude=%s" (append .Values.excludedNamespaces .Release.Namespace | join ",") | quote }}
+            {{- if .Values.ibMetrics }}
+            - --ib-metrics
+            {{- end }}
+            {{- if .Values.nfd.enabled }}
+            - --nfd-dir=/host-features
+            {{- end }}
+            {{- if .Values.nfd.railInventory }}
+            - --rail-inventory=/host-rails/inventory.json
+            {{- end }}
           securityContext:
             runAsUser: 0
             privileged: false
@@ -78,42 +87,13 @@ spec:
             - {name: sys, mountPath: /host-sys, readOnly: true}
             - {name: gpus, mountPath: /host-gpus, readOnly: true}
             - {name: state, mountPath: /var/lib/azure-gpu-topology}
-        {{- if .Values.provider.enabled }}
-        - name: topology-provider
-          image: {{ .Values.image | quote }}
-          args:
-            - --topology-provider
-            - --sysfs=/host-sys
-            - --sku={{ .Values.sku }}
-            {{- if .Values.provider.railInventory }}
-            - --rail-file=/etc/agco/rails.json
+            {{- if .Values.nfd.enabled }}
+            - {name: features, mountPath: /host-features}
             {{- end }}
-          securityContext:
-            runAsUser: 0
-            privileged: false
-            readOnlyRootFilesystem: true
-            allowPrivilegeEscalation: false
-            capabilities: {drop: ["ALL"]}
-            seccompProfile: {type: RuntimeDefault}
-          resources:
-            requests: {cpu: 20m, memory: 32Mi}
-            limits: {memory: 128Mi}
-          volumeMounts:
-            - {name: sys, mountPath: /host-sys, readOnly: true}
-            - {name: provider, mountPath: /run/agco}
-            {{- if .Values.provider.railInventory }}
-            - {name: rails, mountPath: /etc/agco, readOnly: true}
+            {{- if .Values.nfd.railInventory }}
+            - {name: rails, mountPath: /host-rails, readOnly: true}
             {{- end }}
-        {{- end }}
       volumes:
-        {{- if .Values.provider.enabled }}
-        - name: provider
-          hostPath: {path: /run/agco, type: DirectoryOrCreate}
-        {{- if .Values.provider.railInventory }}
-        - name: rails
-          hostPath: {path: /etc/agco, type: DirectoryOrCreate}
-        {{- end }}
-        {{- end }}
         - name: nri
           hostPath: {path: /var/run/nri, type: Directory}
         - name: sys
@@ -122,3 +102,11 @@ spec:
           hostPath: {path: /proc/driver/nvidia/gpus, type: Directory}
         - name: state
           hostPath: {path: /var/lib/azure-gpu-topology, type: DirectoryOrCreate}
+        {{- if .Values.nfd.enabled }}
+        - name: features
+          hostPath: {path: /etc/kubernetes/node-feature-discovery/features.d, type: Directory}
+        {{- end }}
+        {{- if .Values.nfd.railInventory }}
+        - name: rails
+          hostPath: {path: /etc/azure-gpu-topology/rails, type: Directory}
+        {{- end }}

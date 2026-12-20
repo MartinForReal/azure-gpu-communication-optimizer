@@ -1,0 +1,372 @@
+"""Join private benchmark evidence without returning host or device identifiers."""
+
+from datetime import timedelta
+import hashlib
+import io
+from pathlib import Path
+import re
+from typing import NamedTuple
+
+from nccl_channels import NCCL_VERSION, connector_key, parse_graph, parse_rank
+from nccl_results import parse_results
+from trial_input import read_input
+from trial_profile import MODES, PROFILE, Withheld, check_plan, counter_delta, require, timestamp, valid_id
+from trial_worker import check_snapshot, evidence_bytes, load
+
+
+class RankCapture(NamedTuple):
+    worker: int
+    folder: Path
+    record: dict
+
+
+class Endpoint(NamedTuple):
+    slot: int
+    rail: int | None
+    gdr: bool
+
+
+class Analysis(NamedTuple):
+    report: dict
+    workload: str
+    communicator: str
+    inputs: dict
+    edges: dict | None
+    groups: dict
+
+
+def roster(roots):
+    require(1 <= len(roots) <= 2, 'unsupported_layout')
+    ranks = {}
+    for index, root in enumerate(roots):
+        local = set()
+        for folder in root.glob('rank-*'):
+            record = load(folder / 'record.json')
+            rank = record['rank']
+            require(type(rank) is int and folder.name == f'rank-{rank}' and rank not in ranks
+                    and type(record['localRank']) is int and len(ranks) < 16, 'invalid_rank')
+            local.add(record['localRank'])
+            ranks[rank] = RankCapture(index, folder, record)
+        records = [r.record for r in ranks.values() if r.worker == index]
+        count = len(records)
+        require(1 <= count <= 8 and local == set(range(count))
+                and all(r['localSize'] == count for r in records), 'incomplete_ranks')
+    require(len(ranks) >= 2 and set(ranks) == set(range(len(ranks))) and all(
+        type(rec['world']) is int and rec['world'] == len(ranks)
+        and type(rec['localSize']) is int and rec['localSize'] * len(roots) == len(ranks)
+        for _, _, rec in ranks.values()), 'incomplete_ranks')
+    # Even the last starter must have participated before the first rank exited.
+    starts, ends = [], []
+    for _, _, rec in ranks.values():
+        start, end = timestamp(rec['startedAt']), timestamp(rec['endedAt'])
+        require(start < end, 'invalid_interval')
+        if rec['plan'] is not None:
+            expiry = timestamp(rec['plan']['expiresAt'])
+            require(start < expiry <= start + timedelta(minutes=3), 'invalid_window')
+        starts.append(start)
+        ends.append(end)
+    require(max(starts) < min(ends), 'disjoint_ranks')
+    return ranks
+
+
+def evidence(path, record):
+    raw = evidence_bytes(path)
+    require(hashlib.sha256(raw).hexdigest() == record['files'][path.name], 'changed_capture')
+    return raw
+
+
+def read_rank(folder, record, reasons):
+    try:
+        raw = evidence(folder / 'nccl.log', record).decode('utf-8')
+        log = parse_rank(raw)
+    except (OSError, ValueError):
+        raise Withheld('invalid_rank_log') from None
+    require(log['rank'] == record['rank'] and log['world'] == record['world'], 'wrong_rank_log')
+    policy = MODES[record['mode']]
+    adapters = []
+    if policy.inspect_groups:
+        selected = sorted((n['rail'], n['port'].split(':')[0]) for n in record['plan']['nics'].values()
+                          if n['rail'] is not None)
+        adapters = [name for _, name in selected]
+    graph = parse_graph(raw, adapters, policy.tagged)
+    log['groups'] = graph['groups']
+    if graph['conflict']:
+        reasons.add('conflicting_rail_groups')
+    expected = [] if record['xmlSha256'] is None else [record['xmlPath']]
+    require(graph['files'] == expected, 'topology_load_mismatch')
+    plan = record['plan']
+    if plan is not None:
+        require(log['filter'] == plan['hcaFilter'], 'wrong_effective_filter')
+        if policy.filtered:
+            expected_ports = {n['port'] for n in plan['nics'].values() if n['rail'] is not None}
+            if log['ibPorts'] != expected_ports:
+                reasons.add('hca_set_mismatch')
+        # A compiled default may be silent; an explicit or contradictory
+        # setting may not. The ENV line is the policy, not the winning graph.
+        if policy.compare_cross_nic or graph['policies'] or plan['crossNic'] != 2:
+            wanted = f"set by environment to {plan['crossNic']}."
+            require(graph['policies'] == [wanted], 'wrong_effective_cross_nic')
+    if policy.compare_cross_nic:
+        if graph['imported'] or not graph['winners'] <= {0, policy.cross_nic}:
+            reasons.add('uncontrolled_graph')
+        if graph['fallback']:
+            reasons.add('graph_fallback')
+    return log
+
+
+def inventory(folder, record, seen, used_gpus):
+    before, after = (read_input(io.BytesIO(evidence(folder / name, record)))
+                     for name in ('before.json', 'after.json'))
+    plan = record['plan']
+    local_only = record['world'] == record['localSize']
+    for snapshot in (before, after):
+        check_snapshot(snapshot, record['sku'], local_only)
+        if plan is not None:
+            require(plan['sku'] == record['sku'] and record['xmlSha256'] == PROFILE['sha256'],
+                    'wrong_topology')
+            check_plan(plan, record['mode'], record['target'], record['localSize'], snapshot,
+                       timestamp(record['startedAt']))
+    ports, gpus, identities = {}, {}, {}
+    for pci, device in after['devices'].items():
+        prior = before['devices'][pci]
+        slot = int(device['localityGroup'].split('-')[1])
+        if device['kind'] == 'gpu':
+            if pci in used_gpus and (plan is None or pci in plan['gpus']):
+                uuid = device['uuid'].lower()
+                require(uuid and prior['uuid'].lower() == uuid and uuid not in seen, 'gpu_changed')
+                seen.add(uuid)
+                identities[pci] = uuid
+                gpus[pci] = slot
+            continue
+        if local_only or (plan is not None and pci not in plan['nics']):
+            continue
+        port, = device['ports']
+        name = f"{port['adapter']}:{port['number']}"
+        guid = port.get('guid')
+        require(name not in ports and guid and guid not in seen, 'ambiguous_port')
+        seen.add(guid)
+        identities[pci] = (guid, name)
+        require(port['state'] == '4: ACTIVE' and port['layer'] == 'InfiniBand', 'port_changed')
+        delta = counter_delta(prior, port)
+        ports[name] = dict(slot=slot, railIndex=plan['nics'][pci]['rail'] if plan else None,
+                           send=0, receive=0, txBytes=None, rxBytes=None)
+        if delta is not None:
+            ports[name].update(delta)
+    return gpus, ports, identities
+
+
+def transport(ranks, logs, inventories, mode, reasons):
+    counts = {key: 0 for key in ('ib', 'socket', 'roce', 'other', 'gdr', 'proxy', 'crossRail', 'nonlocal')}
+    edges = {}
+    paths = [[] for _ in inventories]
+    for rank in sorted(logs):
+        log = logs[rank]
+        worker = ranks[rank].worker
+        gpus, ports = inventories[worker]
+        selected = {'send': set(), 'receive': set()}
+        for ch in log['channels']:
+            direction = ch['direction']
+            key = connector_key(ch)
+            peer = ch['receiver'] if direction == 'send' else ch['sender']
+            require(logs[peer]['nvml'] == ch['peerNvml'], 'peer_gpu_mismatch')
+            if ranks[ch['sender']].worker == ranks[ch['receiver']].worker:
+                reasons.add('intra_worker_net')
+            edge = edges.setdefault(key, {})
+            edge[direction] = None  # Observed, even if the port or rail cannot be resolved.
+            counts[ch['transport']] += 1
+            if ch['transport'] != 'ib':
+                reasons.add('non_ib_channel')
+                continue
+            counts['gdr'] += int(ch['gdr'])
+            if not ch['gdr']:
+                reasons.add('non_gdr_channel')
+            if ch['proxy'] is not None:
+                counts['proxy'] += 1
+                reasons.add('proxy_path')
+                continue
+            port = ports.get(ch['port'])
+            if port is None:
+                reasons.add('unassigned_port')
+                continue
+            port[direction] += 1
+            selected[direction].add(port['slot'])
+            if port['slot'] != gpus[log['gpu']]:
+                counts['nonlocal'] += 1
+                reasons.add('nonlocal_port')
+            rail = port['railIndex']
+            if mode != 'baseline' and ch['rail'] != (rail if MODES[mode].tagged else None):
+                reasons.add('rail_tag_mismatch')
+            edge[direction] = Endpoint(port['slot'], rail, ch['gdr'])
+        paths[worker].append(dict(rank=rank, gpuSlot=gpus[log['gpu']],
+                                  sendSlots=sorted(selected['send']), receiveSlots=sorted(selected['receive'])))
+    complete = bool(edges) and len(inventories) == 2
+    unknown_rails = False
+    for endpoints in edges.values():
+        if set(endpoints) != {'send', 'receive'}:
+            reasons.add('unpaired_channel')
+            complete = False
+        elif None in endpoints.values():
+            complete = False
+        elif any(end.rail is None for end in endpoints.values()):
+            unknown_rails = True
+        elif endpoints['send'].rail != endpoints['receive'].rail:
+            counts['crossRail'] += 1
+    if counts['crossRail']:
+        reasons.add('different_rail_endpoints')
+    workers = []
+    for index, (_, ports) in enumerate(inventories):
+        rows = sorted(ports.values(), key=lambda p: (p['railIndex'] is None, p['railIndex'], p['slot']))
+        if len(inventories) == 2:
+            if not all(any(p[direction] for p in rows) for direction in ('send', 'receive')):
+                reasons.add('missing_ib_channels')
+            for port in rows:
+                if port['railIndex'] is not None and not (port['send'] or port['receive']):
+                    reasons.add('unused_required_rail')
+                if port['txBytes'] is None or port['rxBytes'] is None:
+                    reasons.add('invalid_counter_interval')
+                elif (port['send'] and not port['txBytes']) or (port['receive'] and not port['rxBytes']):
+                    reasons.add('idle_channel_port')
+                elif not (port['send'] or port['receive']) and (port['txBytes'] or port['rxBytes']):
+                    reasons.add('unexplained_port_activity')
+        workers.append({'ports': rows, 'paths': paths[index]})
+    if not complete or unknown_rails:
+        counts['crossRail'] = None
+    return counts, workers, edges if complete else None
+
+
+def analyze(roots):
+    ranks = roster(roots)
+    base = ranks[0].record
+    mode = base['mode']
+    require(mode in MODES and (base['plan'] is None) == (mode == 'baseline'), 'invalid_mode')
+    require(mode == 'baseline' or len(roots) == 2, 'unsupported_layout')
+    try:
+        result = parse_results(evidence(ranks[0].folder / 'stdout.txt', base).decode('utf-8'))
+    except (OSError, ValueError):
+        raise Withheld('invalid_results') from None
+    require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
+    reasons = set()
+    logs, inventories, seen = {}, [], set()
+    targets, inputs, groups = [], {}, {}
+    for i in range(len(roots)):
+        local = [(folder, rec) for w, folder, rec in ranks.values() if w == i]
+        leader, first = next((folder, rec) for folder, rec in local if rec['localRank'] == 0)
+        target = first['target']
+        require(all(valid_id(target[k]) for k in ('workload', 'podUID', 'instance'))
+                and target['workload'] == base['target']['workload']
+                and all(t['instance'] != target['instance'] and t['podUID'] != target['podUID']
+                        for t in targets), 'mixed_workers')
+        targets.append(target)
+        if base['plan'] is not None:
+            require(all(first['plan'][k] == base['plan'][k] for k in ('cohort', 'placement', 'crossNic')),
+                    'mixed_cohort')
+        used_gpus = {result['gpus'][rec['rank']] for _, rec in local}
+        gpus, ports, identities = inventory(leader, first, seen, used_gpus)
+        inventories.append((gpus, ports))
+        used, pids = set(), set()
+        host = result['processes'][first['rank']].host
+        for folder, record in local:
+            require(record['target'] == target and record['plan'] == first['plan'] and
+                    all(record[key] == base[key] for key in ('mode', 'sku', 'xmlSha256')), 'mixed_attempt')
+            end = timestamp(record['endedAt'])
+            if record['plan'] is not None and end >= timestamp(record['plan']['expiresAt']):
+                reasons.add('expired_during_run')
+            if type(record['exitCode']) is not int or record['exitCode'] != 0:
+                reasons.add('failed_process')
+            rank = record['rank']
+            log = logs[rank] = read_rank(folder, record, reasons)
+            process = result['processes'][rank]
+            require(process.host == host and process.pid not in pids
+                    and log['process'] == f'{host}:{process.pid}'
+                    and log['cuda'] == process.cuda == record['localRank'], 'wrong_rank_process')
+            pids.add(process.pid)
+            gpu = log['gpu']
+            require(gpu in gpus and gpu not in used and result['gpus'][rank] == gpu, 'gpu_mismatch')
+            used.add(gpu)
+            plan = record['plan']
+            require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
+            selection = (log['filter'], log['ibPorts'])
+            if plan:
+                # Retain every input except the one deliberately varied in this pair.
+                fixed = plan['hcaFilter'] if MODES[mode].compare_cross_nic else plan['crossNic']
+                selection = (fixed, plan['nics'], plan['placement'])
+            inputs[rank] = (target['instance'], record['localRank'], record['sku'], gpu, identities,
+                            record['setupSha256'], selection)
+        observed = {logs[rec['rank']]['groups'] for _, rec in local}
+        if len(observed - {None}) > 1:
+            reasons.add('conflicting_rail_groups')
+        groups[target['instance']] = observed.pop() if len(observed) == 1 else None
+    require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
+    if not result['correct']:
+        reasons.add('incorrect_result')
+    counts, workers, edges = transport(ranks, logs, inventories, mode, reasons)
+    for target, worker in zip(targets, workers, strict=True):
+        group = groups[target['instance']]
+        worker['railGroupCount'] = len(set(group)) if group else None
+        if group is None and MODES[mode].compare_cross_nic:
+            reasons.add('unknown_rail_groups')
+    digest = base['xmlSha256']
+    report = dict(
+        kind='nccl_trial_capture', mode=mode, ranks=len(ranks), nccl=result['nccl'],
+        scope='one_worker' if len(roots) == 1 else 'two_workers',
+        topology='absent' if digest is None else 'reference' if digest == PROFILE['sha256'] else 'other',
+        status='diagnostic_only' if reasons else 'observed', reasons=sorted(reasons),
+        correct=result['correct'], rows=result['rows'], channels=counts, workers=workers,
+    )
+    return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs, edges, groups)
+
+
+def inspect(roots):
+    return analyze(roots).report
+
+
+def connector_delta(a, b):
+    # A numeric rail tag alone is not a different port. Match the two actual
+    # connector endpoints by channel, connection, sender rank and receiver rank.
+    if a is None or b is None:
+        return None
+    common = a.keys() & b.keys()
+    ports = gdr = 0
+    for key in common:
+        ports += any(a[key][d].slot != b[key][d].slot for d in ('send', 'receive'))
+        gdr += any(a[key][d].gdr != b[key][d].gdr for d in ('send', 'receive'))
+    return dict(added=len(b) - len(common), removed=len(a) - len(common), common=len(common),
+                portChanges=ports, gdrChanges=gdr)
+
+
+def pair(control, candidate):
+    before, after = analyze(control), analyze(candidate)
+    require(before.workload != after.workload and before.communicator != after.communicator,
+            'reused_attempt')
+    a, b = before.report, after.report
+    control_mode, candidate_mode = MODES[a['mode']], MODES[b['mode']]
+    mode = control_mode.experiment
+    if mode == 'xml':
+        matched = a['topology'] == 'absent' and b['topology'] == 'reference'
+    else:
+        matched = (control_mode.arm, candidate_mode.arm) == ('control', 'candidate')
+    require(matched and mode == candidate_mode.experiment and a['ranks'] == b['ranks'], 'unmatched_arms')
+    require(before.inputs == after.inputs, 'unmatched_inputs')
+    grouping_changed = None
+    if None not in before.groups.values() and None not in after.groups.values():
+        grouping_changed = before.groups != after.groups
+        require(not control_mode.compare_cross_nic or not grouping_changed, 'unmatched_rail_groups')
+
+    def rank_ports(run):
+        return {path['rank']: path for worker in run['workers'] for path in worker['paths']}
+
+    reasons = sorted(set(a['reasons'] + b['reasons']))
+    # A measured bad path is a useful control, unlike missing or unsafe evidence.
+    # Keep the nonzero exit even when there is enough information to show a delta.
+    rows = []
+    known_control = {'non_gdr_channel', 'nonlocal_port', 'different_rail_endpoints', 'unused_required_rail'}
+    if not b['reasons'] and set(a['reasons']) <= known_control:
+        for left, right in zip(a['rows'], b['rows'], strict=True):
+            rows.append(dict(bytes=left['bytes'],
+                             timeChangePct=round(100 * (right['timeUs'] / left['timeUs'] - 1), 3),
+                             busBwChangePct=round(100 * (right['busBw'] / left['busBw'] - 1), 3)))
+    return dict(kind='nccl_trial_pair', experiment=mode, rankPortsChanged=rank_ports(a) != rank_ports(b),
+                status='diagnostic_only' if reasons else 'observed', reasons=reasons, rows=rows,
+                railGroupingChanged=grouping_changed, connectorDelta=connector_delta(before.edges, after.edges),
+                control=a['channels'], candidate=b['channels'],
+                controlReasons=a['reasons'], candidateReasons=b['reasons'])

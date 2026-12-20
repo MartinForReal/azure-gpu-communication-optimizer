@@ -148,10 +148,10 @@ chmod +x agco &amp;&amp; ./agco --profile --sku Standard_ND96isr_H100_v5</code><
           <article><b>03</b><h3>Mount the topology</h3><p>NCCL gets a read-only XML file. Optional NIXL and vLLM hints require an unambiguous GPU–NIC pair. NDv4 uses shared bridges, so AGCO skips those hints.</p></article>
         </div>
         <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/user-guide.md#automatic-injection-and-dra">Configure automatic injection for DRA <svg class="icon"><use href="#external"/></svg></a>
-        <p>The released agent works after allocation. These source-only tools help you inspect devices and request placement before a job starts.</p>
-        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/topology-information-provider.md#map-one-node">Map GPU and IB PCI addresses (source build) <svg class="icon"><use href="#external"/></svg></a>
-        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/local-provider.md">Share local topology and inspect IB traffic (source build) <svg class="icon"><use href="#external"/></svg></a>
-        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/dra-scheduling.md#try-two-workers-offline">Try two workers offline: DRA pairs and Kueue placement (source build) <svg class="icon"><use href="#external"/></svg></a>
+        <p>Kubernetes assigns devices. AGCO supplies topology at container start. If the assignment is already correct, keep your existing claim.</p>
+        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/diagnostics.md">Check assigned devices and observed IB ports (source build) <svg class="icon"><use href="#external"/></svg></a>
+        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/node-discovery.md">Explore optional NFD labels and IB metrics (source build) <svg class="icon"><use href="#external"/></svg></a>
+        <a class="text-link" href="https://github.com/MartinForReal/azure-gpu-communication-optimizer/blob/main/docs/dra-scheduling.md">Request a GPU and NIC with native Kubernetes DRA (no agent) <svg class="icon"><use href="#external"/></svg></a>
       </div>
     </section>
     <section id="validation" class="section">

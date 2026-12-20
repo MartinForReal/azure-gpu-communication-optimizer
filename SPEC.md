@@ -69,56 +69,52 @@ and recreating affected workloads. Preserve old files until no consumers remain.
 Non-goals: per-rank XML rewriting, custom scheduler/InferencePool controller,
 guaranteed injection, MIG/time-slice qualification, firmware or runtime changes.
 
-## Placement tools (unreleased)
+## One-shot diagnostics (source only)
 
-These are **standalone commands**, not a new mode of the DaemonSet.
-The inputs are independent. No command below registers with NRI, reads a
-kubeconfig, patches driver inventory or submits Kubernetes resources.
+[Inspect the path](docs/diagnostics.md) without an agent installation, NRI
+socket, kubeconfig, peer service or host writes. Require an explicit SKU.
 
-```text
-SKU profile + optional guest PCI inventory → --pci-map → device groups
-SKU profile + driver class and key names   → --claim   → template [+ Job]
-Node snapshot + trusted domain labels      → --placement → topology + flavor
-```
+- `--pci-map --profile` shows the reference. `--pci-map` joins local devices
+  to it by kind and guest PCI address. Keep guest NUMA separate from profile
+  NUMA. Never invent physical addresses, rails or switch membership.
+- `--check-path` compares one supplied exclusive GPU and NIC grant against
+  the profile, then a supplied adapter and port against the assigned NIC.
+  An unknown result is not a match. Counter values are cumulative per port.
 
-- [Device identity](docs/topology-information-provider.md#map-one-node): keep
-  the guest address and device kind. Group by profile bridge on one node,
-  never by vNUMA, device ordinal or an inferred physical host address.
-  `--profile` gives the model only. Inventory and peer replay are optional
-  diagnostics, not prerequisites for placement.
-- [Device selection](docs/dra-scheduling.md): require exclusive full devices
-  from two DRA classes. Exact selectors require both endpoints of each named
-  pair. Flexible modes match a driver-published or derived group per pair.
-  Reject ambiguous NDv4 groups. A standalone claim template cannot enforce
-  the SKU; the consuming Pod must constrain placement.
-- [Node selection](docs/fabric-placement.md): require the configured fabric
-  domain on matching Linux nodes. A switch hint from the optional NFD rule is
-  a preference, not a connectivity guarantee. The operator owns the labels,
-  queues and quotas. A snapshot does not reserve nodes or prove capacity.
+- [Offline rail comparison](docs/rail-comparison.md) joins complete NDv5
+  inventories to operator evidence. Only an explicit request with current
+  attested grants can produce a candidate NCCL filter. A filter is not a
+  runtime setting, rank binding, placement policy or proof of a speedup.
+  The optional [rail-ID experiment](docs/rail-comparison.md#compare-rail-identity-without-changing-ports)
+  varies NCCL rail identity while holding the HCA set fixed. [Worker output](docs/rail-comparison.md#select-a-worker-by-identity)
+  selects one value by workload attempt, machine incarnation and worker Pod
+  UID after validating the full group. The operator retains launch authority.
+- [Benchmark kit](docs/nccl-trial.md) for an operator-managed NDv5 allocation:
+  compare no XML vs reference XML, HCA pruning, explicit rail identity or
+  cross-NIC policy, one change per pair. Cross-NIC is a separate opt-in
+  `2` vs `0` experiment on two aligned workers with no existing override and
+  identical untagged HCA sets within each worker. Verify the effective policy
+  on every rank; distinguish rail grouping from directed connector changes.
+  `check` must not launch. Only `run` starts a fixed checked AllReduce in the
+  worker. An optional private, expiring `--worker-plan` binds
+  the workload, machine and Pod to a local grant. Preserve existing overrides.
+  Keep raw captures private. Offline inspection must join every rank, the
+  correct result, the loaded topology, both connector directions and traffic
+  on the same ports. Distinguish unknown evidence from an observed poor path.
+  Neither a channel log nor a byte delta establishes a performance improvement.
+- [Paired replay](docs/performance-replay.md) screens time to a correct result
+  including queueing and retries, separately from path evidence.
 
-Classic device plugins can still supply devices to the runtime agent. They
-do not consume these DRA constraints. Neither rendering nor scheduling proves
-driver preparation, GPUDirect RDMA use or higher bandwidth.
+## Ownership and roadmap
 
-## Local driver interface (unreleased)
-
-The [optional Linux provider](docs/local-provider.md) runs independently of
-NRI. It must never require a service account, open a TCP listener or write
-driver-owned objects. The chart must leave it off by default and scope the
-opt-in sidecar to the existing supported GPU nodes. The provider can publish
-only a complete profile-matched guest GPU and native IB inventory.
-
-1. Publish a versioned, expiring JSON snapshot atomically to a private host
-   directory and serve the same data on a read-only Unix socket. Prevent
-   competing writers. Withdraw on inventory failure and orderly shutdown.
-   Consumers must reject expired data, including files left by a crash.
-2. The Go library must retain real PCI domains and plugin IDs. For a unique
-   active pair, expose the same group to both DRA drivers, return only an
-   available NIC ID to a classic plugin with a known GPU grant, or check the
-   actual pair before CNI setup. Never fabricate NUMA, substitute a grant,
-   or treat this library as an atomic classic allocator.
-3. Report cumulative port traffic when available. Use only fresh external
-   inventory bound to an active port's BDF and unique GUID for rail and switch
-   information. If rejected, omit all such hints without losing local mapping.
-   Compare an explicitly supplied allocation and observed port separately.
-   Counters do not establish per-workload attribution or a bandwidth gain.
+1. Keep existing workload allocations when correct. For new pairing requirements,
+   [use native DRA](docs/dra-scheduling.md). The workload owns the template;
+   Kubernetes owns claim generation and allocation. Drivers own inventory and
+   device preparation. No AGCO admission hook for claims, driver SDK, node
+   API writes, queue configuration or second topology daemon. The optional
+   [NFD feature file](docs/node-discovery.md) advertises node inventory only.
+2. Validate the reference against real driver attributes, then compare the
+   allocation with the observed port on the same host. Verify alpha feature
+   availability separately. Keep classic device plugin support at runtime.
+3. Benchmark XML delivery with identical grants before attributing any change
+   to scheduling. Measure inter-node placement separately under operator policy.

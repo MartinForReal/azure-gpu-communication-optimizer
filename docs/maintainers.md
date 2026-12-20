@@ -6,7 +6,7 @@ Use a clean Linux checkout, Go (CI pins 1.27.4), PowerShell 7.3+, Helm (CI
 pins 4.3.2), Python 3.10+, Docker and actionlint.
 
 ```sh
-gofmt -l ./*.go chart/*.go profiles/*.go topology/*.go  # expect no output
+gofmt -l ./*.go  # expect no output
 go mod tidy -diff
 go vet ./...
 go test -race -shuffle=on -cover ./...
@@ -23,21 +23,43 @@ It never pushes to GHCR. The Markdown check validates
 local file targets, not remote URLs or anchors. See [validation](../VALIDATION.md)
 for local NRI tests and [the pilot](aks-infiniband-pilot.md) for hardware gates.
 
-### Placement checks
+### When changing rail evidence or GPU pairing
 
-Run the [provider smoke test](../VALIDATION.md#local-provider-validation)
-with the same binary that you intend to package. Keep the chart's SKU list,
-profile parser and driver SDK in sync; they share the embedded catalog.
+Follow [the acceptance matrix](rail-comparison.md#offline-replay) against a
+fresh Linux build. Exercise the JSON command through the reporting fixture,
+not imported comparison helpers. For each new failure mode keep a negative
+case and a neighboring valid control. Redact identifiers even on parse errors.
+When changing an NCCL trial, distinguish a smaller allowed port set from a
+change to rail identity. Keep the swapped-wiring and all-eight-granted controls.
+For worker-specific output, reverse the worker list, then replace only a Pod
+UID: the same target must keep its value after the reorder and receive no
+value after replacement. A replay verifies evidence handling; use the [hardware pilot](aks-infiniband-pilot.md)
+for performance claims.
 
-1. [Build from source](../README.md#build-and-inspect) and run the
-   [offline example](dra-scheduling.md#try-two-workers-offline) with `jq`.
-   Keep the fixture synthetic. Check the exact selectors, suspended two-worker
-   Job and placement levels together when profile or flag defaults change.
-2. [Chart verification](../test/verify-chart.sh) includes server-side dry runs
-   for exact and driver-attribute requests. This checks API acceptance only.
-3. For allocation changes, run the separate [scheduler test](../VALIDATION.md#scheduler-validation).
-   Preserve the busy-NIC negative control. Do not report the synthetic
-   allocation as a successful Pod start or a hardware benchmark.
+### When changing the benchmark, NCCL version or capture format
+
+Run [the rank rehearsal](nccl-trial.md#rehearse-before-reserving-gpus) as well as
+Python test discovery. Pin fixture changes to the producer's output, including
+its final lines. Exercise a nonlocal send with a local receive, a reset counter
+and a job that exits cleanly but reports wrong values. Swap only the result
+file, then change just a remote GPU ordinal in a coherent fixture: neither can
+qualify. Rehearse both matching inputs and a changed generation. A complete diagnostic is
+not a clean pair. For cross-NIC work, keep aligned and swapped layouts as
+separate controls. Check a channel permutation that preserves the rank's port
+set. Changes to the graph model or NCCL pin also need the [native CPU check](../VALIDATION.md#native-nccl-path-model).
+For build, MPI or result-header changes, run the [native startup check](../VALIDATION.md#native-benchmark-startup)
+on a CPU-only host. Test the [builder](../scripts/build-trial-benchmark.sh) and
+parser pins together. Keep the serial-build and dirty-checkout negatives, even
+when Git hides untracked files. A crash after a CUDA message must fail. Never put worker
+captures or real identifiers in fixtures.
+
+### Check the agent and examples separately
+
+1. Run [local diagnostics](../VALIDATION.md#local-diagnostics) and `python3 test/verify-reporting.py bin/agent` with the built binary.
+2. [Chart verification](../test/verify-chart.sh) checks the exact template
+   with a server-side dry run. This tests API acceptance only.
+3. For example changes, run the separate [scheduler test](../VALIDATION.md#scheduler-validation).
+   Preserve both negative controls. A grant does not establish device preparation.
 
 ## Maintenance
 

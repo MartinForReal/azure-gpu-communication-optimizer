@@ -1,46 +1,141 @@
 # Validation
 
-**Match the test to the question.** The offline example checks generated JSON.
-The scheduler test checks allocations on synthetic devices. The H200 test
-measures the runtime XML path, **not** the placement tools.
+**Test allocation separately from runtime routing.** The scheduler test runs
+without AGCO. The H200 results below measure XML delivery, not DRA scheduling.
 
-## Local provider validation
+## Local diagnostics
 
-On Linux, run `python3 test/verify-provider.py bin/agent` after the
-[source build](README.md#build-and-inspect). This starts a real provider
-on a Unix socket with synthetic GPU and IB directories, exercises the
-`--check-path` client with an explicitly supplied observation, reads the
-counter endpoint and checks cleanup. No drivers or hardware are required.
+After the [Linux build](README.md#build-and-inspect), run
+`python3 test/verify-diagnostics.py bin/agent`. The test compares both example
+selectors with the embedded profile. Synthetic sysfs tests distinguish a wrong
+allocation from a wrong observed port, check unavailable ports and counter
+overflow, reject malformed input and check the retired CLI flags.
 
-The Go suite also exercises atomic replacement, expiry and crash recovery,
-unavailable NICs, mismatched grants, unreadable ports, duplicate GUIDs inside
-and outside the profile, expiring rail hints and counter resets. These tests
-do not establish adoption by third-party drivers or identify traffic by Pod.
+Run `python3 test/verify-reporting.py bin/agent` for synthetic same-NUMA
+pairs, stale or mismatched rail inputs, cached IB metrics and NFD publication
+and cleanup. A separate offline NFD v0.20.1 worker (`-oneshot -no-publish`)
+read six generated labels and ignored an expired file. This did not test
+NFD master reconciliation, physical rails or production host mounts.
+
+Run the [multi-worker replay](docs/rail-comparison.md#offline-replay) for the
+cross-node join and grant filters. The [paired performance screen](docs/performance-replay.md)
+uses separate workload timings. Neither synthetic run qualifies real hardware.
+
+### NCCL trial rehearsal
+
+Run `python3 -B test/verify-trial.py bin/agent` on Linux. It calls the actual
+planner, worker wrapper and report commands with simulated rank processes and
+PCI reports from the synthetic agent fixture. It exercises one-worker controls,
+XML A/B, swapped IB wiring, explicit rail IDs, pruning and wrong-path diagnostics.
+`--mpi` adds a real localhost two-rank CPU Allreduce with Open MPI and verifies
+that it cannot count as NCCL evidence. The rehearsal checks concurrent rank
+lifetimes, process identity, both endpoint ordinals and file digests. It does
+**not** load CUDA or NCCL. Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
+
+### Native benchmark startup
+
+[Build and check the benchmark](docs/nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus)
+separately from the synthetic CI tests. A local, non-root Linux x86-64 build
+used Ubuntu 24.04, GCC 13.3, CUDA 12.9, Open MPI 4.1.6 and matching NCCL
+2.32.7 development/runtime packages. The pinned MPI executable contained
+`sm_90` device code and loaded `libmpi.so.40`, `libcudart.so.12` and
+`libnccl.so.2`. Two ranks reached NVIDIA's [device-report boundary](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/util.cu#L728-L792)
+without a GPU driver. The version banner matched the [test pin](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/Makefile#L86-L92);
+CUDA enumeration failed, so AGCO correctly withheld a result. A separate
+non-MPI build failed the startup check. No NCCL collective ran.
+
+In these builds CUDA 12.9 headers conflicted with the math declarations on a
+glibc 2.41 builder. The Ubuntu builder used glibc 2.39. A source-only header
+copy also lacked a required GPUNetIO header; use the full development package.
+These are observed build constraints, not a platform support matrix.
+
+### Native NCCL path model
+
+**A local path can change even when vNUMA stays the same. Relabeling distinct
+rails alone need not change a ring.** This optional CPU regression uses pinned
+[NCCL 2.32.7-1 source](https://github.com/NVIDIA/nccl/tree/351f33fd087e0c4d0cfb99f1c61dc13da7996c28).
+It is separate from the simulated log tests in CI. It does not measure speed.
+
+```text
+Same endpoints, same two CPU groups       Nearest NET choices per GPU
+NDv5 reference  GPU -- bridge -- IB       1 PIX     direct eligible
+Flat control    GPU -- CPU ---- 4 IB      4 PHB     direct ineligible
+```
+
+The [fixture](test/verify-nccl-model.py) attaches synthetic GPU and network
+records to a copy of the reference XML. The flat control removes only the
+intermediate bridges. It is a counterexample, not a claim about all Azure
+guests. All eight reference pairs were unique, including when two NIC device
+numbers were swapped. With the NIC capability off on one slot, seven kept
+their unique PIX path. These are [NCCL path and GDR decisions](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/paths.cc#L734-L877),
+not proof that a VM supports GPUDirect RDMA.
+
+The [host harness](test/nccl-model.cc) assumes working GPU peer access. The
+ring case adds synthetic NVSwitch links and calls NCCL's [local ring search](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1245-L1468)
+for one host of a multi-host job. With eight distinct effective rail IDs on
+one plane, assigning a different permutation of distinct IDs changed **none**
+of the eight local rank/NET sequences under either policy. For this fixture,
+`NCCL_CROSS_NIC=2` chose different start and end NICs on 8/8 local channels;
+`0` did so on 0/8. As a sensitivity check, assigning all eight ports one
+synthetic rail ID instead changed the strict search to 8/8 different endpoint
+NICs: the constraint is rail equality, not NIC equality. This is **not** a
+recommended assignment or a claim about a real fabric. None of these ratios
+are inter-host crossing counts: the
+[connect stage](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/connect.cc)
+can exchange rings. The test does not run that stage, device discovery, real
+peer checks, transport setup or any collective. Compare [both ends on real
+workers](docs/nccl-trial.md#did-nccl-actually-change-the-path) before tuning.
+
+From this checkout on Linux, supply a trusted, clean NVIDIA/NCCL checkout,
+CUDA 12.8 headers (including CRT, CCCL and NVML), GNU Make, G++ with C++17
+and Python 3.10+. Check the source pin yourself before running the build:
+
+```sh
+set -eu
+test "$(git -C "$NCCL_ROOT" rev-parse HEAD)" = 351f33fd087e0c4d0cfb99f1c61dc13da7996c28
+test -z "$(git -C "$NCCL_ROOT" status --porcelain)"
+sh test/run-nccl-model.sh "$NCCL_ROOT" "$CUDA_HOME/include"
+```
+
+The [optional builder](test/run-nccl-model.sh) compiles selected host-side
+translation units in a temporary directory. It does not fetch a dependency,
+link a GPU runtime or load your NCCL configuration. Use only the synthetic
+input generator. Do not feed it guest captures or reuse its mock NVML table in
+a worker. The hardware kit does not depend on this test.
 
 ## Scheduler validation
 
-The [two-worker walkthrough](docs/dra-scheduling.md#try-two-workers-offline)
-uses a synthetic NodeList and the embedded H100 profile. To test allocation
-separately, run the [disposable kind harness](test/verify-dra.py) with
-`python3 test/verify-dra.py bin/agent` from the repository root. See
-[prerequisites](docs/dra-scheduling.md#reproduce-the-scheduler-test).
+Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.
+The [harness](test/verify-dra.py) creates and deletes a disposable cluster
+using a private kubeconfig. It installs neither AGCO nor real device drivers.
 
-Two local runs used the Kubernetes 1.37.0 scheduler, synthetic ResourceSlices
-and the `DRADerivedAttributes` gate enabled. The observed results were:
+On kind (Kubernetes v1.37.0 node image, `DRADerivedAttributes` enabled), the
+real controller created claims from the [native templates](docs/dra-scheduling.md).
+The scheduler saw synthetic GPU and RDMA devices with distinct guest PCI roots.
+For group 05, the test kept the same two candidate devices in all four trials:
 
-- **Exact:** group `ndv5-04` allocated `gpu-04` and `nic-04`.
-- **Busy NIC:** reserving only `nic-02` left the exact group 02 Pod
-  unschedulable despite other free NICs. The scheduler did not substitute one.
-- **Flexible:** the derived claim received two distinct matched pairs and
-  the driver-attribute claim received a third. The choice of free groups is
-  not an ordering guarantee.
+```text
+Guest PCI root equality        -> Pending: pci0009:00 differs from pci0105:00
+Claim annotation only          -> Pending despite annotation reaching the claim
+Override + guest root selector -> Pending: selector still saw pci0105:00
+Override without that selector -> GPU 05 + NIC 05; both roots unchanged in slices
+```
 
-No real node drivers were registered. Device preparation stopped after
-allocation (`FailedPrepareDynamicResources`); no GPU workload ran. Separately,
-server-side dry runs checked Kueue v0.21.2 Topology and ResourceFlavor and
-NFD v0.20.1 NodeFeatureRule schemas. This does not test controller reconciliation,
-AKS support, real fabric connectivity or performance. For a live trial, check
-[each stage](docs/operations.md#where-did-the-worker-stop) before benchmarking.
+The [override](docs/dra-scheduling.md#override-a-misleading-pci-root-constraint)
+changes only the constraint's view. The normal templates then ran separately:
+
+```text
+Exact 04         -> GPU 04 + NIC 04
+Exact 04 again   -> Pending, even with pair 01 free
+Derived          -> GPU 01 + NIC 01
+Derived again    -> Pending, only GPU 02 and RDMA NIC 03 free
+```
+
+A non-RDMA candidate at NIC address 02 did not satisfy the request.
+The test checks claim status, binding and unschedulable conditions. It stops
+before device preparation. It does not establish AKS support, actual driver
+schemas, container start, connectivity or speed. For a live trial, inspect
+[each stage](docs/operations.md#where-did-the-worker-stop).
 
 ## Hardware validation (NDv5 H200, 2026-12-15)
 

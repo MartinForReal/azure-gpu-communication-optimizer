@@ -1,0 +1,315 @@
+# Run a controlled GPU-to-NIC trial
+
+**Start with two GPUs on one worker. Then use one GPU on each of two workers.**
+The first run tests GPU communication without a network requirement. The second
+exercises the local GPU-to-NIC path on both ends of a network connection. Only
+then add GPUs and rails. You can start without a switch map.
+
+```text
+One worker           GPU 0 ------- GPU 1              control, no IB claim
+Two workers          GPU -> NIC === IB === NIC -> GPU  check both endpoints
+Multiple rails       GPU -> NIC ==== 0 ==== NIC -> GPU compare one change
+                     GPU -> NIC ==== 1 ==== NIC -> GPU at a time
+
+Operator       check all ranks -> run all ranks -> inspect each run -> pair A/B
+Evidence       grant + XML       logs + counters   paths + #wrong     size deltas
+Decision       separate clock: submit -> wait -> retry if needed -> correct result
+```
+
+This is a **source-only community benchmark**, not an AKS feature or a change
+to the installed agent. `run` starts a real collective and consumes capacity.
+It does not allocate devices, schedule Pods or contact Kubernetes. Use a private,
+isolated allocation approved for the test. The operator owns launch and cleanup.
+
+## Rehearse before reserving GPUs
+
+On Linux, from this checkout with Python 3.10+ and a [fresh build](../README.md#build-and-inspect):
+
+```sh
+python3 -B test/verify-trial.py bin/agent
+# Optional: non-root, local Open MPI with mpicc and two slots
+python3 -B test/verify-trial.py bin/agent --mpi
+```
+
+The rehearsal uses synthetic PCI data, logs and results. `--mpi` also runs a
+real two-process **CPU** Allreduce on localhost. A CPU result must fail NCCL
+inspection. Neither command needs a cluster, GPU, RDMA device or live inventory.
+For source-level decisions rather than synthetic log handling, see the
+[optional native CPU model](../VALIDATION.md#native-nccl-path-model).
+
+### Build and check the real benchmark before allocating GPUs
+
+Use a trusted Linux x86-64 build environment, not the installed AGCO agent
+image. The [optional builder](../scripts/build-trial-benchmark.sh) compiles
+**only** MPI `all_reduce_perf` for H100/H200 (`sm_90`). It does not fetch
+packages or install a driver. The operator supplies a clean Git checkout of
+[nccl-tests 2.22.0](https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20),
+Git, GNU Make, G++, `readelf`, CUDA Toolkit with `nvcc` and `cuobjdump`, Open MPI
+and the matching **full** NCCL 2.32.7 development and runtime packages.
+A single `nccl.h` is insufficient. See [tested versions](../VALIDATION.md#native-benchmark-startup).
+
+```sh
+# Example Linux layout; use the actual absolute install roots, without spaces.
+export CUDA_HOME=/usr/local/cuda
+export NCCL_HOME=/usr
+export MPI_HOME=/usr/lib/x86_64-linux-gnu/openmpi
+# Set MPI_INCLUDE separately if mpi.h is not in $MPI_HOME/include.
+sh scripts/build-trial-benchmark.sh "$NCCL_TESTS_ROOT" "$PWD/bin/benchmark"
+(cd bin/benchmark && sha256sum -c SHA256SUMS)
+```
+
+Use a new output directory outside the source checkout of nccl-tests.
+The builder refuses existing output, untracked files and ignored build products.
+Copy `all_reduce_perf`, `LICENSE.txt` and `SHA256SUMS` together. The executable
+is dynamically linked: supply compatible CUDA, Open MPI and NCCL shared libraries
+in the worker image. Verify checksums there. Keep the command name
+`all_reduce_perf`; the wrapper preserves that entry name even through a symlink.
+
+On a **CPU-only** Linux test host, run as a non-root user with Open MPI and two
+local slots. Use the same runtime libraries as the planned worker. If necessary,
+set `LD_LIBRARY_PATH` to the trusted library directories first.
+
+```sh
+python3 -B test/verify-trial.py bin/agent --benchmark "$PWD/bin/benchmark/all_reduce_perf"
+```
+
+This separate test launches two local processes through the wrapper with GPUs
+hidden. It expects one rank-zero banner with the pinned Git revision and both
+NCCL codes `23207`, a controlled device-enumeration failure on both ranks and
+an **incomplete** inspection. Only the pinned device-enumeration exits (`2` for
+the expected CUDA error or `5` for zero visible devices) match. A serial
+build, missing libraries or a crash cannot substitute for this check. A pass proves only startup on that
+test host. It does not qualify a GPU driver, live image, network or collective.
+Do not run this negative control inside an existing MPI allocation.
+
+## Prepare an existing worker pool
+
+- Use one, then two matching `Standard_ND96isr_H100_v5` or
+  `Standard_ND96isr_H200_v5` Linux VMs. Confirm distinct hosts, exclusive full
+  GPUs, the intended IB allocation, peer connectivity and fabric authorization.
+  No MIG, time slicing, fused adapters, port renaming or network plugins.
+- Pin the same image and driver on both workers. Use Open MPI, Python 3.10+,
+  [NCCL 2.32.7-1](https://github.com/NVIDIA/nccl/tree/351f33fd087e0c4d0cfb99f1c61dc13da7996c28)
+  and [the checked MPI benchmark](#build-and-check-the-real-benchmark-before-allocating-gpus).
+  Its [version header](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/Makefile)
+  must identify the pinned commit, not `unknown` or a dirty build. Other log
+  formats need separate qualification. The [upstream MPIJob](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/k8s/templates/mpi-job.yaml#L35-L60)
+  is a launch pattern, not this image or command. Replace its unchecked test.
+- Provide `scripts/`, `chart/profiles.json`, `profiles/ndv5-topo.xml` and
+  `bin/agent` at `/opt/agco` in each worker. Verify the binary and test image
+  independently. The wrapper runs the supplied executables, not a shell string.
+  The agent needs the guest PCI sysfs and NVIDIA GPU UUIDs. Verify read access
+  to IB GID 0 and TX/RX counters for network tests. Synchronize clocks across workers. Keep the normal device
+  permissions. Do not mount the NRI socket or grant cluster access.
+- Use one MPI process per GPU. On each worker all ranks must see the **same**
+  ordered list of granted GPUs. Match the hostfile slots, actual grants and
+  local rank count. Keep CPU affinity, network settings and load fixed. Do not
+  set `NCCL_TESTS_*`, a debug file or conflicting debug settings. The cross-NIC
+  experiment rejects `NCCL_GRAPH_FILE`, `NCCL_GRAPH_DUMP_FILE` and `NCCL_TOPO_DUMP_FILE`
+  in the environment or NCCL configuration. Imported graphs can skip search;
+  collect dumps separately to avoid overwrites or a second XML load. The wrapper
+  sets `NCCL_DEBUG=INFO` and `NCCL_DEBUG_SUBSYS=INIT,NET,GRAPH,ENV` for the child.
+
+### Keep identity and captures private
+
+Give each worker an independent, trusted, read-only `/run/trial/id/` directory
+with three small text files (one opaque ID per file):
+
+- `workload`: one attempt ID common to all ranks. Change it on every attempt.
+- `instance`: the current machine incarnation, not the node name or ordinal.
+- `podUID`: this worker's live `metadata.uid` from the
+  [Downward API](https://kubernetes.io/docs/concepts/workloads/pods/downward-api/).
+
+Alternatively omit `--identity-dir` and provide `AGCO_TRIAL_WORKLOAD`,
+`AGCO_TRIAL_INSTANCE` and `AGCO_TRIAL_POD_UID` **in each rank's environment**.
+SSH may not preserve the worker Pod environment. Conflicting values fail.
+Never forward one worker's identity or HCA selection to all ranks via `-x`.
+
+Provide a separate writable private directory on **each worker** for each
+attempt. Retain it before worker cleanup. Do not combine both workers' rank
+folders under one path. Never publish raw output, plans, PCI reports, process
+environments or logs. The wrapper captures text, not `-J` JSON, which
+[can include the environment](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/util.cu#L280-L356).
+
+## 1. Establish the baseline
+
+On the trusted **launcher**, use Bash. Point `hosts` at the existing approved
+[Open MPI hostfile](https://github.com/open-mpi/ompi/blob/f84a10564b516962c89f956a4b5b98ddd711e30a/docs/man-openmpi/man1/mpirun.1.rst#L170-L458).
+For a one-worker run it must contain only that worker. Edit the SKU and paths
+as needed. `out` must be fresh on each worker; the example uses the same name
+on **separate** filesystems. First run `check` across the whole group. Do not
+start any rank if it fails.
+
+```bash
+set -euo pipefail
+umask 077
+hosts=/etc/mpi/hostfile
+nodes=1
+per=2
+out=/private/trial/local-01
+arm=(baseline --sku Standard_ND96isr_H100_v5)
+
+trial() {
+  mpirun --hostfile "$hosts" -np "$((nodes * per))" --map-by "ppr:${per}:node" \
+    --bind-to none --timeout 120 python3 -B /opt/agco/scripts/nccl-trial.py \
+    "$1" "${arm[@]}" --identity-dir /run/trial/id --output "$out" \
+    --agent /opt/agco/bin/agent --binary /opt/nccl_tests/build/all_reduce_perf
+}
+trial check
+trial run
+```
+
+`check` verifies the rank layout, target, inputs and guest snapshot. It does not
+run the collective or test the transport. `run` repeats the checks and starts:
+
+```text
+all_reduce_perf -b 16M -e 1G -f 4 -g 1 -t 1 -w 5 -n 20 -c 1 -d float -o sum
+```
+
+The process checks both buffer modes at 16, 64, 256 and 1,024 MiB. Local rank
+zero takes the before/after snapshots using `--pci-map`. Each `rank-N/` has
+private stdout, stderr, an NCCL log and an exit record. Preserve the bytes:
+per-file digests detect accidental file swaps. The inspector checks overlapping
+rank lifetimes and joins each reported host, process, GPU and connector peer
+before it shows a result. No overwrite. A failed
+rank, an MPI timeout or a missing record is not a successful sample.
+
+Repeat with `nodes=2`, `per=1` and the two-worker hostfile. Then try `per=2`
+or `per=8` on matching allocations. Refresh identity files and `out` each time.
+With **no rail inventory**, use `baseline` twice: A without any XML and B with
+the pinned reference XML, using [one delivery method](aks-infiniband-pilot.md).
+Keep both HCA settings identical. Verify the actual paths that NCCL opened.
+An A/B difference here measures topology configuration, not injection overhead.
+
+## 2. Test one network change
+
+Skip this step without trusted rail and leaf evidence. Start with the same
+reference XML in both arms. Prepare a fresh [two-worker input](rail-comparison.md#input-contract)
+for **each** attempt. Include [current grants and peer Pod UIDs](rail-comparison.md#select-a-worker-by-identity)
+and [native NCCL attestations](rail-comparison.md#compare-rail-identity-without-changing-ports)
+for every mode. The launcher accepts only 2.32.7. Inspect the normal JSON report
+first. Require `match` on all required leaves. Then require a valid plan for
+every worker in the arm. Never edit a plan to make it pass.
+
+```text
+Question             Planner flag         A                    B
+Exclude extra HCAs?  --suggest-hcas       prune-control        prune-candidate
+Name common rails?   --suggest-rail-ids   rail-control         rail-candidate
+Restrict crossing?   --compare-cross-nic  cross-control        cross-candidate
+```
+
+**Choose the test that can change a decision.** If every granted port is already
+local, skip pruning. If the control already gives each NIC a separate rail,
+assigning new numbers may make no difference. For symmetric wiring, try the
+[cross-NIC comparison](rail-comparison.md#compare-cross-nic-policy) separately.
+It holds the exact untagged port set fixed and changes the search policy from
+`2` to `0`. It requires `grant.nccl.crossNic=2`, `grant.nccl.crossNicUnset=true`
+on both workers and the same verified PCI-to-rail layout. Do not set the
+variable yourself. The wrapper sets it only for the child in those two modes.
+
+On the **operator** side select one plan per live target, using independent
+identity values and the same immutable cohort input. Every granted port on **both** workers
+must be active, including extra grants. This example selects the
+rail candidate. Use `control` for A. For the crossing test, substitute
+`--compare-cross-nic` and use `cross-control` or `cross-candidate` in `arm`.
+Keep the output in a fresh private directory.
+
+```bash
+umask 077
+AGCO_TRIAL_WORKLOAD="$attempt" AGCO_TRIAL_INSTANCE="$instance" AGCO_TRIAL_POD_UID="$uid" \
+  python3 -B scripts/compare-rails.py --suggest-rail-ids --worker-plan candidate \
+  < "$cohort" > "$private/plan.json"
+```
+
+Distribute **only** the matching file to each worker as `/run/trial/plan.json`.
+Discard all files if any selection fails, a peer changes or time runs out. The
+plan lasts at most three minutes from the earliest current observation, possibly
+less. Refresh before launch. The worker checks the local grant identities, active
+ports, arm, XML digest, config and deadline; the operator must still verify
+isolation, peer set, authorization, allocation and loaded library. Files and
+hashes check consistency, not authenticity. There is no cross-worker lock.
+
+Use `arm=(rail-candidate --plan /run/trial/plan.json)` with the launcher above.
+Set the appropriate arm, rank count and a fresh `out` for every run. Only this
+benchmark child can receive the planned `NCCL_IB_HCA`. The pruning control
+leaves it unset; the rail control and candidate use the same ports. A conflicting
+override stops the trial. **Rollback:** stop the trial and use the prior launch
+without the wrapper. No service restart or cluster rollback is needed.
+
+## 3. Inspect the evidence offline
+
+On a private analysis host keep the original one-directory-per-worker layout:
+
+```bash
+python3 -B scripts/nccl-trial.py inspect local/worker0
+python3 -B scripts/nccl-trial.py inspect A/worker0 A/worker1
+python3 -B scripts/nccl-trial.py inspect B/worker0 B/worker1
+python3 -B scripts/nccl-trial.py pair --control A/worker0 A/worker1 --candidate B/worker0 B/worker1
+```
+
+```text
+Example diagnostic (synthetic)
+rank 0   GPU slot 8  -> send slot 7    nonlocal_port
+                     <- receive slot 8 expected reference pair
+                          |
+                 Check rank-local NET device ID -> port -> TX/RX change
+```
+
+`slot` is the NDv5 reference group (1–8), **not** the CUDA index, HCA suffix,
+physical bridge or switch. `railIndex` is zero-based in the operator's requested
+order. A baseline cannot identify a physical rail. `crossRail: null` means
+unknown. A discovered RoCE port is not an IB connector. `roce` counts only
+selected RoCE endpoints. A socket fallback can have complete logs and still
+fail the IB check. Compare the [per-rank device list](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net_ib/init.cc#L638-L678)
+with [send and receive connectors](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net.cc#L314-L399).
+Counts are connector **endpoints**, except `crossRail`, which counts paired
+directed edges. `gdr` means GDRDMA setup, not proof of bytes bypassing the CPU.
+[Peer capabilities can still change the path](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net.cc#L450-L461).
+Port bytes include other users and control traffic. Use isolated windows and
+independent transport evidence. Never attribute a collective to a single counter.
+
+- **0 / `observed`:** the supported evidence checks passed. A one-worker control
+  is not an IB test. A two-worker baseline does not certify the allocation.
+- **1 / `diagnostic_only`:** inspect `reasons` for a missing channel direction,
+  proxy, fallback, nonlocal port, rail mismatch, idle/reset counter, noise, stale
+  grant or incorrect result. `incomplete` means the evidence cannot be joined:
+  check files, formats, identities and build pins. Preserve failed attempts.
+- **2:** invalid invocation. Use `--help`. Offline reports omit raw identities;
+  review even aggregate results before sharing.
+
+`pair` compares separate attempts on the same machines and rank-local devices.
+It compares the executable and recorded NCCL/CUDA settings, not the driver,
+actual load or queue policy. For XML it also compares the observed HCA filters
+and discovered native IB port sets. In filtered modes, a matching filter string
+with the wrong discovered IB ports gives `hca_set_mismatch`.
+For pruning and rail IDs it requires the same authority, fabric, generation and
+leaf assignments on all requested rails. A placement change is a separate test. Percent changes use `(B/A - 1) × 100` on **out-of-place** time and
+bus bandwidth at each size. Negative time change is faster. `rankPortsChanged`
+compares observed local port sets per direction, not physical routes. A known
+bad path in A can still show diagnostic deltas with exit 1. Incorrect results,
+missing evidence or a problematic B do not produce a clean pair.
+
+### Did NCCL actually change the path?
+
+- `workers[].railGroupCount` counts local NCCL groups for the tested ports,
+  not physical switches. `railGroupingChanged` compares which ports NCCL groups
+  together, not the ID numbers. These fields are `null` for missing or
+  conflicting graph evidence, baseline or pruning runs. The cross-NIC comparison
+  also requires a matching policy log per rank and unchanged groups across arms.
+  A positive graph import, fallback or incompatible winner disqualifies this
+  search. Policy `2` can still choose a non-crossing graph. An explicit NET
+  record contradicting a planned rail ID cannot produce a clean comparison.
+- `connectorDelta` matches directed edges by channel, connection, sender and
+  receiver. `added`/`removed` include channel renumbering. Of the `common` edges,
+  `portChanges` and `gdrChanges` count changes at either endpoint. A port can
+  change on a channel without changing the set of ports used by the rank.
+  `null` means no comparable complete direct IB edges, not zero changes.
+- When only the names changed and the connectors stayed identical, stop the
+  tag experiment. A change in connector setup is a reason to measure, not proof
+  that the workload transferred more data or completed sooner.
+
+**Do not select a default from one pair.** Repeat randomized blocks at equal load.
+Test placement across equivalent node pairs separately, holding local pairing
+fixed. Use [the queue-inclusive replay](performance-replay.md) with the original
+submission times, verification, failures and retries. The wrapper cannot observe
+queue time. Never substitute the `timeUs` column for end-to-end elapsed time.

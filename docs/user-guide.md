@@ -5,18 +5,12 @@ Linux GPU VMs. AGCO supplies Azure's description of which GPU and InfiniBand
 adapter share a PCIe path. The runtime agent does **not** enable RDMA, change scheduling, or
 allocate a network device. A successful adjustment is not a bandwidth result.
 
-**Need a different GPU or adapter?** Try the [offline two-worker example](dra-scheduling.md#try-two-workers-offline).
-It uses a source build to render Dynamic Resource Allocation (DRA) claims and
-[Kueue placement objects](fabric-placement.md). Only an operator submission
-can put these requests into effect. This is not part of the v0.1.0 chart.
+**Wrong device assigned?** Check [native DRA pairing](dra-scheduling.md).
+Keep an existing correct claim. Do not add another request to enable AGCO.
 
-**Does performance change when you move a worker to another node?** Keep the
-XML and GPU assignments fixed. Compare the same transfer with different peers
-and check that NCCL uses InfiniBand for each pair. The XML describes paths
-inside one node. It cannot tell you which nodes share a switch. The
-[read-only topology report](topology-information-provider.md#try-the-report)
-checks inventories and supplied peer tests without enabling a controller.
-It requires a source build. The chart does not publish scheduling labels.
+**Wrong port in use?** [Compare the grant with the observed path](diagnostics.md).
+For a cross-node slowdown, hold the XML and local assignments fixed and
+compare transfers with different peers. XML does not identify remote switches.
 
 For a node-image installation use [the binary guide](agentbaker.md) **instead**
 of installing the DaemonSet. For a no-cluster check, use `agco --profile` there.
@@ -53,7 +47,8 @@ Before installation, confirm these requirements with the node-image owner:
   plugins. Do not edit a managed node's runtime settings as an installation step.
 - Approval for this trusted root process and the chart's host mounts. The
   socket can affect other workloads, even though its directory is mounted
-  read-only. Only the state directory should be writable. Reserve the target
+  read-only. By default, only the state directory should be writable. Optional
+  [NFD reporting](node-discovery.md) adds a writable host directory. Reserve the target
   topology path; the agent cannot see files baked into a container image.
 
 ### Inspect GPU and IB device identity
@@ -61,7 +56,7 @@ Before installation, confirm these requirements with the node-image owner:
 **Check each device against its own PCI address.** The GPU and network
 adapter are separate PCI functions. Their addresses need not match.
 
-For the [local PCI map](topology-information-provider.md#map-one-node), use
+For the [local PCI map](diagnostics.md), use
 `bin/agent --pci-map --sku Standard_ND96isr_H100_v5` on a matching host.
 Use the node's actual SKU. Neither a peer test nor vNUMA affinity is required.
 
@@ -90,7 +85,7 @@ IB adapter H     -> 0000:42:00.0 -> port 1, GUID A, active
 
 This example describes inventory, not AGCO support for multi-port tuning.
 The current optional NIC hint skips ambiguous mappings. See the
-[reporting rules](topology-information-provider.md#which-adapter-did-the-worker-get).
+[reporting rules](diagnostics.md).
 
 </details>
 
@@ -221,6 +216,58 @@ with that release. The prefix identifies AGCO settings, not a managed AKS featur
    Pod keys and namespace labels **before** rolling back to alpha.4.
 
 ## Workload settings
+
+### Choose how to set the topology path
+
+**Use one owner.** Update the worker Pod template, not the launcher alone.
+Recreate workers for a change to take effect. A running container's environment
+cannot be updated by changing a Pod annotation.
+
+- **Agent-managed:** set Helm `mode: explicit` on the agent, then put
+  `gpu-topology.aks.azure.com/inject: "true"` on the Pod template's metadata.
+  Keep `NCCL_TOPO_FILE` and `NCCL_CONF_FILE` unset. The NRI adjustment mounts
+  `/run/azure-gpu-topology/topology.xml` read-only and sets `NCCL_TOPO_FILE`
+  inside eligible containers only. Check inside the container, not the API's
+  Pod YAML. Default `mode: native` instead mounts the NCCL fallback file at
+  `/var/run/nvidia-topologyd/virtualTopology.xml` without adding that variable.
+- **Workload-managed:** to use a custom path visible in the Pod spec, create a
+  versioned ConfigMap from the right XML in the workload namespace. Example
+  for a dedicated H100 NDv5 pool from the repository root:
+
+```sh
+kubectl --context "${CTX:?}" -n "${NS:?}" create configmap ndv5-topology-v1 --from-file=topo.xml=profiles/ndv5-topo.xml
+```
+
+Merge this fragment into your worker template. Preserve the image, GPU/NIC
+requests and other settings. Reserve an unused mount directory.
+
+```yaml
+metadata:
+  annotations:
+    gpu-topology.aks.azure.com/inject: "false"
+spec:
+  nodeSelector:
+    node.kubernetes.io/instance-type: Standard_ND96isr_H100_v5
+  containers:
+  - name: worker
+    env:
+    - name: NCCL_TOPO_FILE
+      value: /opt/worker-topology/topo.xml
+    volumeMounts:
+    - name: topology
+      mountPath: /opt/worker-topology
+      readOnly: true
+  volumes:
+  - name: topology
+    configMap:
+      name: ndv5-topology-v1
+```
+
+For either explicit path, check `printenv NCCL_TOPO_FILE` and `test -r
+"$NCCL_TOPO_FILE"` inside the actual worker. Verify NCCL loaded that file in
+its initialization logs. If a launcher filters environment variables, pass
+the setting through to each rank. This selects an XML model, not an IB route.
+
 
 Put annotations on the **Pod template**. In a Deployment that is
 `spec.template.metadata.annotations`. For LeaderWorkerSet check both leader

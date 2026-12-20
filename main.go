@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,6 +22,9 @@ import (
 var version, revision = "dev", "unknown"
 
 type options struct {
+	railInventory                        string
+	ibMetrics                            bool
+	nfdDir                               string
 	sku, sys, proc, state, socket, index string
 	dialIMDS                             dialFunc
 }
@@ -46,6 +50,11 @@ func (o options) prepare(ctx context.Context) (*snapshot, error) {
 }
 
 func refresh(ctx context.Context, o options, p *injector) {
+	defer func() {
+		if err := writeFeatures(o.nfdDir, ""); err != nil {
+			log.Printf("NFD cleanup: %v", err)
+		}
+	}()
 	last := ""
 	for ctx.Err() == nil {
 		s, err := o.prepare(ctx)
@@ -57,6 +66,9 @@ func refresh(ctx context.Context, o options, p *injector) {
 			state = "ready: " + s.File
 		}
 		p.current.Store(s)
+		if o.nfdDir != "" || o.ibMetrics {
+			p.report(o, s)
+		}
 		if state != last {
 			log.Print(state)
 			last = state
@@ -105,6 +117,9 @@ func (p *injector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/metrics":
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		fmt.Fprintf(w, "gpu_topology_adjustments_total %d\ngpu_topology_skips_total %d\ngpu_topology_inference_adjustments_total %d\n", p.requested.Load(), p.skipped.Load(), p.tuned.Load())
+		if data := p.portMetrics.Load(); data != nil {
+			fmt.Fprint(w, *data)
+		}
 	default:
 		http.NotFound(w, r)
 	}
@@ -128,91 +143,37 @@ func main() {
 	show := flag.Bool("profile", false, "show selected topology inventory without writing files or connecting")
 	showVersion := flag.Bool("version", false, "print build version and revision, then exit")
 	pciMap := flag.Bool("pci-map", false, "map guest GPU and IB PCI addresses to SKU groups; add --profile for the offline reference")
-	capture := flag.Bool("inventory", false, "report the local GPU and IB inventory without NRI, IMDS or writes")
-	uid := flag.String("node-uid", "", "node UID for --inventory")
-	name := flag.String("node-name", "", "optional Kubernetes node name for --inventory")
-	report := flag.Bool("topology-report", false, "evaluate offline inventory and peer evidence from stdin")
-	asOf := flag.String("as-of", "", "RFC3339 replay clock for --topology-report (default: now)")
-	maxAge := flag.Duration("max-age", time.Hour, "inventory and test lifetime for --topology-report")
-	provider := flag.Bool("topology-provider", false, "serve fresh topology and IB counters locally without NRI")
-	dir := flag.String("provider-dir", "/run/agco/provider", "private directory for the local topology file and Unix socket")
-	railFile := flag.String("rail-file", "", "optional trusted IB switch and rail inventory for --topology-provider")
-	checkPath := flag.Bool("check-path", false, "compare one assigned GPU and NIC and optional runtime port on stdin with live local topology")
-	m := manifestFlags(flag.CommandLine)
+	checkPath := flag.Bool("check-path", false, "compare an assigned GPU and NIC with the guest inventory and optional observed port on stdin")
+	flag.StringVar(&o.nfdDir, "nfd-dir", "", "optional existing NFD features.d directory; daemon only")
+	flag.BoolVar(&o.ibMetrics, "ib-metrics", false, "export cached InfiniBand port counters and link gauges")
+	flag.StringVar(&o.railInventory, "rail-inventory", "", "operator-owned per-host NDv5 port mapping JSON (NFD or --pci-map)")
 	flag.Parse()
-	if requested, err := localMode(flag.CommandLine, *provider, *checkPath); err != nil {
-		log.Fatal(err)
-	} else if requested {
-		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer cancel()
-		if *provider {
-			err = serveLocal(ctx, o, *dir, *railFile)
-		} else {
-			err = checkLocalPath(ctx, *dir, os.Stdin, os.Stdout)
-		}
-		if err != nil {
-			log.Fatal(err)
-		}
-		return
+	if o.railInventory != "" && (!filepath.IsAbs(o.railInventory) || *show || *plan || *checkPath || *showVersion || (!*pciMap && o.nfdDir == "")) {
+		log.Fatal("--rail-inventory needs an absolute path and either --nfd-dir or live --pci-map")
 	}
-	if requested, err := m.requested(flag.CommandLine); err != nil {
-		log.Fatal(err)
-	} else if requested {
-		m.SKU = o.sku
-		if err := m.render(os.Stdin, os.Stdout); err != nil {
-			log.Fatal(err)
-		}
-		return
+	if o.ibMetrics && (*show || *plan || *pciMap || *checkPath || *showVersion) {
+		log.Fatal("--ib-metrics requires daemon mode")
 	}
-	flag.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "node-name", "node-uid":
-			if !*capture {
-				log.Fatalf("--%s requires --inventory", f.Name)
-			}
-		case "as-of", "max-age":
-			if !*report {
-				log.Fatalf("--%s requires --topology-report", f.Name)
-			}
-		}
-	})
-	if *pciMap {
-		if *capture || *report || *plan || *showVersion || flag.NArg() != 0 {
-			log.Fatal("--pci-map is a standalone mode; only --profile can be combined with it")
+	if o.nfdDir != "" && (!filepath.IsAbs(o.nfdDir) || filepath.Clean(o.nfdDir) == "/" || *show || *plan || *pciMap || *checkPath || *showVersion) {
+		log.Fatal("--nfd-dir needs an absolute directory in daemon mode")
+	}
+	if flag.NArg() != 0 {
+		log.Fatal("unexpected positional arguments")
+	}
+	if *pciMap || *checkPath {
+		if (*pciMap && *checkPath) || (*checkPath && *show) || *plan || *showVersion {
+			log.Fatal("use --pci-map [--profile] or --check-path alone")
 		}
 		m, err := pciMapping(o, *show)
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err = json.NewEncoder(os.Stdout).Encode(m); err != nil {
-			log.Fatal(err)
+		if *checkPath {
+			err = checkLocalPath(m, os.Stdin, os.Stdout)
+		} else {
+			err = json.NewEncoder(os.Stdout).Encode(m)
 		}
-		return
-	}
-	if *capture || *report {
-		if *capture && *report || *plan || *show || *showVersion || flag.NArg() != 0 {
-			log.Fatal("choose exactly one reporting mode")
-		}
-		now := time.Now().UTC()
-		if *capture {
-			n, err := captureNode(o, *uid, now)
-			if err != nil {
-				log.Fatal(err)
-			}
-			n.Name = *name
-			if err = json.NewEncoder(os.Stdout).Encode(n); err != nil {
-				log.Fatal(err)
-			}
-			return
-		}
-		if *asOf != "" {
-			var err error
-			now, err = time.Parse(time.RFC3339, *asOf)
-			if err != nil {
-				log.Fatal(err)
-			}
-		}
-		if err := replay(os.Stdin, os.Stdout, now, *maxAge); err != nil {
+		if err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -267,7 +228,9 @@ func main() {
 		}
 		return
 	}
-	go refresh(ctx, o, p)
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); refresh(ctx, o, p) }()
+	defer func() { cancel(); <-stopped }()
 	srv := &http.Server{Addr: *listen, Handler: p, ReadHeaderTimeout: 3 * time.Second, WriteTimeout: 5 * time.Second}
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
