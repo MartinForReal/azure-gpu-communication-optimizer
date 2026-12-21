@@ -77,6 +77,12 @@ parser pins together. Keep the serial-build and dirty-checkout negatives, even
 when Git hides untracked files. A crash after a CUDA message must fail. Never put worker
 captures or real identifiers in fixtures.
 
+For [PXN](pxn-trial.md), run `python3 -B test/verify-pxn.py bin/agent`. Change
+the device index in the proxy's enumeration without changing the set of ports.
+Reject a timing comparison when the selected connector or local transport
+changes. Run [the native counter test](../VALIDATION.md#nvlink-counter-rehearsal)
+with the optional reader and the ordinary access tests without it.
+
 ### Check the agent and examples separately
 
 1. Run [local diagnostics](../VALIDATION.md#local-diagnostics) and `python3 test/verify-reporting.py bin/agent` with the built binary.

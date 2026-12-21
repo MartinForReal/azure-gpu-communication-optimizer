@@ -75,19 +75,20 @@ def rank_evidence(gpus, rank, log, control=False):
     return log, table
 
 
-def stand_in(folder, rank, log, results, expected=None, cross=None, *, device=None):
+def stand_in(folder, rank, log, results, expected=None, cross=None, *, device=None, pxn=None):
     # Real overlapping worker processes. Do not synthesize timestamps in good runs.
-    (folder / f'input-{rank}.json').write_text(json.dumps([expected, cross, log, results, device]))
+    (folder / f'input-{rank}.json').write_text(json.dumps([expected, cross, log, results, device, pxn]))
     return executable(folder / 'all_reduce_perf', """import json, os, time
 from pathlib import Path
 rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
 world = int(os.environ['OMPI_COMM_WORLD_SIZE'])
 folder = Path(__file__).parent
-expected, cross, log, results, device = json.loads((folder / f'input-{rank}.json').read_text())
+expected, cross, log, results, device, pxn = json.loads((folder / f'input-{rank}.json').read_text())
 assert os.getenv('NCCL_IB_HCA') == expected
 assert os.getenv('NCCL_CROSS_NIC') == cross
 assert os.getenv('NCCL_TESTS_DEVICE') == device
-if device is not None:
+assert os.getenv('NCCL_PXN_DISABLE') == pxn
+if device is not None or pxn is not None:
     assert os.environ['CUDA_VISIBLE_DEVICES'] == '7,6'
 barrier = Path(os.environ['FIXTURE_WORLD'])
 (barrier / f'ready-{rank}').touch()
@@ -219,6 +220,15 @@ def check_local(root, worker, env):
             or summary['channels']['ib'] or summary['channels']['crossRail'] is not None
             or summary['workers'][0]['ports'] or summary['railTraffic'] is not None):
         raise RuntimeError('GPU-only control asserted fabric evidence')
+    if summary['workers'][0]['localTransport']['status'] != 'unknown':
+        raise RuntimeError('GPU-only timing established a local transport without setup records')
+    path = root / 'gpu-only/rank-0/nccl.log'
+    msg = 'worker-000:1000:123 [0] NCCL INFO Channel 01 : 0[7] -> 1[6] via SHM/direct\n'
+    with edited({path: path.read_text() + msg}):
+        report = json.loads(call(TRIAL + ['inspect', root / 'gpu-only'], env).stdout)
+        if report['workers'][0]['localTransport'] != dict(status='observed', p2p=0, shm=1, indirect=0,
+                                                         directions=[[0, 1]]):
+            raise RuntimeError('missing the observed single-worker SHM setup')
 
 
 LOCAL_MPI = ['mpirun', '--host', 'localhost:2', '-np', '2', '--bind-to', 'none',

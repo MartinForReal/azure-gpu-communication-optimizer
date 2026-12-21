@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from nccl_channels import GDR_OVERRIDES
+from nccl_channels import GDR_OVERRIDES, PXN_OVERRIDES
 from trial_input import MAX_INPUT_BYTES, read_input, worker_target
 from trial_profile import (MODES, PROFILE, check_plan, ordered_pairs, pairing_gpu,
                            reference_devices, require, timestamp, valid_id)
@@ -70,14 +70,16 @@ def environment(folder, plan):
     policy = MODES[plan['mode']] if plan is not None else None
     if policy is not None:
         restricted.update(('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE', 'NCCL_NET'))
-        if policy.compare_cross_nic or policy.pairing:
+        if policy.compare_cross_nic or policy.fixed_port:
             # This test needs live search. Imports skip it and dump paths can
             # collide across ranks or trigger a second XML load.
             external = {'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'}
             require(external.isdisjoint(env), 'graph_override')
             restricted.update(external)
-        if policy.pairing:
+        if policy.fixed_port:
             overrides = GDR_OVERRIDES | {'NCCL_CROSS_NIC'}
+            if policy.pxn:
+                overrides |= PXN_OVERRIDES
             require(overrides.isdisjoint(env), 'transport_override')
             restricted.update(overrides)
     config_files = []
@@ -99,6 +101,10 @@ def environment(folder, plan):
         if policy.compare_cross_nic:
             require('NCCL_CROSS_NIC' not in env, 'transport_override')
             env['NCCL_CROSS_NIC'] = str(policy.cross_nic)
+        if policy.pxn and policy.arm == 'control':
+            # Disable the relay only for the negative control. In particular,
+            # do not force activation for the default arm or change P2P policy.
+            env['NCCL_PXN_DISABLE'] = '1'
         require(type(plan['crossNic']) is int and plan['crossNic'] in (0, 2)
                 and env.get('NCCL_CROSS_NIC', '2') == str(plan['crossNic'])
                 and 'NCCL_IB_HCA' not in env and env.get('NCCL_IB_DISABLE', '0') == '0'
@@ -111,7 +117,7 @@ def environment(folder, plan):
     settings = {k: v for k, v in os.environ.items() if k.startswith(('NCCL_', 'CUDA_'))
                 and k not in ('NCCL_TOPO_FILE', 'NCCL_CONF_FILE')}
     setup = hashlib.sha256(json.dumps([settings, config_files], sort_keys=True).encode())
-    if policy is not None and policy.pairing:
+    if policy is not None and policy.fixed_port:
         # These are the inputs at launch, not proof of the DSOs eventually
         # loaded or of a library's later CPU pinning. Store no raw values.
         loader = {k: v for k, v in os.environ.items() if k.startswith(('LD_', 'OMP_', 'NVIDIA_'))}
@@ -128,12 +134,14 @@ def evidence_bytes(path):
     return raw
 
 
-def confirm_pairing(probe, plan):
-    # Use the same native interface as agco-access. One MPI rank per worker,
-    # but two GPU ordinals. Never change or guess the worker's CUDA view.
+def confirm_pairing(probe, plan, local_rank):
+    # One rank probes both ordinals in the pairing test. With two active
+    # ranks for PXN, each opens only its own GPU and the matching IB port.
     require(probe.name == 'agco-access-probe' and probe.is_file() and os.access(probe, os.X_OK),
             'invalid_access_probe')
     for ordinal, (gpu, nic) in enumerate(ordered_pairs(plan)):
+        if MODES[plan['mode']].pxn and ordinal != local_rank:
+            continue
         port = plan['nics'][nic]
         uuid = 'GPU-' + plan['gpus'][gpu][4:].lower()
         adapter = port['port'].removesuffix(':1')
@@ -147,10 +155,13 @@ def confirm_pairing(probe, plan):
 
 
 def run(args):
+    policy = MODES[args.mode]
     require((args.mode == 'baseline') == (args.plan is None), 'wrong_input_for_mode')
-    require(MODES[args.mode].pairing == (args.access_probe is not None), 'wrong_probe_for_mode')
-    require(len(args.launch_id or []) == int(MODES[args.mode].pairing), 'wrong_pairing_launch')
+    require(policy.fixed_port == (args.access_probe is not None), 'wrong_probe_for_mode')
+    require(len(args.launch_id or []) == int(policy.fixed_port), 'wrong_pairing_launch')
     plan = load(args.plan) if args.plan else None
+    require((policy.pxn and plan.get('nvlinkCounters') is True) == (args.nvlink_reader is not None),
+            'wrong_nvlink_reader_for_mode')
     sku = args.sku if args.mode == 'baseline' else plan['sku']
     if sku not in PROFILE['skus']:
         raise ValueError
@@ -174,13 +185,18 @@ def run(args):
     check_snapshot(before, sku, world == size)
     if plan is not None:
         check_plan(plan, args.mode, identity, size, before, datetime.now(timezone.utc))
-        if MODES[args.mode].pairing:
+        if policy.fixed_port:
             from pairing_trial import check_launch_id
             check_launch_id(plan, args.launch_id[0])
-            confirm_pairing(args.access_probe, plan)
+            confirm_pairing(args.access_probe, plan, local)
             setup.update(hashlib.sha256(evidence_bytes(args.access_probe)).digest())
+        if policy.pairing:
             ordinal, _ = pairing_gpu(plan)
             env['NCCL_TESTS_DEVICE'] = str(ordinal)
+    if args.nvlink_reader:
+        from nvlink_activity import finish, snapshot
+        counters = snapshot(args.nvlink_reader, plan, local)
+        setup.update(hashlib.sha256(evidence_bytes(args.nvlink_reader)).digest())
     if args.action == 'check':
         return 0
     os.umask(0o077)
@@ -195,12 +211,16 @@ def run(args):
         # Keep an absolute executable path without changing a symlink's name.
         result = subprocess.run([args.binary.absolute(), *ARGS], env=env, stdout=out, stderr=err)
     end = datetime.now(timezone.utc)
+    captured = True
+    if args.nvlink_reader:
+        samples, captured = finish(args.nvlink_reader, counters, plan, rank, local, start, end)
+        (folder / 'nvlink.json').write_text(json.dumps(samples))
     if local == 0:
         (folder / 'after.json').write_text(json.dumps(capture(agent, sku)))
     # Bind each file to the completed attempt. PIDs can repeat after a Pod
     # restart; file digests detect accidental substitutions, not forgery.
     files = {name: hashlib.sha256(evidence_bytes(folder / name)).hexdigest()
-             for name in ('stdout.txt', 'nccl.log', 'before.json', 'after.json')
+             for name in ('stdout.txt', 'nccl.log', 'before.json', 'after.json', 'nvlink.json')
              if (folder / name).is_file()}
     record = dict(files=files, setupSha256=setup.hexdigest(), xmlPath=xml_path, xmlSha256=digest,
                   target=identity, plan=plan, mode=args.mode, sku=sku, rank=rank, world=world,
@@ -209,4 +229,4 @@ def run(args):
     if args.launch_id:
         record['launchId'] = args.launch_id[0]
     (folder / 'record.json').write_text(json.dumps(record))
-    return int(result.returncode != 0)
+    return int(result.returncode != 0 or not captured)

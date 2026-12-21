@@ -7,7 +7,7 @@ import os
 import sys
 
 from locality_plan import attested_nccl_settings, trial_plan
-from nccl_channels import NCCL_VERSION
+from nccl_channels import GDR_OVERRIDES, NCCL_VERSION, PXN_OVERRIDES
 from rail_evidence import check_grants, compare_at, current_pods, fingerprint, local_grant, placement_id
 from trial_input import read_input, worker_target
 from trial_profile import MODES, Withheld, check_plan, timestamp
@@ -40,10 +40,13 @@ def arm_filter(advice, arm):
     return advice['hcaFilter'] if arm == 'candidate' else advice.get('controlHcaFilter')
 
 
-def pairing_output(request, arm, shared):
+def fixed_port_output(request, mode, shared):
     from pairing_trial import pairing_launch_id, pairing_plans
-    plans = pairing_plans(request, 'pairing-' + arm, datetime.now(timezone.utc))
-    if any(k in os.environ for k in ('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_TESTS_DEVICE')):
+    plans = pairing_plans(request, mode, datetime.now(timezone.utc))
+    overrides = {'NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_TESTS_DEVICE'} | GDR_OVERRIDES
+    if MODES[mode].pxn:
+        overrides |= PXN_OVERRIDES
+    if not overrides.isdisjoint(os.environ):
         raise Withheld('transport_override')
     now = datetime.now(timezone.utc)
     if any(now >= timestamp(p['expiresAt']) for p in plans.values()):
@@ -112,6 +115,8 @@ if __name__ == '__main__':
                        help='plan 2 vs 0 on the same ports of aligned workers; requires --worker-plan')
     trial.add_argument('--fixed-port-pairing', action='store_true',
                        help='hold both IB ports fixed and change one GPU; use --worker-plan or --launch-id')
+    trial.add_argument('--test-pxn', action='store_true',
+                       help='compare PXN disabled with the default on two ranked GPUs per worker')
     parser.add_argument('--require-reduction', action='store_true',
                         help='with --suggest-hcas, withhold unchanged active grant sets')
     output = parser.add_mutually_exclusive_group()
@@ -122,12 +127,13 @@ if __name__ == '__main__':
     output.add_argument('--launch-id', action='append', choices=('control', 'candidate'),
                         help='print both plan fingerprints for a shared fixed-port launch')
     args = parser.parse_args()
-    if args.fixed_port_pairing:
+    if args.fixed_port_pairing or args.test_pxn:
         selection = args.worker_plan or args.launch_id
         if not selection or len(selection) != 1 or args.require_reduction:
             parser.error('pairing requires a single worker plan or launch ID')
         try:
-            print(pairing_output(read_input(sys.stdin.buffer), selection[0], bool(args.launch_id)))
+            mode = ('pxn-' if args.test_pxn else 'pairing-') + selection[0]
+            print(fixed_port_output(read_input(sys.stdin.buffer), mode, bool(args.launch_id)))
         except Withheld as error:
             sys.exit(json.dumps({'status': error.status, 'reason': str(error)}))
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, RecursionError):

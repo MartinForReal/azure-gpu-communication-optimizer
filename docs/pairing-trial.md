@@ -4,6 +4,8 @@
 existing NDv5 workers, two exclusive GPU and InfiniBand (IB) pairs per
 worker, and **one active GPU and port per worker at a time**. This opt-in
 test changes the benchmark child, not a running application or the scheduler.
+For two participating GPU ranks on each worker, see the separate
+[send relay trial](pxn-trial.md).
 
 ```text
                      Focus worker              Peer worker

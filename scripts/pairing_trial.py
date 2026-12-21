@@ -1,4 +1,4 @@
-"""An isolated two-rail crossover. Never offer a nonlocal choice as job advice."""
+"""Fixed-port experiments. Never offer a nonlocal choice as job advice."""
 
 import re
 
@@ -27,7 +27,8 @@ def check_launch_id(plan, value):
 def pairing_plans(request, mode, now):
     """Check both workers together, even for a file sent to just one of them."""
     spec, rails, workers = request['pairing'], request['requiredRails'], request['workers']
-    require(MODES[mode].pairing and len(workers) == len(rails) == 2
+    policy = MODES[mode]
+    require(policy.fixed_port and len(workers) == len(rails) == 2
             and set(spec) == {'focusPodUID', 'rail'} and spec['rail'] in rails, 'invalid_pairing_design')
     result = compare_at(request, now)
     if result['status'] != 'match':
@@ -38,10 +39,17 @@ def pairing_plans(request, mode, now):
             and spec['focusPodUID'] in {g['podUID'] for g in grants}, 'unverified_pairing_grant')
     require(all(len(g['gpuPCI']) == len(g['nicPCI']) == 2 and g['nccl'].get('crossNicUnset') is True
                 and attested_nccl_settings(g) == (NCCL_VERSION, 2) for g in grants), 'unmatched_pairing_controls')
+    if policy.pxn:
+        require(all(g.get('cudaPeerAccessVerified') is True and g['nccl'].get('pxnUnset') is True
+                    for g in grants), 'unverified_pxn_controls')
     rail = rails.index(spec['rail'])
     link_rate = workers[0]['pciMap']['devices'][grants[0]['nicPCI'][0]]['ports'][0].get('rate')
     common = dict(schema=1, mode=mode, expiresAt=result['expiresAt'], cohort=fingerprint(request),
                   placement=placement_id(request), crossNic=2, linkRate=link_rate)
+    if policy.pxn:
+        counters = [g.get('nvlinkCountersVerified', False) for g in grants]
+        require(all(type(v) is bool for v in counters) and counters[0] == counters[1], 'unverified_nvlink_scope')
+        common['nvlinkCounters'] = counters[0]
     plans = {}
     for worker in workers:
         grant = worker['grant']
@@ -49,6 +57,6 @@ def pairing_plans(request, mode, now):
         port, = (n['port'] for n in local['nics'].values() if n['rail'] == rail)
         pairing = dict(focus=spec['focusPodUID'] == grant['podUID'], railIndex=rail, gpuOrder=grant['gpuPCI'])
         plan = dict(common, **local, hcaFilter='=' + port, pairing=pairing)
-        check_plan(plan, mode, plan['target'], 1, worker['pciMap'], now)
+        check_plan(plan, mode, plan['target'], 2 if policy.pxn else 1, worker['pciMap'], now)
         plans[worker['instance']] = plan
     return plans

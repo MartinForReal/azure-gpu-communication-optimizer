@@ -128,19 +128,8 @@ def check_planner(request, env):
     print('PASS: both rails, live targets, operator scope, identical link rates and no overrides required')
 
 
-def check_worker(root, request, env):
-    worker = request['workers'][0]
-    job = env | trial['rank_env'](worker, 0, 2) | {'OMPI_COMM_WORLD_LOCAL_SIZE': '1', 'CUDA_VISIBLE_DEVICES': '7,6'}
-    plan = root / 'plan.json'
-    plan.write_text(call(SELECT + ['control'], job, data=request).stdout)
-    (root / 'snapshot.json').write_text(json.dumps(worker['pciMap']))
-    agent = trial['executable'](root / 'agent', '''from pathlib import Path
-print(Path(__file__).with_name('snapshot.json').read_text())
-''')
-    binary = trial['executable'](root / 'all_reduce_perf', '''from pathlib import Path
-Path(__file__).with_name('launched').touch()
-''')
-    probe = trial['executable'](root / 'agco-access-probe', '''import os, sys
+def fixture_probe(root):
+    return trial['executable'](root / 'agco-access-probe', '''import os, sys
 from pathlib import Path
 expected = [
     '2 0 000c:00:00.0 GPU-00000001-0000-4000-8000-000000000008 0108:00:00.0 mlx5_ib7 1 000000000000006c',
@@ -157,6 +146,41 @@ if ordinal == 1 and os.getenv('DENIED'):
     sys.exit(17)
 print(os.getenv('RESPONSE', 'agco-access-v1 ok'))
 ''')
+
+
+def fixture_agent(folder, worker):
+    snapshot = deepcopy(worker['pciMap'])
+    for field in ('fabric', 'railProfile', 'expiresAt'):
+        del snapshot[field]
+    for device in snapshot['devices'].values():
+        for port in device.get('ports', []):
+            del port['rail']
+    (folder / 'snapshot.json').write_text(json.dumps(snapshot))
+    return trial['executable'](folder / 'agent', '''import json, os
+from pathlib import Path
+root = Path(__file__).parent
+snapshot = json.loads((root / 'snapshot.json').read_text())
+if (root / 'completed').exists():
+    port = snapshot['devices']['010' + str(1 + int(os.environ['FIXTURE_PORT'])) + ':00:00.0']['ports'][0]
+    port['txBytes'] += 80000
+    port['rxBytes'] += 76000
+print(json.dumps(snapshot))
+''')
+
+
+def check_worker(root, request, env):
+    worker = request['workers'][0]
+    job = env | trial['rank_env'](worker, 0, 2) | {'OMPI_COMM_WORLD_LOCAL_SIZE': '1', 'CUDA_VISIBLE_DEVICES': '7,6'}
+    plan = root / 'plan.json'
+    plan.write_text(call(SELECT + ['control'], job, data=request).stdout)
+    (root / 'snapshot.json').write_text(json.dumps(worker['pciMap']))
+    agent = trial['executable'](root / 'agent', '''from pathlib import Path
+print(Path(__file__).with_name('snapshot.json').read_text())
+''')
+    binary = trial['executable'](root / 'all_reduce_perf', '''from pathlib import Path
+Path(__file__).with_name('launched').touch()
+''')
+    probe = fixture_probe(root)
     cmd = ['pairing-control', '--plan', plan, '--output', root / 'preflight', '--agent', agent, '--binary', binary]
     shared = launch_id(request, env, 'control')
     cmd.extend(['--launch-id', shared])
@@ -256,23 +280,7 @@ def capture_run(root, number, template, env, rail, arm, scale, fixture):
             WORKER_FIXTURE=str(rank + 1), FIXTURE_WORLD=str(trial_dir), FIXTURE_PORT=str(ports[rank]))
         plan = folder / 'plan.json'
         plan.write_text(call(SELECT + [arm], job, data=request).stdout)
-        snapshot = deepcopy(worker['pciMap'])
-        for field in ('fabric', 'railProfile', 'expiresAt'):
-            del snapshot[field]
-        for device in snapshot['devices'].values():
-            for port in device.get('ports', []):
-                del port['rail']
-        (folder / 'snapshot.json').write_text(json.dumps(snapshot))
-        agent = trial['executable'](folder / 'agent', '''import json, os
-from pathlib import Path
-root = Path(__file__).parent
-snapshot = json.loads((root / 'snapshot.json').read_text())
-if (root / 'completed').exists():
-    port = snapshot['devices']['010' + str(1 + int(os.environ['FIXTURE_PORT'])) + ':00:00.0']['ports'][0]
-    port['txBytes'] += 80000
-    port['rxBytes'] += 76000
-print(json.dumps(snapshot))
-''')
+        agent = fixture_agent(folder, worker)
         probe = folder / 'agco-access-probe'
         shutil.copy2(fixture or root / 'agco-access-probe', probe)
         adapter = f'mlx5_ib{ports[rank]}:1'

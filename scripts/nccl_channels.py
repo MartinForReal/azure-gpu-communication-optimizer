@@ -9,6 +9,8 @@ import re
 
 NCCL_VERSION = '2.32.7'
 GDR_OVERRIDES = frozenset({'NCCL_NET_GDR_LEVEL', 'NCCL_IB_GDR_LEVEL', 'NCCL_NET_GDR_READ', 'NCCL_NET_GDR_C2C'})
+PXN_OVERRIDES = frozenset({'NCCL_PXN_DISABLE', 'NCCL_P2P_PXN_LEVEL', 'NCCL_PXN_C2C',
+                           'NCCL_P2P_DISABLE', 'NCCL_P2P_LEVEL', 'NCCL_NVB_DISABLE'})
 
 
 # src/debug.cc:358-393 samples the logging thread's CUDA device. Proxy threads
@@ -107,7 +109,7 @@ _IMPLICIT_ID = 1 << 16
 
 def parse_graph(text, adapters, tagged):
     """Use only messages owned by this process, never text embedded in a log payload."""
-    filled, files, policies = [], [], []
+    filled, files, policies, pxn = [], [], [], []
     fallback = imported = False
     winners = set()
     for _, _, message in _messages(text):
@@ -117,6 +119,8 @@ def parse_graph(text, adapters, tagged):
             files.append(message.removeprefix('Loading topology file '))
         elif message.startswith('NCCL_CROSS_NIC '):
             policies.append(message.removeprefix('NCCL_CROSS_NIC '))
+        elif message.partition(' ')[0] in PXN_OVERRIDES or message.startswith('PXN Disabled as plugin'):
+            pxn.append(message)
         elif re.fullmatch(r'Could not find a path for pattern [0-9]+, falling back to simple order', message):
             fallback = True
         elif (message.startswith('NCCL_GRAPH_FILE set by environment to ')
@@ -125,7 +129,7 @@ def parse_graph(text, adapters, tagged):
         elif match := re.match(r'Pattern [0-9]+, crossNic ([0-9]+), nChannels [1-9][0-9]*,', message):
             winners.add(_number(match[1]))
     groups, conflict = _rail_groups(filled, adapters, tagged)
-    return dict(files=files, policies=policies, fallback=fallback, imported=imported, winners=winners,
+    return dict(files=files, policies=policies, pxn=pxn, fallback=fallback, imported=imported, winners=winners,
                 groups=groups, conflict=conflict)
 
 
@@ -222,7 +226,7 @@ def _messages(text):
         yield process, cuda, message
 
 
-def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None) -> dict:
+def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=False) -> dict:
     """Return one rank's identity, optional HCA setting and NET records in log order.
 
     A complete Init is required. Discovery and local channels alone are not
@@ -230,9 +234,12 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None) -> dict:
     """
     start = init = hca_filter = summary = None
     virtual = []
+    local_messages = []
     selected = set()
     records = []
     for owner, cuda, message in _messages(text):
+        if routes and message.lstrip().startswith('Channel'):
+            local_messages.append(message)
         # A distance override is a different experiment even if the expected
         # HCA is still selected (src/graph/paths.cc:295,542).
         if fixed_hca is not None and message.partition(' ')[0] in GDR_OVERRIDES:
@@ -304,11 +311,19 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None) -> dict:
     seen = set()
     for record in records:
         channel = _channel(record, rank, world, nvml, ports)
+        if routes:
+            # net.cc passes this index to the proxy unchanged. A name alone
+            # cannot verify that the proxy process resolved the same port.
+            channel['netIndex'] = _number(record['device'])
         key = connector_key(channel)
         if key in seen:
             raise ValueError('duplicate NET channel')
         seen.add(key)
         channels.append(channel)
-    return dict(rank=rank, world=world, gpu=_gpu(init['bus']), comm=init['comm'],
-                process=process, cuda=_number(init['cuda']), nvml=_number(init['nvml']),
-                filter=hca_filter, ibPorts=ib_ports, channels=channels)
+    result = dict(rank=rank, world=world, gpu=_gpu(init['bus']), comm=init['comm'],
+                  process=process, cuda=_number(init['cuda']), nvml=_number(init['nvml']),
+                  filter=hca_filter, ibPorts=ib_ports, channels=channels)
+    if routes:
+        result['netDevices'] = ports
+        result['localMessages'] = local_messages
+    return result

@@ -46,12 +46,14 @@ def pairing_contrast(rail, control, candidate):
     return dict(railIndex=rail, connectorDelta=delta, rows=rows)
 
 
-def pairing(root):
-    """Reverse GPU roles on the other port; never select just the favorable rail."""
-    runs, samples, seen = [], {}, set()
-    for request, ranks, start, end in captures(root, 4):
+def fixed_port_runs(root, experiment, count):
+    """Require fresh, independently reconstructed plans for both fixed-port tests."""
+    seen = set()
+    reference = None
+    for request, ranks, start, end in captures(root, count):
         mode = ranks[0].record['mode']
-        require(len(ranks) == 2 and MODES[mode].pairing, 'wrong_pairing_layout')
+        require(MODES[mode].experiment == experiment and len(ranks) == (4 if MODES[mode].pxn else 2),
+                'wrong_pairing_layout')
         # Reconstruct exactly what could have been issued then, using both
         # independently supplied host snapshots. No live clock override.
         plans = pairing_plans(request, mode, start)
@@ -62,15 +64,22 @@ def pairing(root):
             instance = record['target']['instance']
             require(instance in plans and fingerprint(record['plan']) == fingerprint(plans[instance])
                     and end < timestamp(plans[instance]['expiresAt']), 'unmatched_pairing_plan')
-            setup[rank] = (instance, record['setupSha256'], record['xmlPath'])
-        if not runs:
+            setup[rank] = (instance, record['localRank'], record['setupSha256'], record['xmlPath'])
+        if reference is None:
             reference, settings = layout, setup
         require(layout == reference, 'changed_placement')
         require(setup == settings, 'changed_setup')
         run = analyze_once(ranks, seen)
-        focus, = (rank for rank, r in ranks.items() if r.record['plan']['pairing']['focus'])
         rail = request['requiredRails'].index(request['pairing']['rail'])
-        key = rail, MODES[mode].arm
+        yield run, ranks, rail, MODES[mode].arm
+
+
+def pairing(root):
+    """Reverse GPU roles on the other port; never select just the favorable rail."""
+    runs, samples = [], {}
+    for run, ranks, rail, arm in fixed_port_runs(root, 'pairing', 4):
+        focus, = (rank for rank, r in ranks.items() if r.record['plan']['pairing']['focus'])
+        key = rail, arm
         require(key not in samples, 'duplicate_pairing_arm')
         runs.append(pairing_observation(run, ranks, focus, *key))
         samples[key] = run

@@ -143,6 +143,14 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   only the focus GPU in the benchmark child. Repeat
   with the other port. Compare only complete four-run blocks. A deliberately
   nonlocal control must never be a job recommendation or an ordinary filter.
+  For the [PXN comparison](docs/pxn-trial.md), keep two local ranks on each
+  worker and one eligible IB port each. Compare disabled with default PXN,
+  not different allocations. Require a verified send proxy transition in
+  both directions on the same connectors. Join the sender's NET index to
+  the proxy's device view and the receiver's own port. Relays remain outside
+  the direct comparisons. Report local P2P and SHM setups separately; neither
+  proves NVLink traffic. Only collect GPU-wide payload counter intervals when
+  both grants and the operator opt in. Unavailable is not zero.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 

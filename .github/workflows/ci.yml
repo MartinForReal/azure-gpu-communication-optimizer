@@ -78,6 +78,12 @@ jobs:
           ln -s lib "$CUDA_HOME/lib64"
           sh scripts/build-worker-access.sh "$RUNNER_TEMP/worker-tools"
           sh test/verify-access-probe.sh bin/release/v0.0.0-ci/agco-linux-amd64 "$RUNNER_TEMP/worker-tools/agco-access"
+          # Separate optional reader. Link against the CUDA 12.8.1 stub;
+          # exercise the process protocol with CPU-only synthetic counters.
+          curl -fsSL --retry 3 https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/linux-x86_64/cuda_nvml_dev-linux-x86_64-12.8.90-archive.tar.xz -o "$RUNNER_TEMP/nvml.tar.xz"
+          echo "d68109dcbf59691909c05b01213e5c3d19b4b27f7e7c18e42c6adc0a7f4f6f31  $RUNNER_TEMP/nvml.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/nvml.tar.xz" -C "$CUDA_HOME" --strip-components=1
+          sh test/verify-nvlink-reader.sh bin/release/v0.0.0-ci/agco-linux-amd64
 
   chart:
     name: Helm configuration and policy validation

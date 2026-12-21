@@ -32,6 +32,14 @@ class Mode(NamedTuple):
     def pairing(self):
         return self.experiment == 'pairing'
 
+    @property
+    def pxn(self):
+        return self.experiment == 'pxn'
+
+    @property
+    def fixed_port(self):
+        return self.pairing or self.pxn
+
 
 MODES = {
     'baseline': Mode('xml', None, False),
@@ -43,6 +51,8 @@ MODES = {
     'cross-candidate': Mode('cross', 'candidate', True, cross_nic=0),
     'pairing-control': Mode('pairing', 'control', True),
     'pairing-candidate': Mode('pairing', 'candidate', True),
+    'pxn-control': Mode('pxn', 'control', True),
+    'pxn-candidate': Mode('pxn', 'candidate', True),
 }
 
 
@@ -157,10 +167,13 @@ def check_plan(plan, mode, identity, size, snapshot, start):
             and plan['target'] == identity and plan['mode'] == mode, 'wrong_target_or_arm')
     require(start < timestamp(plan['expiresAt']) <= start + timedelta(minutes=3), 'invalid_window')
     policy = MODES[mode]
-    if policy.pairing:
-        # A single rank selects one of two complete, already granted pairs.
-        # Check the reserve pair too. Both bridges must share one XML CPU.
-        require(size == 1 and len(plan['nics']) == 2 and type(plan['crossNic']) is int and plan['crossNic'] == 2,
+    if policy.fixed_port:
+        if policy.pxn:
+            require(type(plan.get('nvlinkCounters')) is bool, 'unverified_nvlink_scope')
+        # Pairing changes one rank's GPU. PXN needs both GPUs ranked. Both
+        # tests require two complete grants under the same XML CPU.
+        require(size == (2 if policy.pxn else 1) and len(plan['nics']) == 2
+                and type(plan['crossNic']) is int and plan['crossNic'] == 2,
                 'wrong_pairing_layout')
         by_rail = check_granted_devices(plan, 2, snapshot)
         endpoints = plan['gpus'].keys() | plan['nics'].keys()

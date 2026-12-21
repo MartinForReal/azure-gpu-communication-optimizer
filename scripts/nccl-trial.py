@@ -27,8 +27,9 @@ def main():
         worker.add_argument('--identity-dir', type=Path, help='mounted workload, instance and podUID files')
         worker.add_argument('--output', type=Path, required=True, help='private, fresh directory for this attempt')
         worker.add_argument('--agent', type=Path, required=True, help='trusted AGCO binary with --pci-map')
-        worker.add_argument('--access-probe', type=Path, help='trusted agco-access-probe for pairing trials only')
-        worker.add_argument('--launch-id', action='append', help='one common launcher value for both pairing ranks')
+        worker.add_argument('--access-probe', type=Path, help='trusted agco-access-probe for fixed-port trials')
+        worker.add_argument('--nvlink-reader', type=Path, help='optional agco-nvlink reader for opted-in PXN trials')
+        worker.add_argument('--launch-id', action='append', help='common launcher value for all fixed-port ranks')
         worker.add_argument('--binary', type=Path, required=True, help='trusted MPI all_reduce_perf executable')
     report = actions.add_parser('inspect', help='inspect one or two private worker captures offline')
     report.add_argument('workers', nargs='+', type=Path, help='one directory per worker in this run')
@@ -36,11 +37,12 @@ def main():
     for arm in ('control', 'candidate'):
         comparison.add_argument('--' + arm, type=Path, nargs='+', required=True, help='one directory per worker')
     for name, count, description in [('placement', 6, 'compare worker placement'),
+                                     ('pxn', 2, 'compare disabled and default PXN on one fixed rail'),
                                      ('pairing', 4, 'compare GPU locality with both ports fixed')]:
         block = actions.add_parser(name, help=description + ' offline', allow_abbrev=False)
         block.add_argument('block', type=Path, help=f'private directory with run-1 through run-{count}')
     args = parser.parse_args()
-    offline = args.action in ('inspect', 'pair', 'placement', 'pairing')
+    offline = args.action in ('inspect', 'pair', 'placement', 'pairing', 'pxn')
     try:
         if offline:
             if args.action == 'placement':
@@ -49,6 +51,9 @@ def main():
             elif args.action == 'pairing':
                 from pairing_block import pairing
                 result = pairing(args.block)
+            elif args.action == 'pxn':
+                from pxn_block import pxn
+                result = pxn(args.block)
             else:
                 from trial_report import inspect, pair
                 result = inspect(args.workers) if args.action == 'inspect' else pair(args.control, args.candidate)

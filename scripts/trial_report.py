@@ -8,6 +8,7 @@ import re
 from typing import NamedTuple
 
 from nccl_channels import NCCL_VERSION, connector_key, parse_graph, parse_rank
+from nccl_local import local_setup
 from nccl_results import parse_results
 from trial_input import read_input
 from trial_profile import (MODES, PROFILE, Withheld, check_granted_devices, check_plan,
@@ -32,8 +33,13 @@ class Analysis(NamedTuple):
     workload: str
     communicator: str
     inputs: dict
-    edges: dict | None
+    connectors: dict | None
     groups: dict
+
+    @property
+    def edges(self):
+        """Only complete direct paths may enter the existing comparisons."""
+        return None if self.report['channels']['proxy'] else self.connectors
 
 
 def roster(roots):
@@ -86,8 +92,8 @@ def read_rank(folder, record, reasons, placement):
     plan = record['plan']
     try:
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
-        log = parse_rank(raw, require_plain_ib=placement is not None,
-                         fixed_hca=plan['hcaFilter'] if policy.pairing else None)
+        log = parse_rank(raw, require_plain_ib=placement is not None, routes=True,
+                         fixed_hca=plan['hcaFilter'] if policy.fixed_port else None)
     except (OSError, ValueError):
         raise Withheld('invalid_rank_log') from None
     require(log['rank'] == record['rank'] and log['world'] == record['world'], 'wrong_rank_log')
@@ -114,13 +120,18 @@ def read_rank(folder, record, reasons, placement):
         require(not graph['imported'] and not graph['fallback'] and graph['winners'] <= {0, cross},
                 'uncontrolled_graph')
         require(graph['groups'] is not None and not graph['conflict'], 'unknown_rail_groups')
-    if policy.pairing:
+    if policy.fixed_port:
         require(not graph['policies'] and not graph['imported'] and not graph['fallback']
                 and graph['winners'] <= {0, 2}, 'uncontrolled_graph')
+    if policy.pxn:
+        require(log['gpu'] == plan['pairing']['gpuOrder'][record['localRank']], 'rank_gpu_mismatch')
+        expected = ['NCCL_PXN_DISABLE set by environment to 1.'] if policy.arm == 'control' else []
+        require(graph['pxn'] == expected, 'wrong_effective_pxn')
+    if policy.pairing:
         require((log['cuda'], log['gpu']) == pairing_gpu(plan), 'rank_gpu_mismatch')
     if plan is not None:
         require(log['filter'] == plan['hcaFilter'], 'wrong_effective_filter')
-        if policy.filtered and not policy.pairing:
+        if policy.filtered and not policy.fixed_port:
             expected_ports = {n['port'] for n in plan['nics'].values() if n['rail'] is not None}
             if log['ibPorts'] != expected_ports:
                 reasons.add('hca_set_mismatch')
@@ -141,7 +152,7 @@ def inventory(folder, record, seen, used_gpus, placement):
     before, after = (read_input(io.BytesIO(evidence(folder / name, record)))
                      for name in ('before.json', 'after.json'))
     plan = record['plan']
-    pairing = MODES[record['mode']].pairing
+    fixed_port = MODES[record['mode']].fixed_port
     local_only = record['world'] == record['localSize']
     for snapshot in (before, after):
         check_snapshot(snapshot, record['sku'], local_only)
@@ -158,7 +169,7 @@ def inventory(folder, record, seen, used_gpus, placement):
                 observed, = snapshot['devices'][pci]['ports']
                 require(observed.get('rate') == nic['rate'] and
                         observed.get('rail', nic['railName']) == nic['railName'], 'link_changed')
-    if placement is not None or pairing:
+    if placement is not None or fixed_port:
         # A worker may see only the grant, but every visible NIC needs both
         # counter samples. An extra disappearing NIC cannot be assumed idle.
         visible = [{pci for pci, dev in view['devices'].items() if dev['kind'] == 'ib'}
@@ -177,7 +188,7 @@ def inventory(folder, record, seen, used_gpus, placement):
                 identities[pci] = uuid
                 gpus[pci] = slot
             continue
-        if local_only or (plan is not None and pci not in plan['nics'] and not pairing):
+        if local_only or (plan is not None and pci not in plan['nics'] and not fixed_port):
             continue
         port, = device['ports']
         name = f"{port['adapter']}:{port['number']}"
@@ -192,16 +203,39 @@ def inventory(folder, record, seen, used_gpus, placement):
         nic = nics.get(pci)
         ports[name] = dict(slot=slot, railIndex=nic['rail'] if nic else None,
                            send=0, receive=0, txBytes=None, rxBytes=None)
-        if pairing and nic and nic['rail'] != plan['pairing']['railIndex']:
+        if fixed_port and nic and nic['rail'] != plan['pairing']['railIndex']:
             ports[name]['heldOut'] = True
         if delta is not None:
             ports[name].update(delta)
     return gpus, ports, identities
 
 
+def relay_setups(proxies, edges, ranks, logs, inventories):
+    """Describe setup and port activity without copying port bytes per edge."""
+    def gpu(rank):
+        return inventories[ranks[rank].worker][0][logs[rank]['gpu']]
+
+    def active(rank, slot, counter):
+        ports = inventories[ranks[rank].worker][1]
+        value, = (p[counter] for p in ports.values() if p['slot'] == slot)
+        return None if value is None else value > 0
+
+    rows = []
+    for key, proxy in sorted(proxies.items()):
+        channel, connection, src, dst = key
+        send, receive = edges[key]['send'], edges[key]['receive']
+        rows.append(dict(channel=channel, connection=connection, sender=src, proxy=proxy, receiver=dst,
+                         sourceGpuSlot=gpu(src), proxyGpuSlot=gpu(proxy), sendPortSlot=send.slot,
+                         receiverGpuSlot=gpu(dst), receivePortSlot=receive.slot,
+                         sendRailIndex=send.rail, receiveRailIndex=receive.rail,
+                         sendGdr=send.gdr, receiveGdr=receive.gdr,
+                         txActive=active(proxy, send.slot, 'txBytes'), rxActive=active(dst, receive.slot, 'rxBytes')))
+    return rows
+
+
 def transport(ranks, logs, inventories, mode, reasons):
     counts = {key: 0 for key in ('ib', 'socket', 'roce', 'other', 'gdr', 'proxy', 'crossRail', 'nonlocal')}
-    edges = {}
+    edges, proxies = {}, {}
     paths = [[] for _ in inventories]
     for rank in sorted(logs):
         log = logs[rank]
@@ -224,17 +258,32 @@ def transport(ranks, logs, inventories, mode, reasons):
             counts['gdr'] += int(ch['gdr'])
             if not ch['gdr']:
                 reasons.add('non_gdr_channel')
-            if ch['proxy'] is not None:
+            proxy = ch['proxy']
+            port = ports.get(ch['port'])
+            if proxy is not None:
                 counts['proxy'] += 1
                 reasons.add('proxy_path')
-                continue
-            port = ports.get(ch['port'])
+                index = ch['netIndex']
+                if (ranks[proxy].worker != worker or ranks[peer].worker == worker
+                        or logs[proxy]['nvml'] == log['nvml']):
+                    reasons.add('proxy_rank_mismatch')
+                    continue
+                if log['netDevices'][index] != logs[proxy]['netDevices'].get(index):
+                    reasons.add('proxy_port_mismatch')
+                    continue
             if port is None:
                 reasons.add('unassigned_port')
                 continue
-            port[direction] += 1
-            selected[direction].add(port['slot'])
-            if port['slot'] != gpus[log['gpu']]:
+            if proxy is not None:
+                if port['slot'] != gpus[logs[proxy]['gpu']]:
+                    reasons.add('proxy_not_paired')
+                    continue
+                proxies[key] = proxy
+                port['relaySend'] = port.get('relaySend', 0) + 1
+            else:
+                port[direction] += 1
+                selected[direction].add(port['slot'])
+            if proxy is None and port['slot'] != gpus[log['gpu']]:
                 counts['nonlocal'] += 1
                 reasons.add('nonlocal_port')
             rail = port['railIndex']
@@ -257,25 +306,32 @@ def transport(ranks, logs, inventories, mode, reasons):
             counts['crossRail'] += 1
     if counts['crossRail']:
         reasons.add('different_rail_endpoints')
+    def sends(port):
+        return port['send'] + port.get('relaySend', 0)
+
     workers = []
     for index, (_, ports) in enumerate(inventories):
         rows = sorted(ports.values(), key=lambda p: (p['railIndex'] is None, p['railIndex'], p['slot']))
         if len(inventories) == 2:
-            if not all(any(p[direction] for p in rows) for direction in ('send', 'receive')):
+            if not any(map(sends, rows)) or not any(p['receive'] for p in rows):
                 reasons.add('missing_ib_channels')
             for port in rows:
-                if port['railIndex'] is not None and not port.get('heldOut') and not (port['send'] or port['receive']):
+                used = sends(port) or port['receive']
+                if port['railIndex'] is not None and not port.get('heldOut') and not used:
                     reasons.add('unused_required_rail')
                 if port['txBytes'] is None or port['rxBytes'] is None:
                     reasons.add('invalid_counter_interval')
-                elif (port['send'] and not port['txBytes']) or (port['receive'] and not port['rxBytes']):
+                elif (sends(port) and not port['txBytes']) or (port['receive'] and not port['rxBytes']):
                     reasons.add('idle_channel_port')
-                elif not (port['send'] or port['receive']) and (port['txBytes'] or port['rxBytes']):
+                elif not used and (port['txBytes'] or port['rxBytes']):
                     reasons.add('unexplained_port_activity')
         workers.append({'ports': rows, 'paths': paths[index]})
-    if not complete or unknown_rails:
+    if not complete or unknown_rails or counts['proxy']:
         counts['crossRail'] = None
-    return counts, workers, edges if complete else None
+    relays = []
+    if counts['proxy']:
+        relays = relay_setups(proxies, edges, ranks, logs, inventories) if complete else None
+    return counts, workers, edges if complete else None, relays
 
 
 def rail_traffic(ranks, edges, workers):
@@ -322,6 +378,7 @@ def analyze_ranks(ranks, *, placement_grants=None):
     require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
     reasons = set()
     logs, inventories, seen = {}, [], set()
+    activity = []
     targets, inputs, groups = [], {}, {}
     for i in range(worker_count):
         local = [(folder, rec) for w, folder, rec in ranks.values() if w == i]
@@ -363,12 +420,25 @@ def analyze_ranks(ranks, *, placement_grants=None):
             require(gpu in gpus and gpu not in used and result['gpus'][rank] == gpu, 'gpu_mismatch')
             used.add(gpu)
             plan = record['plan']
+            if MODES[mode].pxn:
+                requested = plan['nvlinkCounters']
+                require(requested == ('nvlink.json' in record['files'])
+                        and requested == (folder / 'nvlink.json').is_file(), 'nvlink_capture_mismatch')
+                if requested:
+                    from nvlink_activity import interval
+                    samples = read_input(io.BytesIO(evidence(folder / 'nvlink.json', record)))
+                    delta = interval(samples, plan, rank, record['localRank'], timestamp(record['startedAt']), end)
+                    activity.append(dict(rank=rank, gpuSlot=gpus[gpu], **delta))
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
             selection = (log['filter'], log['ibPorts'])
             if plan:
                 # Retain every input except the one deliberately varied in this pair.
-                fixed = plan['hcaFilter'] if MODES[mode].compare_cross_nic else plan['crossNic']
+                fixed = plan['hcaFilter'] if MODES[mode].compare_cross_nic or MODES[mode].pxn else plan['crossNic']
                 selection = (fixed, plan['nics'], plan['placement'])
+                if MODES[mode].pxn:
+                    # Same local sender setups (including IPC method and read
+                    # direction); do not treat a simultaneous SHM change as PXN.
+                    selection += (sorted(m for m in log['localMessages'] if ' via P2P/' in m or ' via SHM/' in m),)
             inputs[rank] = (target['instance'], record['localRank'], record['sku'], gpu, identities,
                             record['setupSha256'], selection)
         observed = {logs[rec['rank']]['groups'] for _, rec in local}
@@ -376,16 +446,19 @@ def analyze_ranks(ranks, *, placement_grants=None):
             reasons.add('conflicting_rail_groups')
         groups[target['instance']] = observed.pop() if len(observed) == 1 else None
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
-    if MODES[mode].pairing:
+    if MODES[mode].fixed_port:
         from pairing_trial import pairing_launch_id
-        plans = {rank: r.record['plan'] for rank, r in ranks.items()}
+        plans = {r.worker: r.record['plan'] for r in ranks.values()}
         launch_id = pairing_launch_id(plans)
         require(len({p['pairing']['railIndex'] for p in plans.values()}) == 1
                 and all(r.record.get('launchId') == launch_id for r in ranks.values()), 'unmatched_pairing_plan')
     if not result['correct']:
         reasons.add('incorrect_result')
-    counts, workers, edges = transport(ranks, logs, inventories, mode, reasons)
-    for target, worker in zip(targets, workers, strict=True):
+    counts, workers, edges, relays = transport(ranks, logs, inventories, mode, reasons)
+    for index, (target, worker) in enumerate(zip(targets, workers, strict=True)):
+        local = {rank: logs[rank] for rank, rec in ranks.items() if rec.worker == index}
+        worker['localTransport'] = local_setup({r: log['localMessages'] for r, log in local.items()},
+                                               {r: log['nvml'] for r, log in local.items()})
         group = groups[target['instance']]
         worker['railGroupCount'] = len(set(group)) if group else None
         if group is None and MODES[mode].compare_cross_nic:
@@ -396,9 +469,12 @@ def analyze_ranks(ranks, *, placement_grants=None):
         scope='one_worker' if worker_count == 1 else 'two_workers',
         topology='absent' if digest is None else 'reference' if digest == PROFILE['sha256'] else 'other',
         status='diagnostic_only' if reasons else 'observed', reasons=sorted(reasons),
-        correct=result['correct'], rows=result['rows'], channels=counts, workers=workers,
-        railTraffic=rail_traffic(ranks, edges, workers) if not reasons else None,
+        correct=result['correct'], rows=result['rows'], channels=counts, workers=workers, relaySetups=relays,
+        railTraffic=rail_traffic(ranks, edges, workers) if not reasons and not counts['proxy'] else None,
     )
+    if MODES[mode].pxn:
+        require(len(activity) in (0, len(ranks)), 'nvlink_capture_mismatch')
+        report['nvlinkActivity'] = sorted(activity, key=lambda sample: sample['rank']) if activity else None
     return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs, edges, groups)
 
 
@@ -442,6 +518,7 @@ def pair(control, candidate):
     a, b = before.report, after.report
     control_mode, candidate_mode = MODES[a['mode']], MODES[b['mode']]
     require(not (control_mode.pairing or candidate_mode.pairing), 'pairing_block_required')
+    require(not (control_mode.pxn or candidate_mode.pxn), 'pxn_block_required')
     mode = control_mode.experiment
     if mode == 'xml':
         matched = a['topology'] == 'absent' and b['topology'] == 'reference'

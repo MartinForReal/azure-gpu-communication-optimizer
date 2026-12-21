@@ -6,8 +6,9 @@ exercises the local GPU-to-NIC path on both ends of a network connection. Only
 then add GPUs and rails. You can start without a switch map.
 
 To measure **local GPU choice** without switching network endpoints, use
-the separate [four-run pairing test](pairing-trial.md). It alone uses one
-MPI rank with two verified GPUs per worker and requires the native probe.
+the separate [four-run pairing test](pairing-trial.md). To test a send
+through a second ranked GPU, use the [two-run PXN test](pxn-trial.md).
+Both require the native probe. Neither changes the node agent.
 
 ```text
 One worker           GPU 0 ------- GPU 1              control, no IB claim
@@ -273,6 +274,17 @@ directed edges. `gdr` means GDRDMA setup, not proof of bytes bypassing the CPU.
 Port bytes include other users and control traffic. Use isolated windows and
 independent transport evidence. Never attribute a collective to a single counter.
 
+Check `workers[].localTransport` separately. A correct one-worker benchmark
+can return `observed` without identifying the local transport. `p2p` and `shm`
+count [peer-to-peer](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/p2p.cc#L410-L454)
+and [shared-memory](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/shm.cc#L87-L150)
+send setup records, not transfers. `indirect` is a subset of P2P. SHM logs
+omit the connection index, so repeated records are not unique connectors.
+`directions` lists the distinct sender and receiver rank pairs seen. A missing
+or inconsistent observation is `unknown` with null counts. One rank alone
+needs no local connector. P2P can use PCIe or NVLink. An indirect local GPU
+connection is not itself a NET send proxy.
+
 - **0 / `observed`:** the supported evidence checks passed. A one-worker control
   is not an IB test. A two-worker baseline does not certify the allocation.
 - **1 / `diagnostic_only`:** inspect `reasons` for a missing channel direction,
@@ -307,6 +319,9 @@ missing evidence or a problematic B do not produce a clean pair.
   capture or missing coverage in either direction on any required rail.
   `incomplete` errors omit the field. A [PXN relay](https://developer.nvidia.com/blog/doubling-all2all-performance-with-nvidia-collective-communication-library-2-12/)
   can be useful; it just isn't evidence of a direct GPU-to-NIC pair.
+  See [relaySetups](pxn-trial.md#1-read-existing-evidence-first) for the
+  sender, proxy and receiver join. Use `ports[].relaySend` for resolved
+  send proxies; the ordinary `send` and `sendSlots` fields stay direct.
 - For `inspect`, worker indexes follow the input directories. For `pair`,
   `railTraffic.control` and `railTraffic.candidate` both number the worker
   with MPI rank zero as worker 0, even if directory order differs. If either

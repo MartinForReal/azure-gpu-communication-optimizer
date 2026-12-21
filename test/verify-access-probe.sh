@@ -95,4 +95,5 @@ echo "PASS: $checks synthetic access probe cases (no hardware)"
 if [ "$#" -gt 0 ]; then
     python3 -B test/verify-worker-access.py "$@" --driver-fixture "$work/fixture"
     python3 -B test/verify-pairing.py "$1" --driver-fixture "$work/fixture"
+    python3 -B test/verify-pxn.py "$1" --driver-fixture "$work/fixture"
 fi

@@ -28,6 +28,7 @@ Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
 - Right devices, wrong path? [Check the port](docs/diagnostics.md) and
   [verify the XML mount](docs/user-guide.md).
 - Is the local GPU choice responsible? [Hold both NICs fixed and change one GPU](docs/pairing-trial.md).
+- Two GPU ranks share one eligible NIC? [Test the NVLink send relay](docs/pxn-trial.md).
 - Same local path, different speeds between workers? [Compare the first
   switches on each rail](docs/rail-comparison.md#compare-worker-placement).
   This offline experiment requires independent fabric evidence.

@@ -1,7 +1,8 @@
 """Synthetic NDv5 paths and one host's NCCL ring search, not a hardware benchmark.
 
 Model the XML after discovery, not IB parsing, postset, peers or traffic. Assume
-SM90, GDR-capable devices and working P2P. Only the ring fixture adds NVLinks.
+SM90, GDR-capable devices and working P2P. The ring and PXN cases use
+synthetic NVLinks.
 """
 
 from copy import deepcopy
@@ -118,11 +119,77 @@ def check_pairing(base, observe):
           f"{observed['PHB']}/24 ordered same-CPU non-local PHB (both disabled)")
 
 
+def check_pxn_ring(rows, case, net_dev, order, send_by_rank):
+    # Pin this fixture's two channels, not a general NCCL ordering rule.
+    entry, exit_rank = order
+    proxy, gdr = send_by_rank[exit_rank]
+    expected = [f'{channel} {entry} {exit_rank} {net_dev} {net_dev} {proxy} {gdr}'
+                for channel in range(2)]
+    if rows != expected:
+        raise RuntimeError(f'{case}: host ring expected {expected!r}; got {rows!r}')
+    print(f'PASS: host ring, {case}, NET {net_dev} at both ends: {len(rows)}x '
+          f'entry {entry}, exit {exit_rank}, proxy {proxy}, send GDR {gdr}')
+
+
+def check_pxn(base, observe):
+    # Keep both GPUs and their identities fixed. Expose one HCA per fixture,
+    # taking turns exposing the port on each GPU's bridge in the same XML CPU.
+    # Deliberately separate rank, GPU ordinal, NET device and array indexes.
+    gpus = ((1, 11, 6), (3, 4, 2))  # reference slot, rank, GPU ordinal
+    net_dev = 23
+    for (paired, local_rank, local_dev), (_, other_rank, other_dev) in (gpus, gpus[::-1]):
+        tree = deepcopy(base)
+        keep = {PAIRS[slot][0] for slot, _, _ in gpus} | {PAIRS[paired][1]}
+        for cpu in tree.findall('cpu'):
+            for bridge in cpu.findall('pci'):
+                for endpoint in bridge.findall('pci'):
+                    if endpoint.attrib['busid'] not in keep:
+                        bridge.remove(endpoint)
+                if not bridge.findall('pci'):
+                    cpu.remove(bridge)
+            if not cpu.findall('pci'):
+                tree.getroot().remove(cpu)
+        for slot, rank, dev in gpus:
+            gpu = tree.find(f".//pci[@busid='{PAIRS[slot][0]}']/gpu")
+            gpu.set('rank', str(rank))
+            gpu.set('dev', str(dev))
+        tree.find('.//net').attrib.update(dev=str(net_dev), name=f'ib{net_dev}',
+                                         guid='1', rail=str(IMPLICIT | net_dev))
+        no_nvlink = deepcopy(tree)
+        for gpu in no_nvlink.iter('gpu'):
+            gpu.remove(gpu.find('nvlink'))
+
+        # rank GPU-dev NET-dev GPU->NET NET->GPU intermediate-send-rank send-GDR
+        direct = f'{local_rank} {local_dev} {net_dev} PIX PIX {local_rank} 1'
+        relay = f'{other_rank} {other_dev} {net_dev} PXN PHB {local_rank} 1'
+        unrelayed = f'{other_rank} {other_dev} {net_dev} PHB PHB {other_rank} 0'
+        paired_first = (local_rank, other_rank)
+        for label, fixture, disable_pxn, relayed, order in (
+            ('default with NVLink', tree, False, True, paired_first),
+            ('NCCL_PXN_DISABLE=1', tree, True, False, paired_first),
+            # Removing NVLink changes more than PXN eligibility. Here it
+            # keeps 11 -> 4 regardless of which rank is paired with the NET.
+            ('default without NVLink', no_nvlink, False, False, (11, 4)),
+        ):
+            rows = observe(fixture, 'pxn', disable_pxn=disable_pxn)
+            expected = sorted((direct, relay if relayed else unrelayed))
+            case = f'PXN, paired rank {local_rank}, {label}'
+            if sorted(rows) != expected:
+                raise RuntimeError(f'{case}: expected {expected!r}; got {rows!r}')
+            print(f'PASS: {case}: {"; ".join(sorted(rows))}')
+            send_by_rank = {local_rank: (local_rank, 1),
+                            other_rank: (local_rank, 1) if relayed else (other_rank, 0)}
+            check_pxn_ring(observe(fixture, 'pxn-ring', disable_pxn=disable_pxn), case,
+                           net_dev, order, send_by_rank)
+
+
 def check(exe, tmp):
-    def observe(tree, *args):
+    def observe(tree, *args, disable_pxn=False):
         model = tmp / 'system.xml'
         tree.write(model)
-        report = subprocess.check_output([exe, model, *args], text=True, timeout=10)
+        # NCCL caches parameters per process. Never inherit a host override.
+        env = {'NCCL_PXN_DISABLE': '1'} if disable_pxn else {}
+        report = subprocess.check_output([exe, model, *args], env=env, text=True, timeout=10)
         return report.splitlines()
 
     for devs in (SLOTS, SWAPPED):
@@ -168,6 +235,7 @@ def check(exe, tmp):
     print('PASS: changing group membership changed strict search on all eight channels')
 
     check_pairing(topology(), observe)
+    check_pxn(base, observe)
 
 
 if __name__ == '__main__':

@@ -79,6 +79,10 @@ These additional offline checks use the same synthetic host inventory:
   plans from different rails must not pass the common launch check. A changed
   CPU mask or loader setting changes the setup digest. The [native probe
   rehearsal](#worker-access) repeats this with synthetic driver calls.
+- `python3 -B test/verify-pxn.py bin/agent` exercises [send relays](docs/pxn-trial.md)
+  across two workers with opposite IB enumeration, including a mismatched
+  proxy index and a slower default. Use `--example` for the synthetic input
+  shape only. Check local P2P and SHM records independently of NET paths.
 
 ### Native benchmark startup
 
@@ -126,6 +130,20 @@ the other GPUs, it reported PHB and neither direction eligible in **24/24**
 cases. There was no other local GPU rank for an NVLink relay. This checks
 the local path model on one side of a two-worker job, **not** transport
 initialization, actual DMA, switch placement or elapsed time.
+
+With **two local GPU ranks and one eligible NET**, the same model ran the
+[host ring search](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1245-L1468)
+and [graph NET selection](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1576-L1594).
+The synthetic ranks were 11 and 4, GPU device indexes 6 and 2, and NET index
+23. With synthetic NVSwitch connectivity, NCCL chose the paired GPU as ring
+entry and the other GPU as exit on both channels. Swapping the eligible NIC
+reversed these roles. The exit used the paired GPU as its send proxy with
+GDR eligibility. Setting `NCCL_PXN_DISABLE=1` kept the ring order and ports
+but changed the send proxy to self and removed send GDR eligibility at the
+exit. In the default case the modeled nonpaired GPU-to-NET path was PXN,
+but the reverse NET-to-GPU path stayed PHB. Removing the NVLinks also
+removed the relay, and could change ring order. These observations precede
+remote graph exchange; they do not prove final channel use or bandwidth.
 
 The [host harness](test/nccl-model.cc) assumes working GPU peer access. The
 ring case adds synthetic NVSwitch links and calls NCCL's [local ring search](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1245-L1468)
@@ -201,6 +219,17 @@ These checks did not exercise device allocation, GPU memory registration,
 peer connectivity, NCCL or performance. Repeat in the actual worker image
 with real grants. Verify the application's own rank bindings and [measure
 traffic separately](docs/nccl-trial.md#did-nccl-actually-change-the-path).
+
+## NVLink counter rehearsal
+
+With the NVML development header and stub in `CUDA_HOME`, run
+`sh test/verify-nvlink-reader.sh bin/agent` from the checkout on Linux.
+This links the optional native reader, but executes only a test build with
+synthetic NVML responses. The process test covers complete GPU identity,
+aggregate scope, partial failures, timestamps, zero and missing data. It
+repeats the four-rank PXN comparison and rejects stale, reset and wrong-rank
+samples. No NVML stub goes into a worker. Actual counter access on AKS is
+unverified. See the [opt-in procedure](docs/pxn-trial.md#optional-nvlink-payload-counters).
 
 ## Scheduler validation
 
