@@ -106,7 +106,9 @@ check consistency, not authenticity. Use synchronized clocks.
   above the initial value between samples cannot be detected here.
 
 Exit 0 means a report, **not** a match. Inspect `status`, `reason` when present,
-`differentRailIndexes` (zero-based) and `expiresAt`. Malformed input exits 2
+`differentRailIndexes` (zero-based) and `expiresAt`. A required port that is
+down remains `ineligible`; if the port-to-leaf join also fails, `evidence`
+reports that independent `unknown` and its reason. Malformed input exits 2
 without echoing it. Keep the independent fabric gate even if evidence is absent.
 
 ## Compare worker placement
@@ -147,9 +149,13 @@ Do not invent rail numbers from interface names. Require:
   or partial overlap is not this experiment.
 - The same ordered GPU and NIC PCI grants, local adapter mapping, PCI-to-rail
   layout and [attested NCCL settings](#compare-rail-identity-without-changing-ports).
+  On each required rail, all four reports must show the same adapter name and
+  positive link `rate` in `Gb/sec` (including the link mode when present).
   Grant only the paired NICs. Hold workload, XML, rank order, message sizes and
   competing load fixed independently; the tool cannot verify them at launch.
-- Each worker's `podUID` and all three `peerPodUIDs` in `peerInstances` order.
+- For this mode each `grant` must also attest the same `authority`, `fabric`
+  and `generation` as this request. Include the worker's `podUID` and all
+  three `peerPodUIDs` in `peerInstances` order.
   Recheck authority, capacity and reachability for each real run. A missing
   mapping or stale grant must not turn into a placement preference.
 

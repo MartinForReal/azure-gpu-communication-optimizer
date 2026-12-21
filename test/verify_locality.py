@@ -164,6 +164,8 @@ def placement_example(report):
     request = synthetic_request(report, 4)
     drop_extra_grants(request['workers'])
     for i, worker in enumerate(request['workers']):
+        for key in ('authority', 'generation', 'fabric'):
+            worker['grant'][key] = request[key]
         worker['grant']['nccl'] = nccl_runtime()
         if i in (1, 3):
             for port in worker['evidence']['ports']:
@@ -171,7 +173,7 @@ def placement_example(report):
     return request
 
 
-def check_placement(report, other_report):
+def check_placement(report, other_report, unused_swap):
     request = placement_example(report)
 
     def compare(data):
@@ -195,14 +197,23 @@ def check_placement(report, other_report):
     if compare(ordered)['placement']['same'] != [[0, 1], [2, 3]]:
         raise RuntimeError('pair membership changed when workers were reordered')
     # Preserve the ordinary match gate even if placement analysis is possible.
-    suggestion = subprocess.check_output(COMMAND + ['--suggest-hcas'], input=json.dumps(request), text=True, timeout=10)
-    if json.loads(suggestion)['trial']['status'] != 'withheld' or 'placement' in json.loads(suggestion):
+    suggestion = json.loads(subprocess.check_output(COMMAND + ['--suggest-hcas'], input=json.dumps(request),
+                                                    text=True, timeout=10))
+    if suggestion['trial']['status'] != 'withheld' or 'placement' in suggestion:
         raise RuntimeError('cross-leaf comparison must never authorize an HCA filter')
 
     def withheld(data, case):
         result = compare(data)['placement']
         if result['status'] != 'withheld' or 'same' in result or 'different' in result:
             raise RuntimeError(f'placement pairs not withheld for {case}')
+
+    for key in ('authority', 'generation', 'fabric'):
+        changed = deepcopy(request)
+        grant = changed['workers'][2]['grant']
+        grant[key] = 'other-scope'
+        withheld(changed, 'mismatched grant ' + key)
+        del grant[key]
+        withheld(changed, 'missing grant ' + key)
 
     broken = deepcopy(request)
     broken['workers'][2]['grant']['reachable'] = False
@@ -214,9 +225,25 @@ def check_placement(report, other_report):
 
     # Even if all leaves match within each pair, different layouts or
     # different grants would change more than the placement variable.
-    changed = deepcopy(request)
-    changed['workers'][2] = placement_example(other_report)['workers'][2]
-    withheld(changed, 'swapped PCI-to-rail layout')
+    for layout in (other_report, unused_swap):
+        changed = deepcopy(request)
+        changed['workers'][2] = placement_example(layout)['workers'][2]
+        if compare(changed)['status'] != 'different':
+            raise RuntimeError('wiring control must be valid on its own')
+        withheld(changed, 'swapped PCI-to-rail layout')
+    for value in (None, '100 Gb/sec (4X EDR)'):
+        changed = deepcopy(request)
+        port = ib_port(changed['workers'][0])
+        if value is None:
+            del port['rate']
+        else:
+            port['rate'] = value
+        withheld(changed, 'unknown or unequal rate on a required port')
+    for value in ('unknown', '0 Gb/sec', '400 GB/s'):
+        changed = deepcopy(request)
+        for worker in changed['workers']:
+            ib_port(worker)['rate'] = value
+        withheld(changed, 'equal invalid link rates')
     changed = deepcopy(request)
     changed['workers'][0]['grant']['nicPCI'].append('0101:00:00.0')
     bind_grant_ids(changed['workers'][0])
@@ -273,8 +300,6 @@ def check_comparison(report, other_report, example):
         request['workers'][1] = switched
         print(json.dumps(request))
         return
-
-    check_placement(report, other_report)
 
     def compare(status, suggest=False, tag_rails=False, require_reduction=False, **changes):
         cmd = COMMAND + (['--suggest-rail-ids'] if tag_rails else ['--suggest-hcas'] if suggest else [])
@@ -345,9 +370,12 @@ def check_comparison(report, other_report, example):
     compare('unknown', workers=[a, duplicate])
     down = deepcopy(b)
     ib_port(down)['state'] = '1: DOWN'
-    compare('ineligible', workers=[a, down])
+    if compare('ineligible', workers=[a, down]) != {'status': 'ineligible', 'reason': 'required_port_down'}:
+        raise RuntimeError('down link with complete evidence changed the ordinary report')
     compare('match', workers=[a, down], requiredRails=['r1'])
-    compare('ineligible', workers=[a, c, down])
+    incomplete = compare('ineligible', workers=[a, c, down])
+    if incomplete.get('evidence') != {'status': 'unknown', 'reason': 'missing_leaf'}:
+        raise RuntimeError('a known down port masked missing leaf evidence')
     for value in [None, '3: ARMED', '']:
         invalid = deepcopy(b)
         ib_port(invalid)['state'] = value

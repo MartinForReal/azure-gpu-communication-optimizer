@@ -13,12 +13,13 @@ or use host-level ToRset lists. If uncertain, withhold the comparison.
 
 Start with the [private comparison request](rail-comparison.md#input-contract).
 Keep both inputs, the output and all linkage between them operator-only, out of
-logs, source control and worker plans. Use a new file in a protected directory:
+logs, source control and worker plans. Pipe the private result directly to the
+comparison, without saving another copy. Use Bash with `pipefail`:
 
 ```sh
-umask 077
-python3 -B scripts/sharp-leaves.py --topology topology.txt < request.json > private.json &&
-python3 -B scripts/compare-rails.py < private.json
+set -o pipefail
+python3 -B scripts/sharp-leaves.py --topology topology.txt < request.json |
+  python3 -B scripts/compare-rails.py
 ```
 
 The adapter requires matching scope IDs, distinct workers and ordered guest

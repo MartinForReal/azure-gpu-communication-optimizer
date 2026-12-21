@@ -18,9 +18,10 @@ read six generated labels and ignored an expired file. This did not test
 NFD master reconciliation, physical rails or production host mounts.
 
 Run the [multi-worker replay](docs/rail-comparison.md#offline-replay) for the
-cross-node join and grant filters. Its [four-worker example](docs/rail-comparison.md#compare-worker-placement)
-checks all six two-worker comparisons, reordered input, swapped layouts,
-incomplete or shared leaves, and stale or changed grants. Run
+cross-node join and grant filters. The [four-worker example](docs/rail-comparison.md#compare-worker-placement)
+prints a positive fixture only. The ordinary `test/verify-reporting.py bin/agent`
+run checks all six comparisons, reordered input, swaps on granted and ungranted
+ports, unequal rates, incomplete or shared leaves and stale or changed grants. Run
 `python3 -B -m unittest discover -s test -p 'test_sharp_leaves.py'` for the
 [SHARP adapter](docs/sharp-leaves.md), including a successful conversion that
 the independent comparison rejects as stale. The [paired performance screen](docs/performance-replay.md)

@@ -10,7 +10,7 @@ import tempfile
 import time
 import urllib.request
 
-from verify_locality import check_comparison, placement_example
+from verify_locality import check_comparison, check_placement, placement_example
 
 
 SKU = 'Standard_ND96isr_H100_v5'
@@ -70,11 +70,16 @@ def check(agent, root, export, example=False, aligned=False, placement=False):
         return
     # The second synthetic host connects the same PCI slots to the opposite rails.
     # Ask the real agent to fingerprint that wiring instead of reproducing the hash here.
-    swapped = [dict(port) for port in sample_layout['ports']]
-    swapped[-1]['rail'], swapped[-2]['rail'] = swapped[-2]['rail'], swapped[-1]['rail']
-    inventory.write_text(json.dumps(sample_layout | {'ports': swapped}))
-    other_report = json.loads(subprocess.check_output([*args, '--pci-map']))
-    inventory.write_text(json.dumps(sample_layout))
+    def swap_rails(i, j):
+        swapped = [dict(port) for port in sample_layout['ports']]
+        swapped[i]['rail'], swapped[j]['rail'] = swapped[j]['rail'], swapped[i]['rail']
+        inventory.write_text(json.dumps(sample_layout | {'ports': swapped}))
+        return json.loads(subprocess.check_output([*args, '--pci-map']))
+
+    other_report = swap_rails(-1, -2)
+    if not example:
+        # Swapping ungranted ports leaves the HCA order and pair controls intact.
+        check_placement(report, other_report, swap_rails(0, 1))
     check_comparison(report, report if aligned else other_report, example)
     if example:
         return

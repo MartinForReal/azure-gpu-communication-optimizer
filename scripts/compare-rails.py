@@ -97,7 +97,21 @@ def traffic(worker, ports, rails, reference):
         return None
 
 
-def placement_pairs(request, result, rows):
+def matched_ports(inventories, rails):
+    # Compare the reported layout, not a rendered NCCL filter. Include the
+    # link width/speed description when the kernel supplies one.
+    for rail in rails:
+        ports = [inventory[rail][1] for inventory in inventories]
+        rate = ports[0].get('rate')
+        if not isinstance(rate, str) or not re.fullmatch(
+                r'[1-9][0-9]{0,3}(?:\.[0-9]+)? Gb/sec(?: \([1-9][0-9]?X [A-Z0-9]+\))?', rate):
+            return False
+        if any(p.get('rate') != rate or p['adapter'] != ports[0]['adapter'] for p in ports[1:]):
+            return False
+    return True
+
+
+def placement_pairs(request, result, rows, inventories):
     # A pair is a control only if every requested rail agrees. A different
     # pair must not share even a subset of the leaves with the control.
     withheld = {'status': 'withheld', 'reason': 'no_balanced_contrast'}
@@ -115,17 +129,20 @@ def placement_pairs(request, result, rows):
     if len(same) != 2:
         return withheld
 
+    for worker in workers:
+        grant = worker.get('grant')
+        if not isinstance(grant, dict) or any(grant.get(k) != request[k] for k in ('authority', 'generation', 'fabric')):
+            return {'status': 'withheld', 'reason': 'unverified_grant_scope'}
+
     # Validate local pairing within each matching group. Never offer an HCA
     # filter across different leaves, or change the worker-plan gate.
-    local_layouts = set()
     for pair in same:
         plan = trial_plan([workers[i] for i in pair], rails)
         if plan['status'] != 'candidate':
             return plan
-        local_layouts.update(w['hcaFilter'] for w in plan['workers'])
     baseline = workers[0]['grant']
     settings = attested_nccl_settings(baseline)
-    if (settings is None or len(local_layouts) != 1 or len(baseline['nicPCI']) != len(rails)
+    if (settings is None or not matched_ports(inventories, rails) or len(baseline['nicPCI']) != len(rails)
             or len({w['pciMap']['railProfile'] for w in workers}) != 1
             or any(w['grant'][key] != baseline[key] for w in workers for key in ('gpuPCI', 'nicPCI'))
             or any(attested_nccl_settings(w['grant']) != settings for w in workers)):
@@ -175,21 +192,28 @@ def compare(request, *, placement=False):
     except (KeyError, ValueError):
         return unknown('invalid_port_identity')
     states = [ports[r][1].get('state') for ports in inventories for r in rails if r in ports]
-    if '1: DOWN' in states:
-        return {'status': 'ineligible', 'reason': 'required_port_down'}
-    if len(states) != len(workers) * len(rails) or any(s != '4: ACTIVE' for s in states):
-        return unknown('unverified_required_port')
+    evidence_error = None
     try:
         rows = [leaf_row(w['evidence'], ports, rails) for w, ports in zip(workers, inventories)]
-    except (KeyError, ValueError):
-        return unknown('invalid_evidence_join')
-    if not all(valid_id(leaf) for row in rows for leaf in row):
-        return unknown('missing_leaf')
+        if not all(valid_id(leaf) for row in rows for leaf in row):
+            evidence_error = unknown('missing_leaf')
+    except (KeyError, ValueError, TypeError):
+        evidence_error = unknown('invalid_evidence_join')
+    if '1: DOWN' in states:
+        # A definite exclusion still stands if another worker lacks a map.
+        down = {'status': 'ineligible', 'reason': 'required_port_down'}
+        if evidence_error:
+            down['evidence'] = evidence_error
+        return down
+    if len(states) != len(workers) * len(rails) or any(s != '4: ACTIVE' for s in states):
+        return unknown('unverified_required_port')
+    if evidence_error:
+        return evidence_error
     differences = [i for i, column in enumerate(zip(*rows)) if len(set(column)) > 1]
     result = {'status': 'different' if differences else 'match', 'differentRailIndexes': differences,
               'expiresAt': min(deadlines).isoformat()}
     if placement:
-        result['placement'] = placement_pairs(request, result, rows)
+        result['placement'] = placement_pairs(request, result, rows, inventories)
     if any('before' in w for w in workers):
         result['traffic'] = [traffic(w, ports, rails, reference) for w, ports in zip(workers, inventories)]
     return result
