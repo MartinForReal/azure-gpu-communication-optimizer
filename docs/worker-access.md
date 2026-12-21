@@ -6,14 +6,17 @@ trial](pod-groups.md). The released AGCO node agent [mounts the topology
 XML](../injector.go) with `noexec`. It does not mount or run a checker.
 
 ```text
-Trusted operator                One worker Pod
-----------------                ------------------------------------------
-Check all roles                 Init: install two files in an emptyDir
-       |                              |  read-only mount in worker
-       |                              v
-One short-lived file per Pod -> Launcher: run agco-access once per local rank
-                                      |  one status per rank
-                                Job owner: check all workers, then benchmark
+Trusted operator                  One worker Pod
+----------------                  -----------------------------------------
+                                  Init: install two tools in an emptyDir
+                                               | read-only in worker
+                                               v
+Confirm all roles and ports <---- Worker starts and reports its device view
+       |                                       | launcher assigns ranks
+       v                                       v
+One expiring file per Pod ------> Launcher runs agco-access once per rank
+                                               | one status per rank
+                                  Job owner checks all workers before timing
 ```
 
 This requires a change to the **worker Pod template and launcher**, not the
@@ -28,7 +31,7 @@ permissions. Test with the worker's normal UID, groups and CUDA environment.
 
 From this checkout on Linux x86-64 with Go 1.25+, GCC, binutils, libibverbs
 development files and CUDA development headers with driver stubs (tested with
-12.9), set `CUDA_HOME` to the toolkit root. Use a fresh directory:
+12.8 and 12.9), set `CUDA_HOME` to the toolkit root. Use a fresh directory:
 
 ```sh
 sh scripts/build-worker-access.sh bin/access-payload
@@ -45,8 +48,10 @@ Merge [the Pod spec fragment](../examples/worker-access.json) into each GPU
 worker template, not into the launcher or a Service. Replace the placeholder
 with your trusted init image digest. Preserve existing worker settings,
 device requests, volumes, init containers and required identity policy. The
-fragment **does not replace the worker command**. The example does not need
-a service-account token. Do not remove a token an existing application needs.
+fragment **does not replace the worker command** or set service-account policy.
+Neither tool needs a cluster token. For trial Pods that do not need one, set
+`automountServiceAccountToken: false` in the workload. If a token is needed,
+keep it scoped to its consumer and review access by the new init container.
 
 - Reserve `/opt/agco-access`. Only the staging init mounts the `emptyDir`
   writable at `/out`. Use an approved Pod `fsGroup` if needed to let UID
@@ -62,8 +67,11 @@ a service-account token. Do not remove a token an existing application needs.
 
 ## 2. Deliver a private assignment separately
 
-On the trusted operator side prepare the [split-Pod request](pod-groups.md#check-a-split-allocation-offline)
-after scheduling. Use a fresh snapshot for all roles. The GPU PCI list is the
+**Start the worker before requesting the file.** Use the job's existing
+launcher or rendezvous to hold back the timed step. Check the actual device
+names and allocation in each worker, and [verify the grant conditions](rail-comparison.md#run-an-opt-in-nic-filter-trial).
+Do not infer access from the node's device list. Prepare the [split-Pod request](pod-groups.md#check-a-split-allocation-offline)
+on the trusted operator side. Use one fresh snapshot for all roles. The GPU PCI list is the
 intended **local rank order**, not a sorted device list. For each target Pod,
 set `AGCO_TRIAL_WORKLOAD`, `AGCO_TRIAL_INSTANCE` and `AGCO_TRIAL_POD_UID` to
 the current attempt, machine incarnation and Pod UID. Then run:
@@ -84,11 +92,28 @@ The file contains **only** this worker's identity, ordered GPU and NIC pairs,
 reference digest and validity times. It contains no peer, leaf or fabric map.
 Deliver its exact bytes to that worker, for example as `/run/assignment/access.json`
 through an existing private job input channel. The job owner supplies the
-channel. A per-Pod read-only Secret volume is one option when you control the
-template and can provide a separate Secret for each Pod. The fragment does
-not create a Secret or mount this input for you. Do not use a shared
+channel. The staging fragment does not deliver this input. Do not use a shared
 grant for all replicas, place grants in the image or log their contents.
-Do not make the producer depend on a worker waiting for that same input.
+
+### Example: deliver after startup with a Secret
+
+Use this only if you can assign a **unique name per Pod and attempt**. Do not
+paste a fixed Secret name into a replicated template.
+
+1. Before creating each Pod, declare an [optional Secret volume](https://kubernetes.io/docs/concepts/configuration/secret/#optional-secrets)
+   with that unused name. Mount the **directory** read-only at `/run/assignment`
+   only in the worker. Use file permissions readable by the worker (for example,
+   `0440` with an approved `fsGroup`). A required Secret blocks startup;
+   `subPath` does not receive later updates.
+2. Start the worker without the file. Confirm its view, export the assignment
+   above, then supply `access.json` as the Secret's only data key. The job
+   owner, not the Pod or AGCO, manages that Secret and its cleanup.
+3. Wait for the file via the launcher, with a deadline. Projection is
+   asynchronous. **Optional at startup does not mean optional at invocation.**
+   On delay, expiry or failure, withhold the trial. Recheck all roles and
+   use a new attempt instead of reusing or extending a stale assignment.
+
+### Check the target and deadline
 
 Use the worker's **independent** identity, not values read from the grant. The
 fragment supplies `AGCO_TRIAL_POD_UID` from `metadata.uid`. Provide the other
@@ -152,6 +177,9 @@ computes its own local index from host identities.
   the bytes match the operator's digest, not that NCCL loaded the file.
 - Exit 1: inspect the static reason. `denied` requires an explicit verbs
   permission error. `mismatch` identifies a different count or identity.
+  For example, `nic_pci` means a different PCI endpoint was observed;
+  `nic_pci_unverified` means the expected endpoint could not be checked.
+  An empty or unusable GID is `unknown`, not proof of a different port.
   `ineligible` means the port was not active native IB. `unknown` includes
   expired or malformed inputs, missing libraries or helpers, timeouts, and
   missing evidence. The child is bounded by 20 seconds or the remaining grant

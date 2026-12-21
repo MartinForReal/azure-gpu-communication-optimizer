@@ -44,7 +44,9 @@ captures. Preserve the live expiry and fixed-pair gates. For [split nodes](pod-g
 run `python3 -B test/verify-pod-groups.py bin/agent`. Swap valid grants between
 roles without changing a single GPU-to-NIC pair; the checker must flag it.
 When changing what runs inside the worker, exercise the [three delivery checks](../VALIDATION.md#worker-access).
-Keep the version-only smoke test distinct from a real rank invocation.
+Keep the version-only smoke test distinct from a real rank invocation. Start
+the worker before supplying its assignment; otherwise access checks can
+depend on the same file they are needed to produce.
 For device constraints, run the [gate-off and gate-on scheduler cases](../VALIDATION.md#scheduler-validation);
 test each request alone so the other selector cannot mask a missing guard.
 

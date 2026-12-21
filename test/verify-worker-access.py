@@ -68,6 +68,14 @@ def check_projection(request, root):
     for key in TARGET:
         if select(request, missing, TARGET | {key: 'private-retired'}, code=1)['reason'] != 'worker_not_current':
             raise RuntimeError('retired workload, worker or Pod received a file')
+    # Keep the selector fixed. Even a valid new cohort cannot revive the old Pod.
+    replaced = deepcopy(reordered)
+    peer, replacement = replaced['groups'][1]['grants']
+    replacement['podUID'] = 'replacement'
+    peer['peerPodUIDs'] = ['replacement']
+    if select(replaced, missing, code=1)['reason'] != 'worker_not_current' or missing.exists():
+        raise RuntimeError('a replaced Pod received an access projection')
+    select(replaced, root / 'new-pod.json', TARGET | {'AGCO_TRIAL_POD_UID': 'replacement'})
     # The selected Pod is fine, but the other role's remote ranks were reversed.
     remote = reordered['groups'][0]['grants'][1]
     for key in ('gpuPCI', 'gpuUUIDs'):
@@ -121,7 +129,8 @@ def check_failures(binary, grant, env, root):
         ('unknown', 'adapter_not_visible', 16), ('denied', 'verbs_permission', 17),
         ('unknown', 'verbs_query_failed', 18), ('ineligible', 'not_active_ib', 19),
         ('mismatch', 'port_identity', 20), ('unknown', 'nic_pci_unverified', 21),
-        ('unknown', 'cleanup_failed', 22), ('unknown', 'probe_unavailable', 127),
+        ('unknown', 'cleanup_failed', 22), ('unknown', 'port_identity_unverified', 23),
+        ('mismatch', 'nic_pci', 24), ('unknown', 'probe_unavailable', 127),
     ]:
         invoke(binary, grant, env | {'FIXTURE_EXIT': str(code)}, {'status': status, 'reason': reason}, 1)
     for reply in ('private-driver-output', 'agco-access-v1 ok\n' + 'x' * 65536):
@@ -192,11 +201,14 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
         drivers = {'SCENARIO': 'matching', 'WORKER_FIXTURE': '1'}
         invoke(binary, grant, env | drivers, success)
         invoke(binary, grant, torch | drivers, success | {'localRank': 0})
-        invoke(binary, grant, env | drivers | {'SCENARIO': 'uuid-mismatch'},
-               {'status': 'mismatch', 'reason': 'gpu_identity'}, 1)
-        invoke(binary, grant, torch | drivers | {'SCENARIO': 'open-denied'},
-               {'status': 'denied', 'reason': 'verbs_permission'}, 1)
-        print('PASS: operator to checker to native probe, including wrong GPU and denied verbs controls')
+        for fault, status, reason in [
+            ('uuid-mismatch', 'mismatch', 'gpu_identity'), ('open-denied', 'denied', 'verbs_permission'),
+            ('no-gids', 'unknown', 'port_identity_unverified'), ('zero-gid', 'unknown', 'port_identity_unverified'),
+            ('guid', 'mismatch', 'port_identity'), ('unreadable', 'unknown', 'nic_pci_unverified'),
+            ('wrong-nic', 'mismatch', 'nic_pci'),
+        ]:
+            invoke(binary, grant, torch | drivers | {'SCENARIO': fault}, {'status': status, 'reason': reason}, 1)
+        print('PASS: operator to checker to native probe; missing evidence, mismatch and denied access differ')
     if mpi:
         env = TARGET | drivers | {'PATH': os.environ['PATH'], 'HOME': str(root), 'CUDA_VISIBLE_DEVICES': '7,6',
                                   'NCCL_TOPO_FILE': str(ROOT / 'profiles/ndv5-topo.xml')}

@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 
 from locality_plan import trial_plan, valid_rails
 from rail_evidence import check_grants, compare_at, current_pods, grants_in_scope, unknown
-from trial_input import read_input
+from trial_input import read_input, worker_target
 from trial_profile import timestamp, valid_id
 
 
@@ -88,8 +88,7 @@ def check_groups(request, leaves, now):
 def write_access_file(request, deadline, now, path):
     # Called only after all roles and peers have passed. No rail names,
     # other Pods, fabric inventory or executable instructions in this file.
-    identity = {key: os.environ.get('AGCO_TRIAL_' + suffix) for key, suffix in (
-        ('workload', 'WORKLOAD'), ('instance', 'INSTANCE'), ('podUID', 'POD_UID'))}
+    identity = worker_target()
     for group in request['groups']:
         for grant in group['grants']:
             if any(grant[k] != v for k, v in identity.items()):

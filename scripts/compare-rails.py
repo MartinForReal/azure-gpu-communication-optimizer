@@ -9,7 +9,7 @@ import sys
 from locality_plan import attested_nccl_settings, trial_plan
 from nccl_channels import NCCL_VERSION
 from rail_evidence import check_grants, compare_at, current_pods, fingerprint, local_grant, placement_id
-from trial_input import read_input
+from trial_input import read_input, worker_target
 from trial_profile import MODES, Withheld, check_plan, timestamp
 
 
@@ -24,15 +24,14 @@ def suggest(request, result, options):
 
 def select_worker(request, result):
     plan = result['trial']
+    target = worker_target()
     if (plan['status'] != 'candidate' or 'NCCL_IB_HCA' in os.environ
-            or os.environ.get('AGCO_TRIAL_WORKLOAD') != request['workload']
+            or target['workload'] != request['workload']
             or datetime.now(timezone.utc) >= timestamp(result['expiresAt'])
             or not current_pods(request['workers'])):
         return None
-    target = os.environ.get('AGCO_TRIAL_INSTANCE')
-    pod_uid = os.environ.get('AGCO_TRIAL_POD_UID')
     for worker, advice in zip(request['workers'], plan['workers'], strict=True):
-        if worker['instance'] == target and worker['grant']['podUID'] == pod_uid:
+        if worker['instance'] == target['instance'] and worker['grant']['podUID'] == target['podUID']:
             return worker, advice
     return None
 

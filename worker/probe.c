@@ -14,6 +14,7 @@ enum {
     INPUT = 10, CUDA_QUERY = 11, CUDA_COUNT = 12, GPU_ID = 13, CUDA_ACCESS = 14,
     VERBS_LIST = 15, HCA_MISSING = 16, DENIED = 17, VERBS_QUERY = 18,
     PORT_INACTIVE = 19, GID_MISMATCH = 20, NIC_PCI = 21, CLEANUP = 22,
+    GID_UNKNOWN = 23, NIC_MISMATCH = 24,
 };
 
 struct grant {
@@ -24,6 +25,7 @@ struct grant {
 };
 
 static const char hex[] = "0123456789abcdef";
+static const unsigned char zero[16] = {0};
 
 static bool pci(const char *s)
 {
@@ -117,8 +119,12 @@ static int check_gpu(const struct grant *g)
         cuDeviceGetPCIBusId(bus, sizeof(bus) - 1, dev) != CUDA_SUCCESS)
         return CUDA_QUERY;
     // Compare the entire BDF, including function. Accept zero-padded domains.
-    const char *bdf = strlen(bus) == 16 && !strncmp(bus, "0000", 4) ? bus + 4 : bus;
-    if (strcasecmp(bdf, g->gpu_pci) || memcmp(uuid.bytes, g->uuid, sizeof(g->uuid)))
+    char *bdf = strlen(bus) == 16 && !strncmp(bus, "0000", 4) ? bus + 4 : bus;
+    for (char *c = bdf; *c; c++)
+        *c = (char)tolower((unsigned char)*c);
+    if (!pci(bdf) || !memcmp(uuid.bytes, zero, sizeof(g->uuid)))
+        return CUDA_QUERY;
+    if (strcmp(bdf, g->gpu_pci) || memcmp(uuid.bytes, g->uuid, sizeof(g->uuid)))
         return GPU_ID;
     return check_memory(dev);
 }
@@ -139,14 +145,21 @@ static int check_port(struct ibv_context *ctx, const struct grant *g)
     error = ibv_query_port(ctx, 1, &port);
     if (error)
         return verbs_error(error, VERBS_QUERY);
+    if (port.state < IBV_PORT_DOWN || port.state > IBV_PORT_ACTIVE_DEFER ||
+        (port.link_layer != IBV_LINK_LAYER_INFINIBAND && port.link_layer != IBV_LINK_LAYER_ETHERNET))
+        return VERBS_QUERY;
     if (port.state != IBV_PORT_ACTIVE || port.link_layer != IBV_LINK_LAYER_INFINIBAND)
         return PORT_INACTIVE;
     if (port.gid_tbl_len < 1)
-        return GID_MISMATCH;
+        return GID_UNKNOWN;
     // Unlike the attribute queries, a GID query can return an ambiguous -1.
     if (ibv_query_gid(ctx, 1, 0, &gid))
         return VERBS_QUERY;
-    return memcmp(gid.raw, g->gid.raw, sizeof(gid.raw)) ? GID_MISMATCH : 0;
+    // As in the operator inventory, only a link-local GID with a nonzero
+    // interface ID identifies an IB port. Empty evidence is not a mismatch.
+    if (memcmp(gid.raw, g->gid.raw, 8) || !memcmp(gid.raw + 8, zero, 8))
+        return GID_UNKNOWN;
+    return memcmp(gid.raw + 8, g->gid.raw + 8, 8) ? GID_MISMATCH : 0;
 }
 
 static int check_hca(struct ibv_device *dev, const struct grant *g)
@@ -158,10 +171,11 @@ static int check_hca(struct ibv_device *dev, const struct grant *g)
     if (!resolved)
         return NIC_PCI;
     const char *endpoint = strrchr(resolved, '/');
-    bool same = endpoint && !strcmp(endpoint + 1, g->nic_pci);
+    bool known = endpoint && pci(endpoint + 1);
+    bool same = known && !strcmp(endpoint + 1, g->nic_pci);
     free(resolved);
     if (!same)
-        return NIC_PCI;
+        return known ? NIC_MISMATCH : NIC_PCI;
 
     errno = 0;
     struct ibv_context *ctx = ibv_open_device(dev);

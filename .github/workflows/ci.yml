@@ -57,15 +57,26 @@ jobs:
           python3 test/verify-diagnostics.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-reporting.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-pod-groups.py bin/release/v0.0.0-ci/agco-linux-amd64
-          sh -n scripts/build-worker-access.sh
-          sh -n test/verify-access-probe.sh
-          CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o bin/agco-access ./cmd/agco-access
-          python3 -B test/verify-worker-access.py bin/release/v0.0.0-ci/agco-linux-amd64 bin/agco-access
           python3 -B test/verify-leaf-group.py bin/release/v0.0.0-ci/agco-linux-amd64
           sh -n scripts/build-trial-benchmark.sh
           python3 -B test/verify-trial.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-placement.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B -m unittest discover -s test -p 'test_*.py'
+
+      - name: Link the worker probe and test it with simulated CUDA and verbs devices
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libibverbs-dev
+          # Use only development headers and a link-time stub. Check the archive
+          # against the CUDA 12.8.1 redistrib manifest before extracting it.
+          export CUDA_HOME="$RUNNER_TEMP/access-cuda"
+          mkdir "$CUDA_HOME"
+          curl -fsSL --retry 3 https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz -o "$RUNNER_TEMP/cudart.tar.xz"
+          echo "8d566b5fe745c46842dc16945cf36686227536decd2302c372be86da37faca68  $RUNNER_TEMP/cudart.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/cudart.tar.xz" -C "$CUDA_HOME" --strip-components=1
+          ln -s lib "$CUDA_HOME/lib64"
+          sh scripts/build-worker-access.sh "$RUNNER_TEMP/worker-tools"
+          sh test/verify-access-probe.sh bin/release/v0.0.0-ci/agco-linux-amd64 "$RUNNER_TEMP/worker-tools/agco-access"
 
   chart:
     name: Helm configuration and policy validation

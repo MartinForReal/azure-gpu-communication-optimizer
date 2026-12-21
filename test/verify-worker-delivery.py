@@ -27,20 +27,19 @@ def fixture(name, stager):
     worker, = spec["containers"]
     init, = spec["initContainers"]
     volume, = spec["volumes"]
-    if (set(spec) != {"containers", "initContainers", "volumes", "automountServiceAccountToken"}
-            or spec["automountServiceAccountToken"] is not False
+    if (set(spec) != {"containers", "initContainers", "volumes"}
             or set(volume) != {"name", "emptyDir"} or not volume["emptyDir"]["sizeLimit"]
             or set(worker) != {"name", "volumeMounts", "env"} or worker["name"] != "worker"
             or set(init) != {"name", "image", "volumeMounts", "securityContext"}
             or not init["image"].startswith("example.invalid/")):
-        raise RuntimeError("expected a bounded, credential-free delivery fragment, not a workload")
+        raise RuntimeError("the merge fragment must leave workload authentication and commands to the owner")
     if init["securityContext"] != {**RESTRICTED, "runAsUser": 65532, "runAsGroup": 65532}:
         raise RuntimeError("expected a restricted non-root init")
     init.update(image=stager, imagePullPolicy="Never")
 
     # Workload-owned: choose an fsGroup that lets the non-root init write the
     # emptyDir. Neither the fragment nor the launcher changes the worker UID.
-    spec.update(securityContext={"fsGroup": 20000}, restartPolicy="Never",
+    spec.update(securityContext={"fsGroup": 20000}, restartPolicy="Never", automountServiceAccountToken=False,
                 enableServiceLinks=False, terminationGracePeriodSeconds=0)
     cpu = {"image": UBUNTU, "imagePullPolicy": "Never", "command": ["/usr/bin/sleep", "300"],
            "securityContext": {**RESTRICTED, "runAsUser": 10001, "runAsGroup": 10001}}
@@ -87,44 +86,83 @@ def check(kubectl, pod):
     print("init UID 65532 -> read-only helpers; worker UID 10001 -> agco-access v1; control unmodified")
 
 
-def check_invocation(kubectl, pod):
-    # A new Pod exercises the actual worker command, not kubectl exec or an
-    # init-time version check. No driver libraries or device access on this node.
+def start_rank(kubectl, pod, simulated):
     rank = deepcopy(pod)
-    name = rank['metadata']['name'] + '-rank'
+    name = rank['metadata']['name'] + ('-simulated' if simulated else '-native')
     rank['metadata']['name'] = name
     spec = rank['spec']
+    spec['activeDeadlineSeconds'] = 240
     worker = spec['containers'][0]
     spec['containers'] = [worker]
-    worker['command'] = [CLI, '--grant', '/run/assignment/access.json']
+    # The Ubuntu test launcher waits for its input, then invokes the staged
+    # checker. This shell belongs to the test, not the worker access kit.
+    worker['command'] = ['/bin/sh', '-ec', 'until [ -s "$3" ]; do sleep 1; done; exec "$@"',
+                         'fixture-launcher', CLI, '--grant', '/run/assignment/access.json']
     worker['env'].extend({'name': k, 'value': v} for k, v in {
         'LOCAL_RANK': '0', 'LOCAL_WORLD_SIZE': '1', 'AGCO_TRIAL_WORKLOAD': 'test-attempt',
         'AGCO_TRIAL_INSTANCE': 'cpu-test'}.items())
     worker['volumeMounts'].append({'name': 'input', 'mountPath': '/run/assignment', 'readOnly': True})
-    spec['volumes'].append({'name': 'input', 'secret': {'secretName': name, 'defaultMode': 0o440}})
+    spec['volumes'].append({'name': 'input', 'secret': {'secretName': name, 'optional': True, 'defaultMode': 0o440}})
+    if simulated:
+        # The same init copies a test-only protocol responder instead of the
+        # native file. No substitute in the stager image or the negative arm.
+        responder = '''#!/bin/sh
+IFS= read -r request || exit 10
+[ "$request" = '1 0 000c:00:00.0 GPU-00000001-0000-4000-8000-000000000008 0108:00:00.0 mlx5_ib7 1 000000000000006c' ] || exit 10
+echo 'agco-access-v1 ok'
+'''
+        stub = {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': name}, 'immutable': True,
+                'data': {'probe': responder}}
+        kubectl('create', '-f', '-', stdin=json.dumps(stub))
+        spec['volumes'].append({'name': 'simulated', 'configMap': {'name': name}})
+        init, = spec['initContainers']
+        init['volumeMounts'].append({'name': 'simulated', 'mountPath': '/payload/agco-access-probe',
+                                     'readOnly': True, 'subPath': 'probe'})
     created = json.loads(kubectl('create', '-f', '-', '-o', 'json', stdin=json.dumps(rank)))
-    kubectl('wait', 'pod/' + name, '--for=condition=PodScheduled', '--timeout=60s')
+    # Worker-visible evidence is needed before a live grant may be exported.
+    # Requiring the grant merely to start a worker would be a dependency cycle.
+    kubectl('wait', 'pod/' + name, '--for=condition=Ready', '--timeout=60s')
+    kubectl('exec', name, '-c', 'worker', '--', '/usr/bin/test', '!', '-e', '/run/assignment/access.json')
+    if not simulated:
+        deps = kubectl('exec', name, '-c', 'worker', '--', '/usr/bin/ldd', PROBE)
+        if not all(lib + ' => not found' in deps for lib in ('libcuda.so.1', 'libibverbs.so.1')):
+            raise RuntimeError('the native negative control needs both runtime libraries absent')
+    return name, created['metadata']['uid']
+
+
+def deliver(kubectl, name, uid):
     profile = json.loads((EXAMPLE.parents[1] / 'chart/profiles.json').read_text())['ndv5']
     issued = int(time.time() * 1000)
     # Only this disposable test uses a synthetic assignment. The Pod UID
     # comes from the API *after* creation, not from the image or template.
-    grant = dict(version=1, workload='test-attempt', instance='cpu-test', podUID=created['metadata']['uid'],
-                 issuedMs=issued, expiresMs=issued + 150000, profileSHA256=profile['sha256'],
+    grant = dict(version=1, workload='test-attempt', instance='cpu-test', podUID=uid,
+                 issuedMs=issued, expiresMs=issued + 170000, profileSHA256=profile['sha256'],
                  pairs=[dict(gpuPCI='000c:00:00.0', gpuUUID='GPU-00000001-0000-4000-8000-000000000008',
                              nicPCI='0108:00:00.0', adapter='mlx5_ib7', port=1, guid='000000000000006c')])
     source = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name}, 'immutable': True,
               'stringData': {'access.json': json.dumps(grant, sort_keys=True, separators=(',', ':'))}}
     kubectl('create', '-f', '-', stdin=json.dumps(source))
-    result = json.loads(kubectl('wait', 'pod/' + name, '--for=jsonpath={.status.phase}=Failed',
-                                '--timeout=90s', '-o', 'json'))['status']
-    init, = result['initContainerStatuses']
-    worker, = result['containerStatuses']
-    if init['state']['terminated']['exitCode'] != 0 or worker['state']['terminated']['exitCode'] != 1:
-        raise RuntimeError('expected a staged worker withholding access on missing driver libraries')
-    output = kubectl('logs', name, '-c', 'worker')
-    if json.loads(output) != {'status': 'unknown', 'reason': 'probe_unavailable'}:
-        raise RuntimeError('missing worker libraries must not produce an access result')
-    print('PASS: direct worker command consumed a post-scheduling grant; missing libraries were not access')
+
+
+def check_invocation(kubectl, pod):
+    native, simulated = [start_rank(kubectl, pod, mock) for mock in (False, True)]
+    print('PASS: both workers running before their assignments exist')
+    for name, uid in (native, simulated):
+        deliver(kubectl, name, uid)
+    for name, phase, code, report in [
+        (native[0], 'Failed', 1, {'status': 'unknown', 'reason': 'probe_unavailable'}),
+        (simulated[0], 'Succeeded', 0, {'status': 'accessible', 'scope': 'local_devices',
+                                       'localRank': 0, 'topologyFile': 'absent'}),
+    ]:
+        result = json.loads(kubectl('wait', 'pod/' + name, '--for=jsonpath={.status.phase}=' + phase,
+                                    '--timeout=180s', '-o', 'json'))['status']
+        init, = result['initContainerStatuses']
+        worker, = result['containerStatuses']
+        if init['state']['terminated']['exitCode'] != 0 or worker['state']['terminated']['exitCode'] != code:
+            raise RuntimeError('unexpected staging or invocation exit code')
+        if json.loads(kubectl('logs', name, '-c', 'worker')) != report:
+            raise RuntimeError('unexpected worker report')
+    print('PASS: native probe with missing libraries withheld access; only the simulated responder passed')
 
 
 def run_cluster(kind, stager):
@@ -141,7 +179,7 @@ def run_cluster(kind, stager):
 
         def kubectl(*argv, stdin=None):
             cmd = ["kubectl", "--kubeconfig", cfg, "--context", "kind-" + name, "--cache-dir", cache, *argv]
-            return subprocess.check_output(cmd, input=stdin, text=True, timeout=105, env=env)
+            return subprocess.check_output(cmd, input=stdin, text=True, timeout=195, env=env)
 
         def docker(*argv):
             return subprocess.check_output(["docker", *argv], text=True, timeout=90, env=env).strip()

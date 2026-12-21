@@ -135,6 +135,8 @@ var probeErrors = map[int]failure{
 	20: {"mismatch", "port_identity"},
 	21: {"unknown", "nic_pci_unverified"},
 	22: {"unknown", "cleanup_failed"},
+	23: {"unknown", "port_identity_unverified"},
+	24: {"mismatch", "nic_pci"},
 }
 
 const success = "agco-access-v1 ok\n"
@@ -192,6 +194,12 @@ func fail(reason string) int {
 	return 1
 }
 
+func (g grant) targetsWorker() bool {
+	return g.Workload == os.Getenv("AGCO_TRIAL_WORKLOAD") &&
+		g.Instance == os.Getenv("AGCO_TRIAL_INSTANCE") &&
+		g.PodUID == os.Getenv("AGCO_TRIAL_POD_UID")
+}
+
 // One shared CUDA view per Pod. A launcher-local rank predicts which ordinal
 // the application should bind; the application's actual choice still needs logs.
 func localRank(size int) int {
@@ -233,7 +241,7 @@ func run(args []string) int {
 	if err != nil || !bytes.Equal(data, canonical) {
 		return fail("invalid_grant")
 	}
-	if g.Workload != os.Getenv("AGCO_TRIAL_WORKLOAD") || g.Instance != os.Getenv("AGCO_TRIAL_INSTANCE") || g.PodUID != os.Getenv("AGCO_TRIAL_POD_UID") {
+	if !g.targetsWorker() {
 		return fail("wrong_target")
 	}
 	now := time.Now().UnixMilli()
@@ -245,7 +253,7 @@ func run(args []string) int {
 		return fail("invalid_rank")
 	}
 	outcome := probe(g, ordinal)
-	file := topologyFile(g.Profile)
+	topologyStatus := topologyFile(g.Profile)
 	if time.Now().UnixMilli() >= g.Expires {
 		return fail("invalid_window")
 	}
@@ -253,7 +261,7 @@ func run(args []string) int {
 		fmt.Printf("{\"status\":%q,\"reason\":%q}\n", outcome.status, outcome.reason)
 		return 1
 	}
-	fmt.Printf("{\"status\":\"accessible\",\"scope\":\"local_devices\",\"localRank\":%d,\"topologyFile\":%q}\n", ordinal, file)
+	fmt.Printf("{\"status\":\"accessible\",\"scope\":\"local_devices\",\"localRank\":%d,\"topologyFile\":%q}\n", ordinal, topologyStatus)
 	return 0
 }
 

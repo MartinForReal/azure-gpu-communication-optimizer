@@ -62,7 +62,7 @@ check all 0 "8 7 ${grant#2 1 }\n"
 check padded-domain 0
 check noisy 0
 check count-mismatch 12
-for fault in init count get uuid pci; do check "$fault" 11; done
+for fault in init count get uuid pci zero-uuid-reply invalid-bus; do check "$fault" 11; done
 check uuid-mismatch 13
 check other-grant 13 "${grant% GPU-*} GPU-00112233-4455-6677-8899-aabbccddeefe ${grant#*eeff }\n"
 check function 13
@@ -77,15 +77,17 @@ check list-denied 17
 check open-denied 17
 check open 18
 check unknown-open 18
-for fault in unreadable wrong-nic bridge; do check "$fault" 21; done
-check other-nic 21 "${grant% 0002:*} 0002:bc:00.0 mlx5_7 1 0123456789abcdef\n"
+for fault in unreadable not-pci; do check "$fault" 21; done
+for fault in wrong-nic bridge; do check "$fault" 24; done
+check other-nic 24 "${grant% 0002:*} 0002:bc:00.0 mlx5_7 1 0123456789abcdef\n"
 check close 22
 check device-denied 17
 check port-denied 17
-for fault in device no-port port gid-query; do check "$fault" 18; done
+for fault in device no-port port gid-query missing-state missing-layer; do check "$fault" 18; done
 check down 19
 check ethernet 19
-for fault in no-gids zero-gid prefix guid; do check "$fault" 20; done
+for fault in no-gids zero-gid zero-half prefix; do check "$fault" 23; done
+check guid 20
 check other-guid 20 "${grant% *} 0123456789abcdee\n"
 echo "PASS: $checks synthetic access probe cases (no hardware)"
 

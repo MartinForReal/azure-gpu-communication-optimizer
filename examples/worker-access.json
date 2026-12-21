@@ -1,5 +1,4 @@
 {
-  "automountServiceAccountToken": false,
   "volumes": [
     {"name": "agco-access", "emptyDir": {"sizeLimit": "32Mi"}}
   ],

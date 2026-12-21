@@ -74,6 +74,8 @@ CUresult cuDeviceGetUuid_v2(CUuuid *id, CUdevice dev)
         *id = (CUuuid){.bytes = {[3] = 1, [6] = 0x40, [8] = (char)0x80, [15] = pair->uuid_tail}};
     if (scenario("uuid-mismatch"))
         id->bytes[15] ^= 1;
+    if (scenario("zero-uuid-reply"))
+        memset(id, 0, sizeof(*id));
     return dev != gpu || scenario("uuid") ? CUDA_ERROR_INVALID_DEVICE : CUDA_SUCCESS;
 }
 
@@ -82,6 +84,8 @@ CUresult cuDeviceGetPCIBusId(char *id, int len, CUdevice dev)
     const char *bus = scenario("padded-domain") ? "00000001:AB:00.0" : "0001:AB:00.0";
     if (pair)
         bus = pair->gpu;
+    if (scenario("invalid-bus"))
+        bus = "not-an-address";
     snprintf(id, len, "%s", scenario("function") ? "0001:AB:00.1" : bus);
     return dev != gpu || scenario("pci") ? CUDA_ERROR_INVALID_DEVICE : CUDA_SUCCESS;
 }
@@ -199,18 +203,24 @@ void ibv_free_device_list(struct ibv_device **list)
 
 char *__wrap_realpath(const char *path, char *resolved)
 {
+    if (scenario("unreadable")) {
+        errno = ENOENT;
+        return NULL;
+    }
+    if (scenario("not-pci"))
+        return strdup("/sys/devices/auxiliary/rdma.0");
+    if (scenario("wrong-nic"))
+        return strdup("/sys/devices/pci0002:00/0002:00:01.0/0002:bc:00.0");
     if (pair) {
         char expected[64];
         snprintf(expected, sizeof(expected), "/sys/class/infiniband/%s/device", pair->hca);
         return !resolved && !strcmp(path, expected) ? strdup(pair->endpoint) : NULL;
     }
-    if (resolved || strcmp(path, "/sys/class/infiniband/mlx5_7/device") || scenario("unreadable")) {
+    if (resolved || strcmp(path, "/sys/class/infiniband/mlx5_7/device")) {
         errno = ENOENT;
         return NULL;
     }
     const char *target = "/sys/devices/pci0002:00/0002:00:01.0/0002:bc:00.1";
-    if (scenario("wrong-nic"))
-        target = "/sys/devices/pci0002:00/0002:00:01.0/0002:bc:00.0";
     if (scenario("bridge"))
         target = "/sys/devices/pci0002:00/0002:bc:00.1/0002:cd:00.0";
     errno = EACCES; // Success does not promise to clear errno.
@@ -256,6 +266,10 @@ int (ibv_query_port)(struct ibv_context *ctx, uint8_t port, struct _compat_ibv_p
     struct ibv_port_attr *attr = (struct ibv_port_attr *)buf;
     attr->state = scenario("down") ? IBV_PORT_DOWN : IBV_PORT_ACTIVE;
     attr->link_layer = scenario("ethernet") ? IBV_LINK_LAYER_ETHERNET : IBV_LINK_LAYER_INFINIBAND;
+    if (scenario("missing-state"))
+        attr->state = IBV_PORT_NOP;
+    if (scenario("missing-layer"))
+        attr->link_layer = IBV_LINK_LAYER_UNSPECIFIED;
     attr->gid_tbl_len = scenario("no-gids") ? 0 : 2;
     return scenario("port-denied") ? EPERM : 0;
 }
@@ -274,5 +288,7 @@ int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union ibv_gi
         gid->raw[15] ^= 1;
     if (scenario("zero-gid"))
         memset(gid, 0, sizeof(*gid));
+    if (scenario("zero-half"))
+        memset(gid->raw + 8, 0, 8);
     return 0;
 }

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 
-from trial_input import MAX_INPUT_BYTES, read_input
+from trial_input import MAX_INPUT_BYTES, read_input, worker_target
 from trial_profile import MODES, PROFILE, check_plan, reference_devices, require, timestamp, valid_id
 
 
@@ -20,9 +20,8 @@ def load(path):
 
 
 def target(directory):
-    identity = {}
-    for key, suffix in [('workload', 'WORKLOAD'), ('instance', 'INSTANCE'), ('podUID', 'POD_UID')]:
-        value = os.environ.get('AGCO_TRIAL_' + suffix)
+    identity = worker_target()
+    for key, value in identity.items():
         if directory is not None:
             with (directory / key).open(encoding='ascii') as stream:
                 projected = stream.read(130).removesuffix('\n')
