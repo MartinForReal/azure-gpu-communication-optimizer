@@ -27,6 +27,7 @@ On Linux, from this checkout with Python 3.10+ and a [fresh build](../README.md#
 
 ```sh
 python3 -B test/verify-trial.py bin/agent
+python3 -B test/verify-placement.py bin/agent
 # Optional: non-root, local Open MPI with mpicc and two slots
 python3 -B test/verify-trial.py bin/agent --mpi
 ```
@@ -328,3 +329,61 @@ Test placement across equivalent node pairs separately, holding local pairing
 fixed. Use [the queue-inclusive replay](performance-replay.md) with the original
 submission times, verification, failures and retries. The wrapper cannot observe
 queue time. Never substitute the `timeUs` column for end-to-end elapsed time.
+
+## Compare six worker pairs
+
+**Change the peer, not the local path.** Use the [four-worker design](rail-comparison.md#compare-worker-placement)
+to compare two matching pairs and four pairs on disjoint leaves. This is a
+separate offline replay. It does not loosen the matching-leaf requirement of
+`--worker-plan` or the fixed-worker requirement of `pair`.
+
+```text
+private-block/                 One retained Pod per machine
+  run-1/                       One two-worker attempt
+    cohort.json                Original private operator request for all four
+    left/rank-*/               First worker's baseline captures
+    right/rank-*/              Second worker's baseline captures
+  run-2/ ... run-6/            Remaining pairs in actual time order
+```
+
+1. Independently verify and authorize all four workers. Use synchronized
+   clocks. Before **each** run, refresh the full request and grants, including
+   the resting pair. Use a unique workload attempt in the request, all four
+   grants and all ranks. Retain the same machines, Pods, required rails,
+   inventory generation, wiring, ordered PCI grants and link modes. Bind
+   `gpuPCI` to local rank order. Keep inventory on the operator side.
+2. Run only one approved pair at a time, in randomized order. Use the
+   two-worker [baseline](#1-establish-the-baseline) with reference XML on both
+   workers, all and only the paired HCAs exposed to NCCL, **no** HCA filter,
+   tags or graph import. Use the same attested NCCL 2.32.7 settings. Set
+   `grant.nccl.crossNicUnset` to true only for the untouched default (2);
+   otherwise require a matching explicit 0 or 2 in the logs. The setup digest
+   must match on every rank, including the benchmark binary, configuration
+   files and recorded NCCL/CUDA settings. Different `CUDA_VISIBLE_DEVICES`
+   strings can therefore prevent comparison. Never widen device access to
+   make inputs match.
+3. Preserve six consecutive attempts as above. Do not remove slow or failed
+   attempts. With a failed or missing run, record the failure and start a new
+   block rather than substituting another run. The operator must independently
+   check provenance, driver versions, CPU binding, isolation and equal load.
+
+```sh
+python3 -B scripts/nccl-trial.py placement /private/private-block
+```
+
+The replay checks every attempt's evidence at first start through last finish,
+not at replay time. It binds grants to rank identities, before/after GPU and
+port identity, active rates, unfiltered HCA enumeration, graph groups, directed
+IB/GDR connectors, counters and correct results. Each rank's worker snapshot
+can contain only that Pod's grant. Each required rail needs traffic evidence
+in both directions. An incomplete block returns exit 1 and no partial timings.
+Use `inspect` on the affected pair for transport diagnostics, not rail identity.
+
+Exit 0 reports `runs` in time order and `rows` by message size. Worker indexes
+refer to the **first** cohort, even if later requests or directories are
+reversed. Each anchor has one `same` and two `different` peers. A negative
+`sameVsDifferentPct` means the same-leaf pair had a lower out-of-place time:
+`100 × (same / different - 1)`. These are **pair** times; every run appears in
+two anchors. They are not six independent measurements of a placement effect.
+Repeat with reversed rank roles, interleaved blocks and independent quartets.
+Use [queue-inclusive replay](performance-replay.md) for scheduling decisions.

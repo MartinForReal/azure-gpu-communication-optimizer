@@ -36,7 +36,9 @@ kubectl --context "$CTX" get resourceslices.resource.k8s.io -o yaml
 4. **Worker running, wrong path or slow traffic.** Check the [mount](#missing-mount-or-nic-hint),
    then compare NCCL's selected transport and per-port traffic with the
    [allocated devices](user-guide.md#inspect-gpu-and-ib-device-identity).
-   A matched pair does not prove that the application used it.
+   For a [split node](pod-groups.md#check-access-in-lifecycle-order), test device
+   access as the worker and check each peer role. A matched pair does not
+   prove that the application used it.
 
 ## Settings
 

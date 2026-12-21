@@ -87,12 +87,8 @@ def counter_delta(device, current):
     return delta
 
 
-def check_plan(plan, mode, identity, size, snapshot, start):
-    require(type(plan['schema']) is int and plan['schema'] == 1
-            and all(re.fullmatch('[a-f0-9]{64}', plan[k]) for k in ('cohort', 'placement'))
-            and plan['target'] == identity and plan['mode'] == mode, 'wrong_target_or_arm')
-    require(start < timestamp(plan['expiresAt']) <= start + timedelta(minutes=3), 'invalid_window')
-    gpus, nics = plan['gpus'], plan['nics']
+def check_granted_devices(grant, size, snapshot):
+    gpus, nics = grant['gpus'], grant['nics']
     devices, reference = snapshot['devices'], reference_devices()
     require(len(gpus) == size and 1 <= size <= len(nics) <= 8, 'wrong_grant_size')
     groups = set()
@@ -116,6 +112,15 @@ def check_plan(plan, mode, identity, size, snapshot, start):
         else:
             require(index is None, 'nonlocal_rail')
     require(set(by_rail) == set(range(size)) and len(set(by_rail.values())) == size, 'missing_local_port')
+    return by_rail
+
+
+def check_plan(plan, mode, identity, size, snapshot, start):
+    require(type(plan['schema']) is int and plan['schema'] == 1
+            and all(re.fullmatch('[a-f0-9]{64}', plan[k]) for k in ('cohort', 'placement'))
+            and plan['target'] == identity and plan['mode'] == mode, 'wrong_target_or_arm')
+    require(start < timestamp(plan['expiresAt']) <= start + timedelta(minutes=3), 'invalid_window')
+    by_rail = check_granted_devices(plan, size, snapshot)
     policy = MODES[mode]
     ports = [f'{by_rail[i]}:{i}' if policy.tagged else by_rail[i] for i in range(size)]
     expected = '=' + ','.join(ports) if policy.filtered else None

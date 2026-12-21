@@ -23,6 +23,7 @@ Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
 
 - Wrong GPU or NIC assigned? Check the [workload's DRA rules](docs/dra-scheduling.md).
   These examples work without AGCO.
+- Several Pods share a node? [Check access and compare rail assignments by peer](docs/pod-groups.md).
 - Right devices, wrong path? [Check the port](docs/diagnostics.md) and
   [verify the XML mount](docs/user-guide.md).
 - Same local path, different speeds between workers? [Compare the first

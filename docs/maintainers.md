@@ -39,6 +39,10 @@ for performance claims.
 For placement changes, replay [the four-worker case](rail-comparison.md#compare-worker-placement).
 Require two matching pairs, four disjoint comparisons and no worker filters.
 Change one leaf or replace just one Pod and check that no pair list survives.
+Run `python3 -B test/verify-placement.py bin/agent` for the six archived
+captures. Preserve the live expiry and fixed-pair gates. For [split nodes](pod-groups.md),
+run `python3 -B test/verify-pod-groups.py bin/agent`. Swap valid grants between
+roles without changing a single GPU-to-NIC pair; the checker must flag it.
 For device constraints, run the [gate-off and gate-on scheduler cases](../VALIDATION.md#scheduler-validation);
 test each request alone so the other selector cannot mask a missing guard.
 

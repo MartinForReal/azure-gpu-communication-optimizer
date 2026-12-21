@@ -98,7 +98,8 @@ let NCCL use the topology to choose paths. DRA does not bind ranks to ports.
 Across nodes, use [`azure.dra.net/interconnectSubgroupId`](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/pkg/cloudprovider/azure/azure.go)
 only to filter for subgroup membership where you have verified the mapping.
 A match does not establish IB fabric eligibility, identify a physical rail or
-leaf, or prove end-to-end reachability.
+leaf, or prove end-to-end reachability. For several Pods on the same host,
+[check who received each pair and which peers can use it](pod-groups.md).
 
 ## Where can I add data?
 

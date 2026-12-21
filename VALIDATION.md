@@ -62,6 +62,17 @@ uses distinct per-port deltas, opposite local adapter order, repeated channels
 and a missing reverse direction. It verifies joins, not concurrent transfers.
 Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
 
+Two additional offline checks use the same synthetic host inventory:
+
+- `python3 -B test/verify-pod-groups.py bin/agent` compares [multiple Pods per
+  node](docs/pod-groups.md). It distinguishes per-Pod from aggregate rail
+  counts, catches swapped grants and reversed rank order, and withholds
+  conflicting or stale evidence. This does not test device permissions.
+- `python3 -B test/verify-placement.py bin/agent` runs the [six-pair rehearsal](docs/nccl-trial.md#compare-six-worker-pairs)
+  through the baseline rank wrapper. It checks both directions on two rails,
+  restricted worker views, historical expiry, altered controls, failed results
+  and repeated attempts. These simulated ranks do not measure GPU performance.
+
 ### Native benchmark startup
 
 [Build and check the benchmark](docs/nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus)

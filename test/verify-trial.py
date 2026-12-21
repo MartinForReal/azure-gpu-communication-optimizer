@@ -107,16 +107,25 @@ def concurrent(jobs):
             proc.result()
 
 
-def rehearse(root, bundle, env, mode):
-    """Create private captures through the public commands, with swapped wiring."""
+def rehearse(root, bundle, env, mode, *, placement_attempt=None):
+    """Create private captures through the public commands, with swapped or aligned wiring."""
     bundle = deepcopy(bundle)
     workers = bundle['workers']
     baseline = mode.startswith('xml-')
     for worker in workers:
-        worker['grant']['workload'] = bundle['workload'] = 'try-' + mode
+        if placement_attempt is None:
+            worker['grant']['workload'] = bundle['workload'] = 'try-' + mode
+        else:
+            # A baseline --pci-map in the worker has no operator inventory.
+            for key in ('fabric', 'railProfile', 'expiresAt'):
+                del worker['pciMap'][key]
+            for device in worker['pciMap']['devices'].values():
+                for port in device.get('ports', []):
+                    del port['rail']
     gpu = ['000c:00:00.0', '000b:00:00.0', '000b:00:00.0', '000c:00:00.0']
     cross = {'cross-control': '2', 'cross-candidate': '0'}.get(mode)
-    if cross is not None:
+    aligned = cross is not None or placement_attempt is not None
+    if aligned:
         gpu = gpu[:2] * 2
     outputs, jobs = [], []
     for index, worker in enumerate(workers):
@@ -146,7 +155,7 @@ if (root / 'completed').exists():
 print(json.dumps(snapshot))
 """)
         tags = mode == 'rail-candidate'
-        order = [7, 6] if not index or cross is not None else [6, 7]
+        order = [7, 6] if not index or aligned else [6, 7]
         names = [f'mlx5_ib{number}:1' + (f':{rail}' if tags else '') for rail, number in enumerate(order)]
         expected = None if baseline or mode == 'prune-control' else '=' + ','.join(names)
         for local in range(2):
@@ -155,7 +164,7 @@ print(json.dumps(snapshot))
             if mode == 'xml-control':
                 del job['NCCL_TOPO_FILE']
             opens = ['Loading topology file ' + job['NCCL_TOPO_FILE']] if 'NCCL_TOPO_FILE' in job else []
-            if mode.startswith(('rail-', 'cross-')):
+            if mode.startswith('rail-') or aligned:
                 for rail, name in enumerate(order):
                     effective, supplied = (rail, rail) if tags else (65536 + rail, -1)
                     opens.append(filled_record(f'mlx5_ib{name}', effective, supplied))
@@ -167,6 +176,8 @@ print(json.dumps(snapshot))
             ])
             if arm == 'control':
                 log = log.replace('commId 0xabc', 'commId 0xdef')
+            if placement_attempt is not None:
+                log = log.replace('commId 0xabc', f'commId 0xabc{placement_attempt}')
             log, results = rank_evidence(gpu, rank, log, arm == 'control')
             bench = stand_in(folder, rank, log, results, expected, cross)
             job['FIXTURE_WORLD'] = str(root / mode)

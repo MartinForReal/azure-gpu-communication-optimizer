@@ -33,12 +33,18 @@ def main():
     comparison = actions.add_parser('pair', help='compare one matched control and candidate offline', allow_abbrev=False)
     for arm in ('control', 'candidate'):
         comparison.add_argument('--' + arm, type=Path, nargs='+', required=True, help='one directory per worker')
+    block = actions.add_parser('placement', help='compare six completed two-worker runs offline', allow_abbrev=False)
+    block.add_argument('block', type=Path, help='private directory with run-1 through run-6')
     args = parser.parse_args()
-    offline = args.action in ('inspect', 'pair')
+    offline = args.action in ('inspect', 'pair', 'placement')
     try:
         if offline:
-            from trial_report import inspect, pair
-            result = inspect(args.workers) if args.action == 'inspect' else pair(args.control, args.candidate)
+            if args.action == 'placement':
+                from placement_block import placement
+                result = placement(args.block)
+            else:
+                from trial_report import inspect, pair
+                result = inspect(args.workers) if args.action == 'inspect' else pair(args.control, args.candidate)
             print(json.dumps(result, allow_nan=False))
             return int(result['status'] != 'observed')
         return run(args)

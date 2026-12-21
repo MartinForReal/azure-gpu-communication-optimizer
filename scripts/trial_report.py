@@ -10,7 +10,8 @@ from typing import NamedTuple
 from nccl_channels import NCCL_VERSION, connector_key, parse_graph, parse_rank
 from nccl_results import parse_results
 from trial_input import read_input
-from trial_profile import MODES, PROFILE, Withheld, check_plan, counter_delta, require, timestamp, valid_id
+from trial_profile import (MODES, PROFILE, Withheld, check_granted_devices, check_plan,
+                           counter_delta, require, timestamp, valid_id)
 from trial_worker import check_snapshot, evidence_bytes, load
 
 
@@ -75,7 +76,7 @@ def evidence(path, record):
     return raw
 
 
-def read_rank(folder, record, reasons):
+def read_rank(folder, record, reasons, placement):
     try:
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
         log = parse_rank(raw)
@@ -84,8 +85,9 @@ def read_rank(folder, record, reasons):
     require(log['rank'] == record['rank'] and log['world'] == record['world'], 'wrong_rank_log')
     policy = MODES[record['mode']]
     adapters = []
-    if policy.inspect_groups:
-        selected = sorted((n['rail'], n['port'].split(':')[0]) for n in record['plan']['nics'].values()
+    if policy.inspect_groups or placement is not None:
+        allocation = record['plan'] if policy.inspect_groups else placement
+        selected = sorted((n['rail'], n['port'].split(':')[0]) for n in allocation['nics'].values()
                           if n['rail'] is not None)
         adapters = [name for _, name in selected]
     graph = parse_graph(raw, adapters, policy.tagged)
@@ -94,6 +96,18 @@ def read_rank(folder, record, reasons):
         reasons.add('conflicting_rail_groups')
     expected = [] if record['xmlSha256'] is None else [record['xmlPath']]
     require(graph['files'] == expected, 'topology_load_mismatch')
+    if placement is not None:
+        require(log['gpu'] == placement['gpuOrder'][record['localRank']], 'rank_gpu_mismatch')
+        require(log['ibPorts'] == {nic['port'] for nic in placement['nics'].values()}, 'hca_set_mismatch')
+        require(log['filter'] is None and all(c['rail'] is None for c in log['channels']), 'unexpected_filter')
+        runtime = placement['nccl']
+        cross = runtime['crossNic']
+        unset = runtime.get('crossNicUnset') is True
+        expected_policy = [] if unset else [f'set by environment to {cross}.']
+        require((not unset or cross == 2) and graph['policies'] == expected_policy, 'wrong_effective_cross_nic')
+        require(not graph['imported'] and not graph['fallback'] and graph['winners'] <= {0, cross},
+                'uncontrolled_graph')
+        require(graph['groups'] is not None and not graph['conflict'], 'unknown_rail_groups')
     plan = record['plan']
     if plan is not None:
         require(log['filter'] == plan['hcaFilter'], 'wrong_effective_filter')
@@ -114,7 +128,7 @@ def read_rank(folder, record, reasons):
     return log
 
 
-def inventory(folder, record, seen, used_gpus):
+def inventory(folder, record, seen, used_gpus, placement):
     before, after = (read_input(io.BytesIO(evidence(folder / name, record)))
                      for name in ('before.json', 'after.json'))
     plan = record['plan']
@@ -126,6 +140,14 @@ def inventory(folder, record, seen, used_gpus):
                     'wrong_topology')
             check_plan(plan, record['mode'], record['target'], record['localSize'], snapshot,
                        timestamp(record['startedAt']))
+        if placement is not None:
+            required = placement['gpus'].keys() | placement['nics'].keys()
+            require(required <= snapshot['devices'].keys(), 'missing_granted_device')
+            check_granted_devices(placement, record['localSize'], snapshot)
+            for pci, nic in placement['nics'].items():
+                observed, = snapshot['devices'][pci]['ports']
+                require(observed.get('rate') == nic['rate'] and
+                        observed.get('rail', nic['railName']) == nic['railName'], 'link_changed')
     ports, gpus, identities = {}, {}, {}
     for pci, device in after['devices'].items():
         prior = before['devices'][pci]
@@ -148,7 +170,10 @@ def inventory(folder, record, seen, used_gpus):
         identities[pci] = (guid, name)
         require(port['state'] == '4: ACTIVE' and port['layer'] == 'InfiniBand', 'port_changed')
         delta = counter_delta(prior, port)
-        ports[name] = dict(slot=slot, railIndex=plan['nics'][pci]['rail'] if plan else None,
+        # Historical placement evidence can label granted ports, but must
+        # not hide activity on any other visible port in a baseline capture.
+        nic = (plan or placement or {}).get('nics', {}).get(pci)
+        ports[name] = dict(slot=slot, railIndex=nic['rail'] if nic else None,
                            send=0, receive=0, txBytes=None, rxBytes=None)
         if delta is not None:
             ports[name].update(delta)
@@ -261,11 +286,15 @@ def rail_traffic(ranks, edges, workers):
 
 
 def analyze(roots):
-    ranks = roster(roots)
+    return analyze_ranks(roster(roots))
+
+
+def analyze_ranks(ranks, *, placement_grants=None):
+    worker_count = len({r.worker for r in ranks.values()})
     base = ranks[0].record
     mode = base['mode']
     require(mode in MODES and (base['plan'] is None) == (mode == 'baseline'), 'invalid_mode')
-    require(mode == 'baseline' or len(roots) == 2, 'unsupported_layout')
+    require(mode == 'baseline' or worker_count == 2, 'unsupported_layout')
     try:
         result = parse_results(evidence(ranks[0].folder / 'stdout.txt', base).decode('utf-8'))
     except (OSError, ValueError):
@@ -274,7 +303,7 @@ def analyze(roots):
     reasons = set()
     logs, inventories, seen = {}, [], set()
     targets, inputs, groups = [], {}, {}
-    for i in range(len(roots)):
+    for i in range(worker_count):
         local = [(folder, rec) for w, folder, rec in ranks.values() if w == i]
         leader, first = next((folder, rec) for folder, rec in local if rec['localRank'] == 0)
         target = first['target']
@@ -287,7 +316,8 @@ def analyze(roots):
             require(all(first['plan'][k] == base['plan'][k] for k in ('cohort', 'placement', 'crossNic')),
                     'mixed_cohort')
         used_gpus = {result['gpus'][rec['rank']] for _, rec in local}
-        gpus, ports, identities = inventory(leader, first, seen, used_gpus)
+        placement = placement_grants[target['instance']] if placement_grants is not None else None
+        gpus, ports, identities = inventory(leader, first, seen, used_gpus, placement)
         inventories.append((gpus, ports))
         used, pids = set(), set()
         host = result['processes'][first['rank']].host
@@ -300,7 +330,7 @@ def analyze(roots):
             if type(record['exitCode']) is not int or record['exitCode'] != 0:
                 reasons.add('failed_process')
             rank = record['rank']
-            log = logs[rank] = read_rank(folder, record, reasons)
+            log = logs[rank] = read_rank(folder, record, reasons, placement)
             process = result['processes'][rank]
             require(process.host == host and process.pid not in pids
                     and log['process'] == f'{host}:{process.pid}'
@@ -334,7 +364,7 @@ def analyze(roots):
     digest = base['xmlSha256']
     report = dict(
         kind='nccl_trial_capture', mode=mode, ranks=len(ranks), nccl=result['nccl'],
-        scope='one_worker' if len(roots) == 1 else 'two_workers',
+        scope='one_worker' if worker_count == 1 else 'two_workers',
         topology='absent' if digest is None else 'reference' if digest == PROFILE['sha256'] else 'other',
         status='diagnostic_only' if reasons else 'observed', reasons=sorted(reasons),
         correct=result['correct'], rows=result['rows'], channels=counts, workers=workers,

@@ -55,9 +55,11 @@ jobs:
         run: |
           python3 test/verify-diagnostics.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-reporting.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-pod-groups.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-leaf-group.py bin/release/v0.0.0-ci/agco-linux-amd64
           sh -n scripts/build-trial-benchmark.sh
           python3 -B test/verify-trial.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-placement.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B -m unittest discover -s test -p 'test_*.py'
 
   chart:

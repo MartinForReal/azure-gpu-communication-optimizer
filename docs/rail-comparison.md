@@ -171,6 +171,9 @@ correctness, actual endpoints and isolated port deltas. Compare each worker's
 same-leaf result against its two other peers. Report failures, time including
 queue and retries, and variation across repeats. A difference in this small
 sample is a reason to investigate, not evidence for a scheduling default.
+Use the [six-pair replay](nccl-trial.md#compare-six-worker-pairs) to check
+the completed block. For multiple Pods on one node, use the separate
+[peer-role check](pod-groups.md) before measuring any traffic.
 
 ## Run an opt-in NIC filter trial
 

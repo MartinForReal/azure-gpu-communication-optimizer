@@ -91,6 +91,9 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   identify two within-group and four cross-group comparisons only for four
   workers with matched controls and two disjoint groups of leaves. No placement
   output may authorize a launch or relax the normal matching-leaf gate.
+  For [several Pods per worker](docs/pod-groups.md), check each role's
+  exclusive GPU-to-port grants and ordered rails against its intended peers.
+  Keep rail alignment separate from first-switch equality and runtime use.
   The optional [rail-ID experiment](docs/rail-comparison.md#compare-rail-identity-without-changing-ports)
   varies NCCL rail identity while holding the HCA set fixed. [Worker output](docs/rail-comparison.md#select-a-worker-by-identity)
   selects one value by workload attempt, machine incarnation and worker Pod
@@ -111,6 +114,11 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   `railTraffic` joins aligned directed endpoints to per-port deltas once per
   rail and direction. Unknown or inconclusive paths have no rail summary.
   It is not a per-rank byte count or evidence of concurrent transmission.
+  The [placement replay](docs/nccl-trial.md#compare-six-worker-pairs) requires
+  all six two-worker captures on the same four machines and retained Pods.
+  Report both peer contrasts per anchor only with complete matching controls,
+  distinct attempts and authorization covering every run. Never substitute
+  this descriptive comparison for a scheduling result.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 
