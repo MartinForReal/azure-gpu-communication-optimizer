@@ -28,6 +28,7 @@ jobs:
         run: |
           unformatted=$(gofmt -l ./*.go)
           if [[ -n "$unformatted" ]]; then echo "$unformatted"; exit 1; fi
+          test -z "$(gofmt -l ./cmd/agco-access)"
           go mod tidy -diff
           go vet ./...
           go test -race -shuffle=on -cover ./...
@@ -56,6 +57,10 @@ jobs:
           python3 test/verify-diagnostics.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-reporting.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-pod-groups.py bin/release/v0.0.0-ci/agco-linux-amd64
+          sh -n scripts/build-worker-access.sh
+          sh -n test/verify-access-probe.sh
+          CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o bin/agco-access ./cmd/agco-access
+          python3 -B test/verify-worker-access.py bin/release/v0.0.0-ci/agco-linux-amd64 bin/agco-access
           python3 -B test/verify-leaf-group.py bin/release/v0.0.0-ci/agco-linux-amd64
           sh -n scripts/build-trial-benchmark.sh
           python3 -B test/verify-trial.py bin/release/v0.0.0-ci/agco-linux-amd64

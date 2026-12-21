@@ -2,12 +2,15 @@
 
 from datetime import datetime, timezone
 import json
+import os
+from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 
 from locality_plan import trial_plan, valid_rails
 from rail_evidence import check_grants, compare_at, current_pods, grants_in_scope, unknown
 from trial_input import read_input
-from trial_profile import valid_id
+from trial_profile import timestamp, valid_id
 
 
 def check_groups(request, leaves, now):
@@ -82,20 +85,61 @@ def check_groups(request, leaves, now):
                 railsPerHost=sum(widths), railsPerPod=widths)
 
 
-def check(request, now):
+def write_access_file(request, deadline, now, path):
+    # Called only after all roles and peers have passed. No rail names,
+    # other Pods, fabric inventory or executable instructions in this file.
+    identity = {key: os.environ.get('AGCO_TRIAL_' + suffix) for key, suffix in (
+        ('workload', 'WORKLOAD'), ('instance', 'INSTANCE'), ('podUID', 'POD_UID'))}
+    for group in request['groups']:
+        for grant in group['grants']:
+            if any(grant[k] != v for k, v in identity.items()):
+                continue
+            report = next(w['pciMap'] for w in request['workers'] if w['instance'] == grant['instance'])
+            devices = report['devices']
+            nics = {devices[p]['localityGroup']: p for p in grant['nicPCI']}
+            pairs = []
+            for gpu in grant['gpuPCI']:
+                nic = nics[devices[gpu]['localityGroup']]
+                port, = devices[nic]['ports']
+                pairs.append(dict(gpuPCI=gpu, gpuUUID='GPU-' + devices[gpu]['uuid'][4:].lower(), nicPCI=nic,
+                                  adapter=port['adapter'], port=port['number'], guid=port['guid']))
+            packet = dict(version=1, issuedMs=int(now.timestamp() * 1000), expiresMs=int(deadline.timestamp() * 1000),
+                          profileSHA256=report['profileSHA256'], pairs=pairs, **identity)
+            # Publish a complete 0600 file, never truncate a prior attempt.
+            with NamedTemporaryFile(dir=path.parent) as staged:
+                staged.write(json.dumps(packet, sort_keys=True, separators=(',', ':')).encode('ascii'))
+                staged.flush()
+                if datetime.now(timezone.utc) >= deadline:
+                    return False
+                os.link(staged.name, path)
+            return True
+    return False
+
+
+def check(request, now, output):
     leaves = compare_at(request, now, allow_rail_only=True)
     if leaves['status'] not in ('match', 'different', 'rail_only'):
         return leaves  # A down link and missing evidence can both be true.
     leaf_status = 'unknown' if leaves['status'] == 'rail_only' else leaves['status']
-    return check_groups(request, leaves, now) | {'leafStatus': leaf_status}
+    result = check_groups(request, leaves, now) | {'leafStatus': leaf_status}
+    if output is not None and result['status'] == 'aligned':
+        # check_grants shortened the deadline for every member of every role.
+        if not write_access_file(request, timestamp(leaves['expiresAt']), now, output):
+            return unknown('worker_not_current')
+    return result
 
 
 if __name__ == '__main__':
     try:
-        if len(sys.argv) != 1:
-            raise ValueError('no options accepted')
+        output = None
+        if len(sys.argv) == 3 and sys.argv[1] == '--access-file' and not sys.argv[2].startswith('-'):
+            output = Path(sys.argv[2])
+        elif len(sys.argv) != 1:
+            raise ValueError('invalid invocation')
         request = read_input(sys.stdin.buffer)
-        result = check(request, datetime.now(timezone.utc))
+        result = check(request, datetime.now(timezone.utc), output)
+    except OSError:
+        result = unknown('access_file_unavailable')
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, RecursionError):
         print('invalid Pod group input', file=sys.stderr)
         sys.exit(2)

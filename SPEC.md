@@ -98,6 +98,13 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   varies NCCL rail identity while holding the HCA set fixed. [Worker output](docs/rail-comparison.md#select-a-worker-by-identity)
   selects one value by workload attempt, machine incarnation and worker Pod
   UID after validating the full group. The operator retains launch authority.
+- [Optional rank check](docs/worker-access.md): after a complete aligned
+  comparison, an operator may export one expiring private assignment for a
+  specific attempt, machine and Pod. No peer data or launch instructions.
+  Copy executables in an opt-in init container and invoke them as the normal
+  worker user after rank assignment. Compare actual CUDA and verbs identities
+  and local access. No NRI callback work, worker-image changes, permission
+  grants or application launches. A local pass does not prove GPUDirect RDMA.
 - [Benchmark kit](docs/nccl-trial.md) for an operator-managed NDv5 allocation:
   compare no XML vs reference XML, HCA pruning, explicit rail identity or
   cross-NIC policy, one change per pair. Cross-NIC is a separate opt-in

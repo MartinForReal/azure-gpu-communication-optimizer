@@ -1,9 +1,11 @@
 # Can two Pods on each node use the right rails?
 
 **Match the devices inside a Pod. Match the rails between its peers. Check
-the actual process before treating either match as usable.** The following
-example uses two independent communication groups on two NDv5 nodes. Each Pod
-gets two exclusive GPU and InfiniBand (IB) NIC pairs.
+the actual process before treating either match as usable.** See the optional
+[worker preflight](worker-access.md) for delivery without rebuilding the
+training image. The following example uses two independent communication
+groups on two NDv5 nodes. Each Pod gets two exclusive GPU and InfiniBand (IB)
+NIC pairs.
 
 ```text
            Node A            Intended peer on Node B

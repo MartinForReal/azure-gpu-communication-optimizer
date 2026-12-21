@@ -144,6 +144,43 @@ link a GPU runtime or load your NCCL configuration. Use only the synthetic
 input generator. Do not feed it guest captures or reuse its mock NVML table in
 a worker. The hardware kit does not depend on this test.
 
+## Worker access
+
+Test [the opt-in checker](docs/worker-access.md) in three steps. Use a fresh
+Linux `bin/agent` build, Go, Python 3.10+ and a non-root account. The first
+step also runs in CI.
+
+```sh
+CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o bin/agco-access ./cmd/agco-access
+python3 -B test/verify-worker-access.py bin/agent bin/agco-access
+```
+
+1. **Assignment and invocation.** The command above exports one Pod's
+   expected pairs from a synthetic split allocation. It checks target, expiry,
+   visibility, rank order, bounded replies and error reporting with a substitute
+   probe. No CUDA or InfiniBand (IB) libraries are required.
+2. **Native probe.** [Build the payload](docs/worker-access.md#1-build-and-stage-the-tools),
+   then run `sh test/verify-access-probe.sh bin/agent bin/access-payload/agco-access --mpi`
+   from this checkout. This links the real probe against the development
+   libraries but runs a test build with simulated CUDA, verbs and sysfs calls.
+   It checks identity and cleanup failures, then exercises the operator,
+   checker and native probe together. `--mpi` adds two real local Open MPI
+   processes with simulated devices. Omit it if Open MPI is not installed.
+3. **Delivery.** Build the staging image as in step 2. With local Docker,
+   kind, kubectl and the [pinned kind and Ubuntu images](test/verify-worker-delivery.py)
+   already cached, run `python3 -B test/verify-worker-delivery.py agco-access-stager:trial`.
+   The test creates and removes a disposable CPU-only cluster with a private
+   kubeconfig. A non-root init staged both files. A different non-root user ran
+   `--version` on a read-only mount. An unmodified control container had no
+   tools. A second Pod ran `--grant` with its actual Pod UID and a synthetic
+   assignment supplied after scheduling. With no driver libraries the expected
+   result was `unknown` / `probe_unavailable`, not success.
+
+These checks did not exercise device allocation, GPU memory registration,
+peer connectivity, NCCL or performance. Repeat in the actual worker image
+with real grants. Verify the application's own rank bindings and [measure
+traffic separately](docs/nccl-trial.md#did-nccl-actually-change-the-path).
+
 ## Scheduler validation
 
 Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.

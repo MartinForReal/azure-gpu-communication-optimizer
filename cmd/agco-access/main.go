@@ -1,0 +1,260 @@
+//go:build linux
+
+// agco-access checks one rank in the worker, not in a node agent or init container.
+// It never sets training options, contacts a peer or launches the workload.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Private input: canonical JSON from check-pod-groups.py --access-file.
+type pair struct {
+	Adapter string `json:"adapter"`
+	GPU     string `json:"gpuPCI"`
+	UUID    string `json:"gpuUUID"`
+	GUID    string `json:"guid"`
+	NIC     string `json:"nicPCI"`
+	Port    int    `json:"port"`
+}
+
+type grant struct {
+	Expires  int64  `json:"expiresMs"`
+	Instance string `json:"instance"`
+	Issued   int64  `json:"issuedMs"`
+	Pairs    []pair `json:"pairs"`
+	PodUID   string `json:"podUID"`
+	Profile  string `json:"profileSHA256"`
+	Version  int    `json:"version"`
+	Workload string `json:"workload"`
+}
+
+var (
+	id      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+	bdf     = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$`)
+	uuid    = regexp.MustCompile(`^GPU-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+	guid    = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	adapter = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,14}$`)
+	profile = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+func (g grant) valid() bool {
+	if g.Version != 1 || len(g.Pairs) == 0 || len(g.Pairs) > 8 || !profile.MatchString(g.Profile) {
+		return false
+	}
+	for _, target := range []string{g.Workload, g.Instance, g.PodUID} {
+		if !id.MatchString(target) {
+			return false
+		}
+		switch strings.ToLower(target) {
+		case "unknown", "null", "none":
+			return false
+		}
+	}
+	seen := make(map[string]bool)
+	for _, p := range g.Pairs {
+		if !bdf.MatchString(p.GPU) || !bdf.MatchString(p.NIC) || !adapter.MatchString(p.Adapter) || p.Port != 1 ||
+			!uuid.MatchString(p.UUID) || p.UUID == "GPU-00000000-0000-0000-0000-000000000000" ||
+			!guid.MatchString(p.GUID) || p.GUID == "0000000000000000" {
+			return false
+		}
+		for _, key := range []string{p.GPU, p.NIC, p.UUID, p.GUID, p.Adapter} {
+			if seen[key] {
+				return false
+			}
+			seen[key] = true
+		}
+	}
+	return true
+}
+
+func readRegular(path string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > limit {
+		return nil, errors.New("expected a small regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, errors.New("oversized file")
+	}
+	return data, err
+}
+
+func topologyFile(digest string) string {
+	path, explicit := os.LookupEnv("NCCL_TOPO_FILE")
+	if !explicit {
+		path = "/var/run/nvidia-topologyd/virtualTopology.xml"
+	}
+	data, err := readRegular(path, 1<<20)
+	if errors.Is(err, os.ErrNotExist) && !explicit {
+		return "absent"
+	}
+	if err != nil {
+		return "unreadable"
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(data)) != digest {
+		return "different"
+	}
+	return "matches_grant"
+}
+
+// The only child protocol is a fixed success record and static error codes.
+// Never relay provider diagnostics, identifiers or a driver environment dump.
+type failure struct{ status, reason string }
+
+var probeErrors = map[int]failure{
+	10: {"unknown", "invalid_probe_request"},
+	11: {"unknown", "cuda_unavailable"},
+	12: {"mismatch", "gpu_count"},
+	13: {"mismatch", "gpu_identity"},
+	14: {"unknown", "cuda_access_failed"},
+	15: {"unknown", "verbs_unavailable"},
+	16: {"unknown", "adapter_not_visible"},
+	17: {"denied", "verbs_permission"},
+	18: {"unknown", "verbs_query_failed"},
+	19: {"ineligible", "not_active_ib"},
+	20: {"mismatch", "port_identity"},
+	21: {"unknown", "nic_pci_unverified"},
+	22: {"unknown", "cleanup_failed"},
+}
+
+const success = "agco-access-v1 ok\n"
+
+// Do not embed bytes.Buffer: its promoted ReadFrom would bypass Write's cap.
+type reply struct{ data bytes.Buffer }
+
+func (r *reply) Write(b []byte) (int, error) {
+	if len(b) > len(success)-r.data.Len() {
+		return 0, io.ErrShortWrite
+	}
+	return r.data.Write(b)
+}
+
+func probe(g grant, ordinal int) failure {
+	unavailable := failure{"unknown", "probe_unavailable"}
+	self, err := os.Executable()
+	if err != nil {
+		return unavailable
+	}
+	p := g.Pairs[ordinal]
+	line := fmt.Sprintf("%d %d %s %s %s %s %d %s\n", len(g.Pairs), ordinal, p.GPU, p.UUID, p.NIC, p.Adapter, p.Port, p.GUID)
+	deadline := time.Now().Add(20 * time.Second)
+	if end := time.UnixMilli(g.Expires); end.Before(deadline) {
+		deadline = end
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(self), "agco-access-probe"))
+	cmd.Stdin = strings.NewReader(line)
+	var output reply
+	cmd.Stdout = &output
+	cmd.WaitDelay = time.Second
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		return failure{"unknown", "probe_timeout"}
+	}
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			if reason, ok := probeErrors[exit.ExitCode()]; ok {
+				return reason
+			}
+		}
+		return unavailable
+	}
+	if output.data.String() != success {
+		return unavailable
+	}
+	return failure{}
+}
+
+func fail(reason string) int {
+	fmt.Printf("{\"status\":\"unknown\",\"reason\":%q}\n", reason)
+	return 1
+}
+
+// One shared CUDA view per Pod. A launcher-local rank predicts which ordinal
+// the application should bind; the application's actual choice still needs logs.
+func localRank(size int) int {
+	if _, overridden := os.LookupEnv("NCCL_TESTS_DEVICE"); overridden {
+		return -1
+	}
+	ordinal := -1
+	for _, keys := range [][2]string{{"OMPI_COMM_WORLD_LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_SIZE"}, {"LOCAL_RANK", "LOCAL_WORLD_SIZE"}} {
+		rank, haveRank := os.LookupEnv(keys[0])
+		count, haveSize := os.LookupEnv(keys[1])
+		if !haveRank && !haveSize {
+			continue
+		}
+		i, err := strconv.Atoi(rank)
+		if err != nil || i < 0 || i >= size || rank != strconv.Itoa(i) || count != strconv.Itoa(size) || (ordinal >= 0 && i != ordinal) {
+			return -1
+		}
+		ordinal = i
+	}
+	return ordinal
+}
+
+func run(args []string) int {
+	if len(args) == 1 && args[0] == "--version" {
+		fmt.Println("agco-access v1")
+		return 0
+	}
+	if len(args) != 2 || args[0] != "--grant" {
+		fmt.Fprintln(os.Stderr, "usage: agco-access --grant FILE | --version")
+		return 2
+	}
+	var g grant
+	data, err := readRegular(args[1], 16<<10)
+	if err != nil || json.Unmarshal(data, &g) != nil || !g.valid() {
+		return fail("invalid_grant")
+	}
+	// Re-encoding rejects duplicates, alternate spellings and surplus fields.
+	canonical, err := json.Marshal(g)
+	if err != nil || !bytes.Equal(data, canonical) {
+		return fail("invalid_grant")
+	}
+	if g.Workload != os.Getenv("AGCO_TRIAL_WORKLOAD") || g.Instance != os.Getenv("AGCO_TRIAL_INSTANCE") || g.PodUID != os.Getenv("AGCO_TRIAL_POD_UID") {
+		return fail("wrong_target")
+	}
+	now := time.Now().UnixMilli()
+	if g.Issued > now || g.Expires <= now || g.Issued < now-180000 || g.Expires-g.Issued > 180000 {
+		return fail("invalid_window")
+	}
+	ordinal := localRank(len(g.Pairs))
+	if ordinal < 0 {
+		return fail("invalid_rank")
+	}
+	outcome := probe(g, ordinal)
+	file := topologyFile(g.Profile)
+	if time.Now().UnixMilli() >= g.Expires {
+		return fail("invalid_window")
+	}
+	if outcome.status != "" {
+		fmt.Printf("{\"status\":%q,\"reason\":%q}\n", outcome.status, outcome.reason)
+		return 1
+	}
+	fmt.Printf("{\"status\":\"accessible\",\"scope\":\"local_devices\",\"localRank\":%d,\"topologyFile\":%q}\n", ordinal, file)
+	return 0
+}
+
+func main() { os.Exit(run(os.Args[1:])) }

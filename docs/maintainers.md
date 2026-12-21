@@ -6,7 +6,7 @@ Use a clean Linux checkout, Go (CI pins 1.27.4), PowerShell 7.3+, Helm (CI
 pins 4.3.2), Python 3.10+, Docker and actionlint.
 
 ```sh
-gofmt -l ./*.go  # expect no output
+gofmt -l ./*.go ./cmd/agco-access  # expect no output
 go mod tidy -diff
 go vet ./...
 go test -race -shuffle=on -cover ./...
@@ -43,6 +43,8 @@ Run `python3 -B test/verify-placement.py bin/agent` for the six archived
 captures. Preserve the live expiry and fixed-pair gates. For [split nodes](pod-groups.md),
 run `python3 -B test/verify-pod-groups.py bin/agent`. Swap valid grants between
 roles without changing a single GPU-to-NIC pair; the checker must flag it.
+When changing what runs inside the worker, exercise the [three delivery checks](../VALIDATION.md#worker-access).
+Keep the version-only smoke test distinct from a real rank invocation.
 For device constraints, run the [gate-off and gate-on scheduler cases](../VALIDATION.md#scheduler-validation);
 test each request alone so the other selector cannot mask a missing guard.
 
