@@ -26,6 +26,13 @@ def _valid_grant_pcis(values, kind, devices):
             and all(pci in devices and devices[pci]['kind'] == kind for pci in values))
 
 
+def valid_grant(grant, devices):
+    return (isinstance(grant, dict) and grant.get('hcaFilterUnset') is True
+            and grant.get('hostNamesVerified') is True
+            and _valid_grant_pcis(grant.get('gpuPCI'), 'gpu', devices)
+            and _valid_grant_pcis(grant.get('nicPCI'), 'ib', devices))
+
+
 def _inventory_groups(devices):
     if not isinstance(devices, dict) or not devices:
         return None
@@ -88,10 +95,7 @@ def trial_plan(workers, rails, *, tag_rails=False, require_reduction=False):
         if groups is None:
             return _withheld('invalid_inventory')
         grant = worker.get('grant')
-        if (not isinstance(grant, dict) or grant.get('hcaFilterUnset') is not True
-                or grant.get('hostNamesVerified') is not True
-                or not _valid_grant_pcis(grant.get('gpuPCI'), 'gpu', devices)
-                or not _valid_grant_pcis(grant.get('nicPCI'), 'ib', devices)):
+        if not valid_grant(grant, devices):
             return _withheld('invalid_grant')
         if tag_rails:
             mode = attested_nccl_settings(grant)

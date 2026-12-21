@@ -1,6 +1,6 @@
 """Compare both directions of the fixed-port GPU-to-NIC crossover offline."""
 
-from pairing_trial import pairing_plans
+from pairing_trial import fixed_port_plans
 from placement_block import analyze_once, captures, cohort_grants
 from rail_evidence import fingerprint, placement_id
 from trial_profile import MODES, require, timestamp
@@ -52,11 +52,11 @@ def fixed_port_runs(root, experiment, count):
     reference = None
     for request, ranks, start, end in captures(root, count):
         mode = ranks[0].record['mode']
-        require(MODES[mode].experiment == experiment and len(ranks) == (4 if MODES[mode].pxn else 2),
+        require(MODES[mode].experiment == experiment and len(ranks) == 2 * MODES[mode].fixed_ranks,
                 'wrong_pairing_layout')
         # Reconstruct exactly what could have been issued then, using both
         # independently supplied host snapshots. No live clock override.
-        plans = pairing_plans(request, mode, start)
+        plans = fixed_port_plans(request, mode, start)
         layout = (placement_id(request), cohort_grants(request), request['pairing']['focusPodUID'])
         setup = {}
         for rank, rec in ranks.items():

@@ -40,10 +40,17 @@ never qualifies for the direct `railTraffic` summary.
 
 ## 2. Compare disabled and default behavior
 
-Use the [fixed-port prerequisites](pairing-trial.md#1-prepare-two-workers)
-on two isolated, approved NDv5 workers. Keep two exclusive GPU and NIC pairs
-per worker. One port is eligible in NCCL. Keep the other granted but idle.
-This controlled test is not for a Pod with just one assigned NIC.
+Use the [fixed-port tools](pairing-trial.md#1-prepare-two-workers) on two
+isolated, approved NDv5 workers. Use two exclusive GPU ranks per worker and
+**one eligible port**. Unlike the GPU crossover, both GPUs stay fixed. Verify
+peer access independently instead of assuming it from CPU or NUMA labels.
+
+- **One assigned NIC per worker:** declare one required rail. The granted
+  port must be paired to exactly one of the two GPUs on each worker. Both
+  ranks must be able to open it. Do not request or invent a spare NIC.
+- **Two assigned NICs per worker:** verify both complete pairs and both rails.
+  Select one of those rails for both runs. Leave the other granted but idle.
+  Never narrow an existing two-rail request to hide an incomplete grant.
 
 Follow the [operator and launcher procedure](pairing-trial.md#2-run-the-four-combinations)
 with these changes:
@@ -62,7 +69,8 @@ with these changes:
    processes. Replace `pairing-$arm` with `pxn-$arm` in both `check` and `run`.
    Keep the same exact port, GPU visibility and rank order throughout.
 
-For the full input shape run `python3 -B test/verify-pxn.py bin/agent --example`.
+For the one-port input run `python3 -B test/verify-pxn.py bin/agent --example --single-port`.
+Omit `--single-port` for the two-grant example.
 The example is synthetic; never use it for real grants. The changes to the
 [full commands](pairing-trial.md#2-run-the-four-combinations) are:
 
@@ -74,7 +82,7 @@ Launcher  mpirun -np 4 --map-by ppr:2:node ... check pxn-control ...
 Repeat    use candidate instead of control, with fresh inputs
 ```
 
-Each rank checks its own GPU ordinal and matching assigned NIC. Wait for
+Each rank checks its own GPU ordinal and the **same selected NIC**. Wait for
 all four checks before launching. Only the control benchmark child gets
 `NCCL_PXN_DISABLE=1`. The candidate leaves it unset. `NCCL_P2P_PXN_LEVEL`
 alone is not the [same control](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-pxn-disable).
@@ -97,7 +105,8 @@ the worker's real `libnvidia-ml.so.1`. No reader is needed by default.
   aggregate fields](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlFieldValueEnums.html)
   138/139 with scope `UINT_MAX` and checks [each field result](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlFieldValueQueries.html).
   Missing, stale, decreasing or partial values withhold the instrumented
-  comparison. A valid zero stays zero. Start a fresh uninstrumented block
+  comparison, including a decrease **between** attempts. A valid zero stays
+  zero. Start a fresh uninstrumented block
   if unsupported. Discard suspected resets even if the new value is higher.
 - `nvlinkActivity` reports separate TX and RX payload deltas in **KiB**
   for each GPU. Intervals are in microseconds. They include startup and
@@ -115,7 +124,8 @@ python3 -B scripts/nccl-trial.py pxn /private/pxn-block
 
 Exit 0 describes a matched setup change: in each direction, a send proxy
 with GDR setup replaced a nonlocal, non-GDR send on the same connector.
-Both arms need matching receive setup, local P2P evidence, correct results
+Both arms need matching receive setup (including GDR mapping and flush
+mode), local P2P evidence, correct results
 and isolated IB counters. Each arm alone can be diagnostic-only. Use `pxn`,
 not `pair`, to compare them.
 

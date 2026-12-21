@@ -41,11 +41,11 @@ def arm_filter(advice, arm):
 
 
 def fixed_port_output(request, mode, shared):
-    from pairing_trial import pairing_launch_id, pairing_plans
-    plans = pairing_plans(request, mode, datetime.now(timezone.utc))
-    overrides = {'NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_TESTS_DEVICE'} | GDR_OVERRIDES
+    from pairing_trial import fixed_port_plans, pairing_launch_id
+    plans = fixed_port_plans(request, mode, datetime.now(timezone.utc))
+    overrides = {'NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_TESTS_DEVICE'}
     if MODES[mode].pxn:
-        overrides |= PXN_OVERRIDES
+        overrides |= PXN_OVERRIDES | GDR_OVERRIDES
     if not overrides.isdisjoint(os.environ):
         raise Withheld('transport_override')
     now = datetime.now(timezone.utc)
@@ -116,7 +116,7 @@ if __name__ == '__main__':
     trial.add_argument('--fixed-port-pairing', action='store_true',
                        help='hold both IB ports fixed and change one GPU; use --worker-plan or --launch-id')
     trial.add_argument('--test-pxn', action='store_true',
-                       help='compare PXN disabled with the default on two ranked GPUs per worker')
+                       help='plan the two-rank PXN test; requires --worker-plan ARM or --launch-id ARM')
     parser.add_argument('--require-reduction', action='store_true',
                         help='with --suggest-hcas, withhold unchanged active grant sets')
     output = parser.add_mutually_exclusive_group()
@@ -130,6 +130,8 @@ if __name__ == '__main__':
     if args.fixed_port_pairing or args.test_pxn:
         selection = args.worker_plan or args.launch_id
         if not selection or len(selection) != 1 or args.require_reduction:
+            if args.test_pxn:
+                parser.exit(2, '--test-pxn requires --launch-id ARM or --worker-plan ARM (control or candidate)\n')
             parser.error('pairing requires a single worker plan or launch ID')
         try:
             mode = ('pxn-' if args.test_pxn else 'pairing-') + selection[0]

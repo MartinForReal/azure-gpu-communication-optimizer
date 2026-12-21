@@ -25,6 +25,17 @@ static const struct worker_pair {
 static const struct worker_pair *pair;
 static unsigned char worker;
 
+static const struct worker_pair *selected_hca(void)
+{
+    // Both PXN processes see the selected port, independent of CUDA ordinal.
+    const char *nic = getenv("PXN_HCA");
+    if (!pair || !nic)
+        return pair;
+    if (strcmp(nic, "7") && strcmp(nic, "6"))
+        _Exit(99);
+    return &worker_pairs[nic[0] == '7' ? 0 : 1];
+}
+
 // A handle distinct from the ordinal; a byte of simulated device memory.
 static const CUdevice gpu = 43;
 static unsigned char memory;
@@ -193,7 +204,7 @@ struct ibv_device **ibv_get_device_list(int *count)
 const char *ibv_get_device_name(struct ibv_device *dev)
 {
     if (pair && dev == &hca)
-        return pair->hca;
+        return selected_hca()->hca;
     return dev == &hca || scenario("duplicate") ? "mlx5_7" : "mlx5_70";
 }
 
@@ -217,8 +228,8 @@ char *__wrap_realpath(const char *path, char *resolved)
         return strdup("/sys/devices/pci0002:00/0002:00:01.0/0002:bc:00.0");
     if (pair) {
         char expected[64];
-        snprintf(expected, sizeof(expected), "/sys/class/infiniband/%s/device", pair->hca);
-        return !resolved && !strcmp(path, expected) ? strdup(pair->endpoint) : NULL;
+        snprintf(expected, sizeof(expected), "/sys/class/infiniband/%s/device", selected_hca()->hca);
+        return !resolved && !strcmp(path, expected) ? strdup(selected_hca()->endpoint) : NULL;
     }
     if (resolved || strcmp(path, "/sys/class/infiniband/mlx5_7/device")) {
         errno = ENOENT;
@@ -285,7 +296,7 @@ int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union ibv_gi
     *gid = (union ibv_gid){.raw = {0xfe, 0x80, 0, 0, 0, 0, 0, 0,
                                    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
     if (pair)
-        *gid = (union ibv_gid){.raw = {0xfe, 0x80, [15] = pair->guid_tail + 100 * (worker - 1)}};
+        *gid = (union ibv_gid){.raw = {0xfe, 0x80, [15] = selected_hca()->guid_tail + 100 * (worker - 1)}};
     if (scenario("prefix"))
         gid->raw[7] = 1;
     if (scenario("guid"))

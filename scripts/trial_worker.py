@@ -135,13 +135,17 @@ def evidence_bytes(path):
 
 
 def confirm_pairing(probe, plan, local_rank):
-    # One rank probes both ordinals in the pairing test. With two active
-    # ranks for PXN, each opens only its own GPU and the matching IB port.
+    # One rank checks both local pairs in the crossover. Each PXN rank
+    # must be able to open the same selected port, even the nonpaired rank.
     require(probe.name == 'agco-access-probe' and probe.is_file() and os.access(probe, os.X_OK),
             'invalid_access_probe')
-    for ordinal, (gpu, nic) in enumerate(ordered_pairs(plan)):
-        if MODES[plan['mode']].pxn and ordinal != local_rank:
-            continue
+    if MODES[plan['mode']].pxn:
+        selected = plan['pairing']
+        active, = (pci for pci, nic in plan['nics'].items() if nic['rail'] == selected['railIndex'])
+        probes = [(local_rank, (selected['gpuOrder'][local_rank], active))]
+    else:
+        probes = enumerate(ordered_pairs(plan))
+    for ordinal, (gpu, nic) in probes:
         port = plan['nics'][nic]
         uuid = 'GPU-' + plan['gpus'][gpu][4:].lower()
         adapter = port['port'].removesuffix(':1')

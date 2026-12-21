@@ -2,7 +2,7 @@
 
 import re
 
-from locality_plan import attested_nccl_settings, trial_plan
+from locality_plan import attested_nccl_settings, trial_plan, valid_grant
 from nccl_channels import NCCL_VERSION
 from rail_evidence import (check_grants, compare_at, current_pods, fingerprint, grants_in_scope,
                            local_grant, placement_id)
@@ -24,20 +24,35 @@ def check_launch_id(plan, value):
             'wrong_pairing_launch')
 
 
-def pairing_plans(request, mode, now):
+def shared_port_eligibility(workers, rail):
+    # A relay has one NIC-local GPU, not two direct paths. Check every
+    # endpoint without deriving a smaller request or a generic HCA filter.
+    for worker in workers:
+        grant, devices = worker['grant'], worker['pciMap']['devices']
+        require(valid_grant(grant, devices) and len(grant['gpuPCI']) == 2 and len(grant['nicPCI']) == 1,
+                'unverified_pairing_grant')
+        nic = devices[grant['nicPCI'][0]]
+        require(nic['ports'][0]['rail'] == rail and
+                sum(devices[p]['localityGroup'] == nic['localityGroup'] for p in grant['gpuPCI']) == 1,
+                'no_paired_relay')
+    return {'status': 'candidate'}
+
+
+def fixed_port_plans(request, mode, now):
     """Check both workers together, even for a file sent to just one of them."""
     spec, rails, workers = request['pairing'], request['requiredRails'], request['workers']
     policy = MODES[mode]
-    require(policy.fixed_port and len(workers) == len(rails) == 2
+    require(policy.fixed_port and len(workers) == 2 and (len(rails) == 2 or policy.pxn and len(rails) == 1)
             and set(spec) == {'focusPodUID', 'rail'} and spec['rail'] in rails, 'invalid_pairing_design')
     result = compare_at(request, now)
     if result['status'] != 'match':
         raise Withheld(result.get('reason', 'different_required_leaves'), status=result['status'])
     grants = [w['grant'] for w in workers]
-    approved = check_grants(request, result, trial_plan(workers, rails), now)
+    eligibility = shared_port_eligibility(workers, rails[0]) if len(rails) == 1 else trial_plan(workers, rails)
+    approved = check_grants(request, result, eligibility, now)
     require(approved['status'] == 'candidate' and grants_in_scope(request, grants) and current_pods(workers)
             and spec['focusPodUID'] in {g['podUID'] for g in grants}, 'unverified_pairing_grant')
-    require(all(len(g['gpuPCI']) == len(g['nicPCI']) == 2 and g['nccl'].get('crossNicUnset') is True
+    require(all(len(g['gpuPCI']) == 2 and len(g['nicPCI']) == len(rails) and g['nccl'].get('crossNicUnset') is True
                 and attested_nccl_settings(g) == (NCCL_VERSION, 2) for g in grants), 'unmatched_pairing_controls')
     if policy.pxn:
         require(all(g.get('cudaPeerAccessVerified') is True and g['nccl'].get('pxnUnset') is True
@@ -57,6 +72,6 @@ def pairing_plans(request, mode, now):
         port, = (n['port'] for n in local['nics'].values() if n['rail'] == rail)
         pairing = dict(focus=spec['focusPodUID'] == grant['podUID'], railIndex=rail, gpuOrder=grant['gpuPCI'])
         plan = dict(common, **local, hcaFilter='=' + port, pairing=pairing)
-        check_plan(plan, mode, plan['target'], 2 if policy.pxn else 1, worker['pciMap'], now)
+        check_plan(plan, mode, plan['target'], policy.fixed_ranks, worker['pciMap'], now)
         plans[worker['instance']] = plan
     return plans

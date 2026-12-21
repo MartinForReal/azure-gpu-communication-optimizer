@@ -139,6 +139,8 @@ nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t device, int count, nvmlFieldV
     if (scenario("query-unreadable"))
         return NVML_ERROR_GPU_IS_LOST;
     bool after = scenario("trial") && completed();
+    const char *run = getenv("NVLINK_FIXTURE_RUN");
+    bool second = scenario("trial") && run && !strcmp(run, "2");
     struct timeval now;
     if (gettimeofday(&now, NULL))
         _Exit(99);
@@ -148,6 +150,8 @@ nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t device, int count, nvmlFieldV
         values[i].nvmlReturn = NVML_SUCCESS;
         values[i].valueType = NVML_VALUE_TYPE_UNSIGNED_LONG_LONG;
         values[i].value.ullVal = i ? (after ? 140 : 100) : (after ? 230 : 200);
+        if (second)
+            values[i].value.ullVal += 100;
         if (scenario("zeros") || scenario("missing-field"))
             values[i].value.ullVal = 0;
     }

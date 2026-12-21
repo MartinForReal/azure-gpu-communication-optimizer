@@ -39,6 +39,11 @@ def check_relay(root, env, agent):
         local = json.loads(call(TRIAL + ['inspect', a, b], env).stdout)['workers'][0]['localTransport']
         if local.get('reason') != 'contradictory_local_setup' or local['p2p'] is not None:
             raise RuntimeError('a remote rank with a coincident NVML index qualified as local')
+    with edited({send: send.read_text() + p2p.replace('/CUMEM/read', '')}):
+        partial = json.loads(call(TRIAL + ['inspect', a, b], env).stdout)
+        if (partial['workers'][0]['localTransport'].get('reason') != 'malformed_local_setup'
+                or partial['channels']['ib'] != 8 or not partial['railTraffic']):
+            raise RuntimeError('a broken local setup erased independent network evidence')
     print('PASS: local setup identifies P2P and shared memory, not NVLink activity')
     outgoing = 'worker-000:1000:123 [0] NCCL INFO Channel 03/0 : 0[7] -> 3[7] [send] via NET/IB/0(1)/GDRDMA\n'
     incoming = 'worker-001:1003:123 [1] NCCL INFO Channel 03/0 : 0[7] -> 3[7] [receive] via NET/IB/1/GDRDMA/flush=None\n'
@@ -73,7 +78,9 @@ def check_relay(root, env, agent):
     diagnostic({proxy: swapped}, 'proxy_port_mismatch')
     diagnostic({send: changes[send].replace('/0(1)', '/0(2)')}, 'proxy_rank_mismatch')
     diagnostic({send: changes[send].replace('/0(1)', '/1(1)')}, 'proxy_not_paired')
-    diagnostic({receive: receive.read_text()}, 'unpaired_channel')
+    partial = diagnostic({receive: receive.read_text()}, 'unpaired_channel')
+    if partial['channels']['proxy'] != 1 or any(p.get('relaySend') for p in partial['workers'][0]['ports']):
+        raise RuntimeError('sender-only observation credited as a resolved proxy port')
     conflicting = diagnostic({receive: changes[receive].replace('Channel 03/0', 'Channel 03/1')}, 'unpaired_channel')
     if conflicting['channels']['proxy'] != 1:
         raise RuntimeError('lost the observed proxy setup when the opposite endpoint was missing')
@@ -98,6 +105,52 @@ def example(agent, env):
     return request
 
 
+def one_port(request):
+    # Both ranks are in one Pod. The approved device list on each worker
+    # really contains just one NIC. Never reduce a two-rail request to fit it.
+    single = deepcopy(request)
+    single['requiredRails'] = ['r0']
+    for i, worker in enumerate(single['workers']):
+        for field in ('nicPCI', 'nicGUIDs'):
+            worker['grant'][field].pop(i)
+    return single
+
+
+def check_single(request, env):
+    single = one_port(request)
+    job = env | trial['target'](single['workers'][0])
+    cmd = PLAN + ['--worker-plan', 'candidate']
+    plan = json.loads(call(cmd, job, data=single).stdout)
+    if list(plan['nics']) != ['0108:00:00.0'] or len(plan['gpus']) != 2 or plan['hcaFilter'] != '=mlx5_ib7:1':
+        raise RuntimeError('a second NIC was invented or one GPU lost')
+    # GPU roles do not change between PXN arms. A different virtual CPU
+    # region is not itself a reason to reject independently verified peers.
+    cross = deepcopy(single)
+    focus = cross['workers'][0]
+    alternate = '0008:00:00.0'
+    focus['grant']['gpuPCI'][1] = alternate
+    focus['grant']['gpuUUIDs'][1] = focus['pciMap']['devices'][alternate]['uuid']
+    call(cmd, job, data=cross)
+    focus['grant']['cudaPeerAccessVerified'] = False
+    call(cmd, job, 1, cross)
+    # The ordinary direct-path planner still cannot use one NIC for two GPUs.
+    for flag in ('--suggest-hcas', '--fixed-port-pairing'):
+        if call(trial['PLANNER'] + [flag, '--worker-plan', 'candidate'], job, 1, single).stdout:
+            raise RuntimeError('single-rail relay relaxed the direct-pair gate')
+    for bad in (single | {'requiredRails': ['r0', 'r1']}, single | {'workers': [single['workers'][0], request['workers'][1]]}):
+        call(cmd, job, 1, bad)
+    changed = deepcopy(single)
+    bad = changed['workers'][1]
+    bad['grant']['gpuPCI'] = ['000c:00:00.0', '0009:00:00.0']
+    bad['grant']['gpuUUIDs'] = [bad['pciMap']['devices'][p]['uuid'] for p in bad['grant']['gpuPCI']]
+    call(cmd, job, 1, changed)  # The assigned NIC has no paired GPU rank.
+    for field in ('hcaFilterUnset', 'hostNamesVerified', 'authorized', 'reachable', 'capacityVerified'):
+        invalid = deepcopy(single)
+        invalid['workers'][1]['grant'][field] = False
+        call(cmd, job, 1, invalid)
+    print('PASS: one actual grant on each worker, no invented spare or relaxed direct pairing')
+
+
 def check_plans(request, env):
     worker = request['workers'][0]
     job = env | trial['target'](worker)
@@ -118,6 +171,12 @@ def check_plans(request, env):
         if call(selector + ['candidate'], job | {key: ''}, 1, request).stdout:
             raise RuntimeError('overrode an existing policy')
     call(PLAN + ['--worker-filter', 'control'], job, 2, request)
+    for flag in ('--launch-id', '--worker-plan'):
+        if flag not in call(PLAN, job, 2, request).stderr:
+            raise RuntimeError('missing PXN operator instructions')
+    # The existing pairing command validates GDR settings inside workers,
+    # not on the operator machine. Do not widen its CLI override gate.
+    call(pairing['LAUNCH'] + ['control'], env | {'NCCL_NET_GDR_LEVEL': 'SYS'}, data=request)
     if normal.get('nvlinkCounters') is not False:
         raise RuntimeError('NVLink counter reads must be off unless both workers opt in')
     counters = deepcopy(request)
@@ -161,7 +220,13 @@ def capture(root, request, env, arm, fixture, nvlink=None):
         adapter = f'mlx5_ib{port}:1'
         plan = tools / 'plan.json'
         plan.write_text(call(PLAN + ['--worker-plan', arm], env | trial['target'](worker), data=cohort).stdout)
-        agent = pairing['fixture_agent'](tools, worker)
+        guest = deepcopy(worker)
+        if len(request['requiredRails']) == 1:
+            view = guest['pciMap']
+            view['profileMatched'] = False
+            view['devices'] = {key: dev for key, dev in view['devices'].items()
+                               if key in worker['grant']['gpuPCI'] + worker['grant']['nicPCI']}
+        agent = pairing['fixture_agent'](tools, guest)
         probe = tools / 'agco-access-probe'
         if fixture:
             shutil.copy2(fixture, probe)
@@ -172,7 +237,8 @@ def capture(root, request, env, arm, fixture, nvlink=None):
             shutil.copy2(nvlink, reader)
         for rank in (entry, sender):
             job = env | trial['rank_env'](worker, rank) | dict(CUDA_VISIBLE_DEVICES='7,6', FIXTURE_WORLD=str(folder),
-                                                              WORKER_FIXTURE=str(host + 1), FIXTURE_PORT=str(port))
+                                                              WORKER_FIXTURE=str(host + 1), FIXTURE_PORT=str(port),
+                                                              PXN_HCA=str(port))
             messages = ['Loading topology file ' + job['NCCL_TOPO_FILE']]
             if control:
                 messages.append('NCCL_PXN_DISABLE set by environment to 1.')
@@ -190,7 +256,7 @@ def capture(root, request, env, arm, fixture, nvlink=None):
                        '--access-probe', probe, '--output', output]
             if nvlink:
                 call(TRIAL + ['check', *options], job, 1)
-                job.update(NVLINK_FIXTURE='trial', NVLINK_FIXTURE_DIR=str(tools))
+                job.update(NVLINK_FIXTURE='trial', NVLINK_FIXTURE_DIR=str(tools), NVLINK_FIXTURE_RUN=str(number))
                 options.extend(['--nvlink-reader', reader])
                 if host == 0 and rank == entry:
                     failure = call(TRIAL + ['check', *options], job | {'NVLINK_FIXTURE': 'unknown-uuid'}, 1)
@@ -205,6 +271,14 @@ def capture(root, request, env, arm, fixture, nvlink=None):
                 for key in ('NCCL_PXN_DISABLE', 'NCCL_P2P_PXN_LEVEL', 'NCCL_NET_GDR_LEVEL', 'NCCL_P2P_DISABLE'):
                     call(TRIAL + ['check', *options], job | {key: '1'}, 1)
                 call(TRIAL + ['check', *options], job | {'OMPI_COMM_WORLD_LOCAL_SIZE': '1'}, 1)
+                conf = tools / 'test.conf'
+                conf.write_text('# no overrides\n')
+                configured = job | {'NCCL_CONF_FILE': str(conf)}
+                call(TRIAL + ['check', *options], configured)
+                conf.write_text('NCCL_PXN_DISABLE=0\n')
+                failure = call(TRIAL + ['check', *options], configured, 1)
+                if failure.stderr != 'benchmark withheld: config_override\n':
+                    raise RuntimeError('worker config file should have prevented this launch')
             jobs.append((TRIAL + ['run', *options], job))
     trial['concurrent'](jobs)
     for rank in range(4):
@@ -277,6 +351,15 @@ def check_counters(block, env):
     other_rank = path.parent.parent / 'rank-0/nvlink.json'
     with edited({path: other_rank.read_text()}):
         replay(block, env, 'invalid_nvlink_interval')
+    # Two increasing intervals do not establish continuity across a block.
+    for counter, value in [('txKiB', 229), ('rxKiB', 139)]:
+        reset = deepcopy(original)
+        reset['before'][counter] = value
+        with edited({path: reset}):
+            replay(block, env, 'nvlink_discontinuity')
+    boundary = original | {'before': original['before'] | {'txKiB': 230, 'rxKiB': 140}}
+    with edited({path: boundary}):
+        replay(block, env)
     with edited({path: original | {'after': after | {'rxKiB': original['before']['rxKiB']}}}):
         gpu = replay(block, env)['nvlinkActivity']['default'][1]
         if gpu['rxKiB'] != 0 or gpu['txKiB'] != 30:
@@ -311,6 +394,9 @@ def check_controls(block, env):
         replay(block, env, 'inconclusive_pxn')
     with edited({receiving: recv.replace('/GDRDMA/flush=None', '')}):
         replay(block, env, 'inconclusive_pxn')
+    for suffix in ('/GDRDMA/flush=Always', '/GDRDMA(PCI)/flush=None'):
+        with edited({receiving: recv.replace('/GDRDMA/flush=None', suffix)}):
+            replay(block, env, 'changed_receive_setup')
     with edited({proxy: via.replace('[0]mlx5_ib7', '[1]mlx5_ib7').replace('via NET/IB/0', 'via NET/IB/1')}):
         replay(block, env, 'inconclusive_pxn')
     # A connector number change at both ends is internally coherent, but
@@ -341,6 +427,22 @@ def check_controls(block, env):
         snapshot['devices'][pci + ':00:00.0']['ports'][0]['txBytes'] = tx
         with edited({after: snapshot}):
             replay(block, env, 'inconclusive_pxn')
+    # A visible, never-granted adapter can be down for the entire test. It
+    # still needs two matching samples and must have no unexplained traffic.
+    unused = {}
+    for path in block.glob('run-*/*/rank-*/[ab]*.json'):
+        unused[path] = json.loads(path.read_text())
+        unused[path]['devices']['0101:00:00.0']['ports'][0]['state'] = '1: DOWN'
+    with edited(unused):
+        replay(block, env)
+        changed = deepcopy(unused[after])
+        port = changed['devices']['0101:00:00.0']['ports'][0]
+        port['txBytes'] += 4
+        with edited({after: changed}):
+            replay(block, env, 'inconclusive_pxn')
+        port['state'] = '4: ACTIVE'
+        with edited({after: changed}):
+            replay(block, env, 'inconclusive_pxn')
     cohort = block / 'run-2/cohort.json'
     stale = json.loads(cohort.read_text())
     stale['workers'][0]['grant']['observedAt'] = json.loads(
@@ -359,19 +461,24 @@ if __name__ == '__main__':
     parser.add_argument('--driver-fixture', type=Path, help='test build from verify-access-probe.sh only')
     parser.add_argument('--nvlink-fixture', type=Path, help='test build from verify-nvlink-reader.sh only')
     parser.add_argument('--example', action='store_true', help='print a synthetic PXN input only')
+    parser.add_argument('--single-port', action='store_true', help='request only the one assigned port per worker')
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
         env = {'HOME': tmp, 'PATH': os.environ['PATH']}
         agent = args.agent.resolve(strict=True)
         request = example(agent, env)
         if args.example:
-            print(json.dumps(request))
+            print(json.dumps(one_port(request) if args.single_port else request))
         else:
             check_relay(Path(tmp), env, agent)
             check_plans(request, env)
+            check_single(request, env)
+            if args.single_port:
+                request = one_port(request)
             for arm in ('control', 'candidate'):
                 capture(Path(tmp), request, env, arm, args.driver_fixture, args.nvlink_fixture)
             check_block(Path(tmp) / 'block', env, bool(args.nvlink_fixture))
             if args.nvlink_fixture:
                 check_counters(Path(tmp) / 'block', env)
-            check_controls(Path(tmp) / 'block', env)
+            if not args.single_port:
+                check_controls(Path(tmp) / 'block', env)

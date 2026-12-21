@@ -71,3 +71,13 @@ def finish(reader, before, plan, rank, local, start, end):
     except Withheld:
         return samples, False
     return samples, True
+
+
+def check_continuity(first, second):
+    """The block has already matched each global rank to the same GPU."""
+    require(first.keys() == second.keys(), 'nvlink_capture_mismatch')
+    for rank in first:
+        end, start = first[rank]['after'], second[rank]['before']
+        for direction in ('tx', 'rx'):
+            require(end[direction + 'KiB'] <= start[direction + 'KiB']
+                    and end[direction + 'Us'] < start[direction + 'Us'], 'nvlink_discontinuity')

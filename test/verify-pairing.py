@@ -138,6 +138,10 @@ expected = [
 if os.getenv('WORKER_FIXTURE') == '2':
     expected = [s.replace('GPU-00000001', 'GPU-00000002').replace('006c', '00d0').replace('006b', '00cf')
                 for s in expected]
+if 'PXN_HCA' in os.environ:
+    chosen = {'7': 0, '6': 1}[os.environ['PXN_HCA']]
+    active = expected[chosen].split(' ', 4)[4]
+    expected = [s.rsplit(' ', 4)[0] + ' ' + active for s in expected]
 assert os.getenv('CUDA_VISIBLE_DEVICES') == '7,6'
 assert 'NCCL_TESTS_DEVICE' not in os.environ
 ordinal = expected.index(sys.stdin.read().removesuffix(chr(10)))

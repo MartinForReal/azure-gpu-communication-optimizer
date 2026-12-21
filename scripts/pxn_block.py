@@ -27,8 +27,10 @@ def check_transition(disabled, default, rail, ranks):
     directions = set()
     for key, before in disabled.connectors.items():
         after = default.connectors[key]
-        require(before['receive'] == after['receive'] and before['send'].slot == after['send'].slot
+        require(before['receive'] == after['receive'], 'changed_receive_setup')
+        require(before['send'].slot == after['send'].slot
                 and all(e.rail == rail for e in (*before.values(), *after.values())), 'changed_ports')
+        require(before['send'].setup['shared'] == after['send'].setup['shared'], 'changed_buffer_mode')
         # Default: every endpoint reports GDR. Only the send endpoints that
         # changed to a proxy may be non-GDR in the disabled control.
         require(before['send'].gdr == (key not in changed), 'unmatched_gdr_transition')
@@ -54,7 +56,10 @@ def pxn(root):
     check_transition(disabled, default, selected, ranks)
     nvlink = None
     if disabled.report['nvlinkActivity'] is not None or default.report['nvlinkActivity'] is not None:
-        require(disabled.report['nvlinkActivity'] and default.report['nvlinkActivity'], 'nvlink_capture_mismatch')
+        from nvlink_activity import check_continuity
+        # samples retains run order, which can be default first or disabled first.
+        first, second = samples.values()
+        check_continuity(first.nvlink_samples, second.nvlink_samples)
         nvlink = dict(disabled=disabled.report['nvlinkActivity'], default=default.report['nvlinkActivity'])
     rows = []
     for a, b in zip(disabled.report['rows'], default.report['rows'], strict=True):

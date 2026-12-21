@@ -81,8 +81,9 @@ These additional offline checks use the same synthetic host inventory:
   rehearsal](#worker-access) repeats this with synthetic driver calls.
 - `python3 -B test/verify-pxn.py bin/agent` exercises [send relays](docs/pxn-trial.md)
   across two workers with opposite IB enumeration, including a mismatched
-  proxy index and a slower default. Use `--example` for the synthetic input
-  shape only. Check local P2P and SHM records independently of NET paths.
+  proxy index and a slower default. Repeat with `--single-port` to expose just
+  one granted HCA per worker. Use `--example` for the synthetic input shape
+  only. Check local P2P and SHM records independently of NET paths.
 
 ### Native benchmark startup
 

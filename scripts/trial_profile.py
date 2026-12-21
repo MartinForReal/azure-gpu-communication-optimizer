@@ -38,7 +38,11 @@ class Mode(NamedTuple):
 
     @property
     def fixed_port(self):
-        return self.pairing or self.pxn
+        return self.fixed_ranks is not None
+
+    @property
+    def fixed_ranks(self):
+        return 2 if self.pxn else 1 if self.pairing else None
 
 
 MODES = {
@@ -102,9 +106,10 @@ def timestamp(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00'))
 
 
-def counter_delta(device, current):
+def counter_delta(device, current, *, ungranted_down=False):
     previous, = device['ports']
-    if (previous.get('state') != '4: ACTIVE' or previous.get('layer') != 'InfiniBand'
+    expected = '1: DOWN' if ungranted_down else '4: ACTIVE'
+    if (previous.get('state') != expected or previous.get('layer') != 'InfiniBand'
             or any(previous.get(k) != current.get(k) for k in ('adapter', 'number', 'guid', 'rail'))):
         return None
     delta = {}
@@ -116,10 +121,11 @@ def counter_delta(device, current):
     return delta
 
 
-def check_granted_devices(grant, size, snapshot):
+def check_granted_devices(grant, size, snapshot, *, shared_port=False):
     gpus, nics = grant['gpus'], grant['nics']
     devices, reference = snapshot['devices'], reference_devices()
-    require(len(gpus) == size and 1 <= size <= len(nics) <= 8, 'wrong_grant_size')
+    required = 1 if shared_port else size
+    require(len(gpus) == size and 1 <= required <= len(nics) <= 8, 'wrong_grant_size')
     groups = set()
     for pci, uuid in gpus.items():
         kind, group = reference[pci]
@@ -140,7 +146,7 @@ def check_granted_devices(grant, size, snapshot):
             by_rail[index] = name
         else:
             require(index is None, 'nonlocal_rail')
-    require(set(by_rail) == set(range(size)) and len(set(by_rail.values())) == size, 'missing_local_port')
+    require(set(by_rail) == set(range(required)) and len(set(by_rail.values())) == required, 'missing_local_port')
     return by_rail
 
 
@@ -170,20 +176,23 @@ def check_plan(plan, mode, identity, size, snapshot, start):
     if policy.fixed_port:
         if policy.pxn:
             require(type(plan.get('nvlinkCounters')) is bool, 'unverified_nvlink_scope')
-        # Pairing changes one rank's GPU. PXN needs both GPUs ranked. Both
-        # tests require two complete grants under the same XML CPU.
-        require(size == (2 if policy.pxn else 1) and len(plan['nics']) == 2
+        # Only the two-rank relay experiment can use one declared port.
+        shared = policy.pxn and len(plan['nics']) == 1
+        require(size == policy.fixed_ranks and (shared or len(plan['nics']) == 2)
                 and type(plan['crossNic']) is int and plan['crossNic'] == 2,
                 'wrong_pairing_layout')
-        by_rail = check_granted_devices(plan, 2, snapshot)
-        endpoints = plan['gpus'].keys() | plan['nics'].keys()
-        require(any(endpoints <= {dev.get('busid') for dev in cpu.findall('pci/pci')}
-                    for cpu in reference_xml().findall('cpu')), 'different_profile_cpus')
+        by_rail = check_granted_devices(plan, 2, snapshot, shared_port=shared)
+        if policy.pairing:
+            # The crossover varies the GPU, so keep the CPU group fixed.
+            # PXN keeps both GPUs fixed and checks actual peer access instead.
+            endpoints = plan['gpus'].keys() | plan['nics'].keys()
+            require(any(endpoints <= {dev.get('busid') for dev in cpu.findall('pci/pci')}
+                        for cpu in reference_xml().findall('cpu')), 'different_profile_cpus')
         require(valid_rate(plan['linkRate']) and all(snapshot['devices'][pci]['ports'][0].get('rate')
                 == plan['linkRate'] for pci in plan['nics']), 'link_changed')
         selected = plan['pairing']
         rail, order = selected['railIndex'], selected['gpuOrder']
-        require(type(selected['focus']) is bool and type(rail) is int and rail in (0, 1)
+        require(type(selected['focus']) is bool and type(rail) is int and rail in by_rail
                 and isinstance(order, list) and len(order) == 2 and set(order) == plan['gpus'].keys()
                 and plan['hcaFilter'] == '=' + by_rail[rail], 'wrong_pairing_selection')
         return

@@ -19,6 +19,12 @@ _SHM = re.compile(rf'Channel (?P<channel>[0-9]{{2}}) : {_ENDPOINTS} via SHM/dire
 _TRANSPORT = re.compile(r'\s*Channel\b.*?\bvia[ \t]+([a-z0-9_]+)', re.ASCII | re.IGNORECASE)
 
 
+def local_kind(message):
+    token = _TRANSPORT.match(message)
+    name = token[1].upper() if token else None
+    return name if name in ('P2P', 'SHM') else None
+
+
 def _valid_index(value):
     return type(value) is int and 0 <= value < 2**31
 
@@ -51,9 +57,8 @@ def local_setup(messages, nvml_by_rank):
         for payload in payloads:
             if not isinstance(payload, str) or '\r' in payload or '\n' in payload:
                 return _summary('unknown', reason='invalid_local_inputs')
-            token = _TRANSPORT.match(payload)
-            transport = token[1].upper() if token else None
-            if transport not in ('P2P', 'SHM'):
+            transport = local_kind(payload)
+            if transport is None:
                 continue
             is_p2p = transport == 'P2P'
             record = (_P2P if is_p2p else _SHM).fullmatch(payload)

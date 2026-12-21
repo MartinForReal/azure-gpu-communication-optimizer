@@ -6,6 +6,10 @@ connector setup, not traffic, and cannot attest to the loaded binary or XML.
 
 import re
 
+if __package__:
+    from .nccl_local import local_kind
+else:
+    from nccl_local import local_kind
 
 NCCL_VERSION = '2.32.7'
 GDR_OVERRIDES = frozenset({'NCCL_NET_GDR_LEVEL', 'NCCL_IB_GDR_LEVEL', 'NCCL_NET_GDR_READ', 'NCCL_NET_GDR_C2C'})
@@ -238,8 +242,12 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
     selected = set()
     records = []
     for owner, cuda, message in _messages(text):
-        if routes and message.lstrip().startswith('Channel'):
-            local_messages.append(message)
+        # A truncated local record may be classified independently, but a
+        # mixed line must not conceal a contradictory or malformed NET path.
+        if 'NET' not in message and local_kind(message):
+            if routes:
+                local_messages.append(message)
+            continue
         # A distance override is a different experiment even if the expected
         # HCA is still selected (src/graph/paths.cc:295,542).
         if fixed_hca is not None and message.partition(' ')[0] in GDR_OVERRIDES:
@@ -281,9 +289,8 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
         elif message.startswith('Assigned NET plugin '):
             selected.add(message.removeprefix('Assigned NET plugin ').removesuffix(' to comm'))
         elif message.startswith('Channel ') or 'via NET/' in message:
-            # Ring lists and local P2P/SHM setups have no NET endpoint.
-            if 'NET' not in message and ('->' not in message or ' via P2P/' in message
-                                         or ' via SHM/' in message):
+            # Ring membership lists have no NET endpoint.
+            if 'NET' not in message and '->' not in message:
                 continue
             match = _CHANNEL.fullmatch(message)
             if not match:
@@ -315,6 +322,7 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
             # net.cc passes this index to the proxy unchanged. A name alone
             # cannot verify that the proxy process resolved the same port.
             channel['netIndex'] = _number(record['device'])
+            channel['setup'] = dict(mapping=record['gdr'], flush=record['flush'], shared=bool(record['shared']))
         key = connector_key(channel)
         if key in seen:
             raise ValueError('duplicate NET channel')

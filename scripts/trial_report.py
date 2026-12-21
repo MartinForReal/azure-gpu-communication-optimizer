@@ -26,6 +26,7 @@ class Endpoint(NamedTuple):
     slot: int
     rail: int | None
     gdr: bool
+    setup: dict | None = None
 
 
 class Analysis(NamedTuple):
@@ -35,6 +36,7 @@ class Analysis(NamedTuple):
     inputs: dict
     connectors: dict | None
     groups: dict
+    nvlink_samples: dict  # Private absolute samples for cross-run checks only.
 
     @property
     def edges(self):
@@ -196,8 +198,11 @@ def inventory(folder, record, seen, used_gpus, placement):
         require(name not in ports and guid and guid not in seen, 'ambiguous_port')
         seen.add(guid)
         identities[pci] = (guid, name)
-        require(port['state'] == '4: ACTIVE' and port['layer'] == 'InfiniBand', 'port_changed')
-        delta = counter_delta(prior, port)
+        # A fixed one-port filter cannot select an ungranted adapter. A
+        # consistently down outsider still needs valid, idle counters.
+        down = MODES[record['mode']].pxn and pci not in nics and port['state'] == '1: DOWN'
+        require((port['state'] == '4: ACTIVE' or down) and port['layer'] == 'InfiniBand', 'port_changed')
+        delta = counter_delta(prior, port, ungranted_down=down)
         # Historical placement evidence can label granted ports, but must
         # not hide activity on any other visible port in a baseline capture.
         nic = nics.get(pci)
@@ -221,9 +226,10 @@ def relay_setups(proxies, edges, ranks, logs, inventories):
         return None if value is None else value > 0
 
     rows = []
-    for key, proxy in sorted(proxies.items()):
+    for key, (proxy, port) in sorted(proxies.items()):
         channel, connection, src, dst = key
         send, receive = edges[key]['send'], edges[key]['receive']
+        port['relaySend'] = port.get('relaySend', 0) + 1
         rows.append(dict(channel=channel, connection=connection, sender=src, proxy=proxy, receiver=dst,
                          sourceGpuSlot=gpu(src), proxyGpuSlot=gpu(proxy), sendPortSlot=send.slot,
                          receiverGpuSlot=gpu(dst), receivePortSlot=receive.slot,
@@ -278,8 +284,7 @@ def transport(ranks, logs, inventories, mode, reasons):
                 if port['slot'] != gpus[logs[proxy]['gpu']]:
                     reasons.add('proxy_not_paired')
                     continue
-                proxies[key] = proxy
-                port['relaySend'] = port.get('relaySend', 0) + 1
+                proxies[key] = (proxy, port)
             else:
                 port[direction] += 1
                 selected[direction].add(port['slot'])
@@ -289,7 +294,7 @@ def transport(ranks, logs, inventories, mode, reasons):
             rail = port['railIndex']
             if mode != 'baseline' and ch['rail'] != (rail if MODES[mode].tagged else None):
                 reasons.add('rail_tag_mismatch')
-            edge[direction] = Endpoint(port['slot'], rail, ch['gdr'])
+            edge[direction] = Endpoint(port['slot'], rail, ch['gdr'], ch['setup'] if MODES[mode].pxn else None)
         paths[worker].append(dict(rank=rank, gpuSlot=gpus[log['gpu']],
                                   sendSlots=sorted(selected['send']), receiveSlots=sorted(selected['receive'])))
     complete = bool(edges) and len(inventories) == 2
@@ -306,6 +311,12 @@ def transport(ranks, logs, inventories, mode, reasons):
             counts['crossRail'] += 1
     if counts['crossRail']:
         reasons.add('different_rail_endpoints')
+    # The sender log alone increments the raw proxy count. Only a complete
+    # join may account for a relay on a physical port.
+    relays = []
+    if counts['proxy']:
+        relays = relay_setups(proxies, edges, ranks, logs, inventories) if complete else None
+
     def sends(port):
         return port['send'] + port.get('relaySend', 0)
 
@@ -328,9 +339,6 @@ def transport(ranks, logs, inventories, mode, reasons):
         workers.append({'ports': rows, 'paths': paths[index]})
     if not complete or unknown_rails or counts['proxy']:
         counts['crossRail'] = None
-    relays = []
-    if counts['proxy']:
-        relays = relay_setups(proxies, edges, ranks, logs, inventories) if complete else None
     return counts, workers, edges if complete else None, relays
 
 
@@ -378,7 +386,7 @@ def analyze_ranks(ranks, *, placement_grants=None):
     require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
     reasons = set()
     logs, inventories, seen = {}, [], set()
-    activity = []
+    activity, nvlink_samples = [], {}
     targets, inputs, groups = [], {}, {}
     for i in range(worker_count):
         local = [(folder, rec) for w, folder, rec in ranks.values() if w == i]
@@ -428,6 +436,7 @@ def analyze_ranks(ranks, *, placement_grants=None):
                     from nvlink_activity import interval
                     samples = read_input(io.BytesIO(evidence(folder / 'nvlink.json', record)))
                     delta = interval(samples, plan, rank, record['localRank'], timestamp(record['startedAt']), end)
+                    nvlink_samples[rank] = samples
                     activity.append(dict(rank=rank, gpuSlot=gpus[gpu], **delta))
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
             selection = (log['filter'], log['ibPorts'])
@@ -438,7 +447,7 @@ def analyze_ranks(ranks, *, placement_grants=None):
                 if MODES[mode].pxn:
                     # Same local sender setups (including IPC method and read
                     # direction); do not treat a simultaneous SHM change as PXN.
-                    selection += (sorted(m for m in log['localMessages'] if ' via P2P/' in m or ' via SHM/' in m),)
+                    selection += (sorted(log['localMessages']),)
             inputs[rank] = (target['instance'], record['localRank'], record['sku'], gpu, identities,
                             record['setupSha256'], selection)
         observed = {logs[rec['rank']]['groups'] for _, rec in local}
@@ -475,7 +484,7 @@ def analyze_ranks(ranks, *, placement_grants=None):
     if MODES[mode].pxn:
         require(len(activity) in (0, len(ranks)), 'nvlink_capture_mismatch')
         report['nvlinkActivity'] = sorted(activity, key=lambda sample: sample['rank']) if activity else None
-    return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs, edges, groups)
+    return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs, edges, groups, nvlink_samples)
 
 
 def inspect(roots):
