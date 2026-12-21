@@ -108,6 +108,12 @@ def matched_ports(inventories, rails):
     return True
 
 
+def grants_in_scope(request, grants):
+    # Only the placement and split-Pod contracts require scope on grants.
+    return all(isinstance(g, dict) and all(g.get(k) == request[k] for k in ('authority', 'generation', 'fabric'))
+               for g in grants)
+
+
 def placement_pairs(request, result, rows, inventories, now):
     # A pair is a control only if every requested rail agrees. A different
     # pair must not share even a subset of the leaves with the control.
@@ -126,10 +132,8 @@ def placement_pairs(request, result, rows, inventories, now):
     if len(same) != 2:
         return withheld
 
-    for worker in workers:
-        grant = worker.get('grant')
-        if not isinstance(grant, dict) or any(grant.get(k) != request[k] for k in ('authority', 'generation', 'fabric')):
-            return {'status': 'withheld', 'reason': 'unverified_grant_scope'}
+    if not grants_in_scope(request, (worker.get('grant') for worker in workers)):
+        return {'status': 'withheld', 'reason': 'unverified_grant_scope'}
 
     # Validate local pairing within each matching group. Never offer an HCA
     # filter across different leaves, or change the worker-plan gate.

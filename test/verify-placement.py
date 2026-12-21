@@ -3,7 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -23,8 +23,10 @@ def capture_block(agent, root, env):
     block = root / 'private-block'
     for i, pair in enumerate([(0, 1), (3, 1), (2, 3), (0, 2), (1, 2), (3, 0)], 1):
         cohort = deepcopy(request)
+        observed = datetime.now(timezone.utc).isoformat()
         for worker in cohort['workers']:
             worker['grant']['workload'] = cohort['workload'] = f'private-attempt-{i}'
+            worker['observedAt'] = worker['grant']['observedAt'] = observed
         # The operator can reorder the inventory or collect rank zero's directory last.
         participants = [cohort['workers'][j] for j in pair]
         if i % 2 == 0:
@@ -76,6 +78,11 @@ def check_rail_grants(block, env):
     # The grant and all channel endpoints still look valid across the job.
     with edited({log: text.replace('mlx5_ib6:1/IB', 'mlx5_ib5:1/IB')}):
         inspect(block, env, 'hca_set_mismatch')
+    for discovery in (text.replace('mlx5_ib6:1/IB', 'mlx5_ib6:1:0/IB'),
+                      text.replace(' [RO];', ' [2]mlx5_eth1:1/RoCE [RO];'),
+                      'worker-000:1000:123 [0] NCCL INFO NCCL_IB_HCA set by environment to =private\n' + text):
+        with edited({log: discovery}):
+            inspect(block, env, 'invalid_rank_log')
     before = root / 'before.json'
     snapshot = json.loads(before.read_text())
     port = snapshot['devices']['0108:00:00.0']['ports'][0]
@@ -90,6 +97,11 @@ def check_rail_grants(block, env):
 
 
 def check_visibility(block, env, summary):
+    path = block / 'run-1/right/rank-0/after.json'
+    hidden = json.loads(path.read_text())
+    del hidden['devices']['0101:00:00.0']  # unrelated, but visible at start
+    with edited({path: hidden}):
+        inspect(block, env, 'changed_visible_ports')
     # Never ask a worker for the host's complete inventory. Seeing just its
     # grant in both snapshots is sufficient; losing an assigned device is not.
     private = {}
@@ -104,7 +116,6 @@ def check_visibility(block, env, summary):
     with edited(private):
         if inspect(block, env) != summary:
             raise RuntimeError('worker required visibility of unrelated hardware')
-        path = block / 'run-1/right/rank-0/after.json'
         for pci in ('000c:00:00.0', '0108:00:00.0'):
             hidden = deepcopy(private[path])
             del hidden['devices'][pci]
@@ -143,6 +154,18 @@ def check_cohort(block, env):
     wrong['target']['podUID'] = 'private-replacement'
     with edited({rec: wrong}):
         inspect(block, env, 'unmatched_grant')
+    first = block / 'run-1/cohort.json'
+    wrong = json.loads(first.read_text())
+    for worker in wrong['workers']:
+        worker['grant']['nccl']['version'] = '2.32.6'
+    with edited({first: wrong}):
+        inspect(block, env, 'unsupported_runtime')
+    wrong = json.loads(first.read_text())
+    for worker in wrong['workers']:
+        for key in ('gpuPCI', 'gpuUUIDs'):
+            worker['grant'][key].reverse()
+    with edited({first: wrong}):
+        inspect(block, env, 'rank_gpu_mismatch')
     print('PASS: retained quartet, ordered allocations, device identity and switch mapping')
 
 
@@ -244,6 +267,19 @@ def check_attempts(block, env):
         inspect(block, env, 'invalid_run_order')
     with edited({cohort: '{"private-path": 1,"private-path": 2}'}):
         inspect(block, env, 'invalid_capture')
+    for section in ('host', 'grant'):
+        stale = json.loads(cohort.read_text())
+        inactive = stale['workers'][1]
+        record = inactive if section == 'host' else inactive['grant']
+        record['observedAt'] = json.loads((first / 'cohort.json').read_text())['workers'][2]['observedAt']
+        with edited({cohort: stale}):
+            inspect(block, env, 'reused_observation')
+    extra = second / 'spare'
+    extra.mkdir()
+    try:
+        inspect(block, env, 'incomplete_run')
+    finally:
+        extra.rmdir()
     (block / 'run-7').mkdir()
     try:
         inspect(block, env, 'incomplete_block')

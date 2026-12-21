@@ -136,6 +136,9 @@ def check_evidence(agent, request):
     down = deepcopy(request)
     down['workers'][1]['pciMap']['devices']['0105:00:00.0']['ports'][0]['state'] = '1: DOWN'
     expect(down, dict(status='ineligible', reason='required_port_down'), 1)
+    down['workers'][0]['evidence']['ports'] = []
+    expect(down, dict(status='ineligible', reason='required_port_down',
+                      evidence={'status': 'unknown', 'reason': 'missing_leaf'}), 1)
     missing = deepcopy(request)
     ports = missing['workers'][0]['evidence']['ports']
     del next(p for p in ports if p['rail'] == 'r3')['leaf']

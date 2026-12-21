@@ -5,7 +5,7 @@ import json
 import sys
 
 from locality_plan import trial_plan, valid_rails
-from rail_evidence import check_grants, compare_at, current_pods, unknown
+from rail_evidence import check_grants, compare_at, current_pods, grants_in_scope, unknown
 from trial_input import read_input
 from trial_profile import valid_id
 
@@ -40,7 +40,7 @@ def check_groups(request, leaves, now):
         grants = {g['instance']: g for g in group['grants']}
         if 'grant' in group or len(grants) != len(group['grants']) or grants.keys() != hosts.keys():
             return unknown('invalid_group_grants')
-        if any(g.get(k) != request[k] for g in grants.values() for k in ('authority', 'generation', 'fabric')):
+        if not grants_in_scope(request, grants.values()):
             return unknown('unverified_grant_scope')
         workers = [host | {'grant': grants[key]} for key, host in hosts.items()]
         checked = check_grants(request | {'workers': workers}, leaves, {'status': 'candidate'}, now)
@@ -85,7 +85,7 @@ def check_groups(request, leaves, now):
 def check(request, now):
     leaves = compare_at(request, now, allow_rail_only=True)
     if leaves['status'] not in ('match', 'different', 'rail_only'):
-        return dict(status=leaves['status'], reason=leaves['reason'])
+        return leaves  # A down link and missing evidence can both be true.
     leaf_status = 'unknown' if leaves['status'] == 'rail_only' else leaves['status']
     return check_groups(request, leaves, now) | {'leafStatus': leaf_status}
 

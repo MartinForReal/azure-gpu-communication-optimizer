@@ -221,7 +221,7 @@ def _messages(text):
         yield process, cuda, message
 
 
-def parse_rank(text: str) -> dict:
+def parse_rank(text: str, *, require_plain_ib=False) -> dict:
     """Return one rank's identity, optional HCA setting and NET records in log order.
 
     A complete Init is required. Discovery and local channels alone are not
@@ -247,7 +247,10 @@ def parse_rank(text: str) -> dict:
                 process = owner
         elif message.startswith('NCCL_IB_HCA set by environment to '):
             # Generic ENV traces aren't the native plugin's once-only read
-            # (src/transport/net_ib/init.cc:464-465).
+            # (src/transport/net_ib/init.cc:464-465). Still disqualify an
+            # experiment that explicitly requires no override of any kind.
+            if require_plain_ib:
+                raise ValueError('unexpected HCA override')
             continue
         elif message.startswith('NCCL_IB_HCA '):
             setting = re.fullmatch(r'NCCL_IB_HCA set to (\S+)', message)
@@ -284,6 +287,9 @@ def parse_rank(text: str) -> dict:
     rank = _number(init['rank'], world - 1)
     nvml = _number(init['nvml'])
     ports = _ib_ports(summary, virtual) if summary is not None else {}
+    # Check the complete discovery list before reducing it to selected paths.
+    if require_plain_ib and any(tag is not None or link != 'IB' for _, _, tag, link in ports.values()):
+        raise ValueError('expected untagged native IB only')
     ib_ports = {f'{name}:{port}' for name, port, _, link in ports.values() if link == 'IB'}
     channels = []
     seen = set()

@@ -12,18 +12,15 @@ from trial_worker import load
 def contrasts(samples, same):
     # One collective time belongs to a pair, not a rank. Each launch appears
     # twice in the anchor view. Keep both other peers visible, including ties.
+    partners = {a: b for a, b in same} | {b: a for a, b in same}
     rows = []
     for i, sample in enumerate(next(iter(samples.values()))):
         anchors = []
         for worker in range(4):
-            (partner,) = [sum(pair) - worker for pair in same if worker in pair]
-
-            def measurement(peer):
-                pair = tuple(sorted((worker, peer)))
-                return dict(peer=peer, timeUs=samples[pair][i]['timeUs'])
-
-            control = measurement(partner)
-            others = [measurement(peer) for peer in range(4) if peer not in (worker, partner)]
+            peers = {peer: dict(peer=peer, timeUs=samples[tuple(sorted((worker, peer)))][i]['timeUs'])
+                     for peer in range(4) if peer != worker}
+            control = peers.pop(partners[worker])
+            others = list(peers.values())
             for other in others:
                 other['sameVsDifferentPct'] = round(100 * (control['timeUs'] / other['timeUs'] - 1), 3)
             anchors.append(dict(worker=worker, same=control, different=others))
@@ -78,10 +75,14 @@ def placement(root):
         end = max(timestamp(r.record['endedAt']) for r in ranks.values())
         require((previous_end is None or previous_end <= start) and end <= datetime.now(timezone.utc),
                 'invalid_run_order')
-        previous_end = end
         result = compare_at(request, start, placement=True)
         require(result.get('placement', {}).get('status') == 'candidate'
                 and end < timestamp(result['expiresAt']), 'unverified_placement')
+        if previous_end is not None:
+            require(all(timestamp(observation['observedAt']) >= previous_end
+                        for worker in request['workers'] for observation in (worker, worker['grant'])),
+                    'reused_observation')
+        previous_end = end
         grants = cohort_grants(request)
         layout = (placement_id(request), grants)
         if not runs:

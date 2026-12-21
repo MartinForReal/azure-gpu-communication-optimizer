@@ -27,6 +27,10 @@ host, check local transport explicitly. In [NCCL 2.32.7](https://github.com/NVID
 different host hashes or `/dev/shm` device IDs can rule out ordinary GPU
 peer-to-peer communication even on one machine. NVLink hardware alone is not
 enough. Compare against a whole-node Pod with the same ranks and total work.
+The upstream NVIDIA driver's [node-local fabric IPC](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/a624b6ac73a97dfb4a2fc9fab2b5aa19967f3b7e/site/content/docs/prerequisites.md#node-local-fabric-ipc)
+is a separate alpha path on eligible systems. It needs a shared channel claim
+and a compatible application. It does not enable legacy CUDA IPC across
+isolated Pods. Check platform support separately.
 
 ## Check access in lifecycle order
 
@@ -46,6 +50,8 @@ map GPU / port / rail -> place Pod -> prepare devices -> create container
    A claim is not a device in a container. Check the actual classes, attributes
    and [managed platform scope](https://learn.microsoft.com/en-us/azure/aks/managed-support-for-dranet).
    A driver example on another SKU does not establish support on NDv5.
+   Even a [driver metadata file](https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/a624b6ac73a97dfb4a2fc9fab2b5aa19967f3b7e/site/content/docs/reference/feature-gates.md#available-feature-gates)
+   can list ordinary GPUs without their device attributes.
 2. **Pod sandbox:** a host network namespace is not a device grant. In
    [upstream DRANET v1.6.0](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/pkg/driver/nri_hooks.go#L135-L206),
    the device-claim path rejects host networking. The driver can move a link
@@ -63,9 +69,9 @@ map GPU / port / rail -> place Pod -> prepare devices -> create container
    not wait for peers, create device permissions or update running processes.
 4. **Before NCCL initialization:** in the actual worker, as its normal user,
    confirm the launcher rank, CUDA-visible GPU UUID and PCI address, ability to
-   open the granted HCA with `ibv_devinfo -d <adapter>`, active IB port and
+   open the granted IB adapter with `ibv_devinfo -d <adapter>`, active IB port and
    readable XML. Check per-rank settings, not just the Pod spec; a launcher
-   can change them. Check the [driver, memory registration and container requirements](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html).
+   can change them. Check the [driver and GPU memory registration requirements](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html#gpu-to-nic-communication).
    Use the job's own rendezvous for membership. Do not share a node socket,
    a cluster credential or the complete fabric map with the ranks.
 5. **During the job and on retry:** compare [transport and port counters](diagnostics.md)

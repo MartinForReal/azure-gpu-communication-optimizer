@@ -76,18 +76,22 @@ def evidence(path, record):
     return raw
 
 
+def mapped_nics(record, placement):
+    allocation = placement if placement is not None else record['plan']
+    return allocation['nics'] if allocation is not None else {}
+
+
 def read_rank(folder, record, reasons, placement):
     try:
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
-        log = parse_rank(raw)
+        log = parse_rank(raw, require_plain_ib=placement is not None)
     except (OSError, ValueError):
         raise Withheld('invalid_rank_log') from None
     require(log['rank'] == record['rank'] and log['world'] == record['world'], 'wrong_rank_log')
     policy = MODES[record['mode']]
     adapters = []
     if policy.inspect_groups or placement is not None:
-        allocation = record['plan'] if policy.inspect_groups else placement
-        selected = sorted((n['rail'], n['port'].split(':')[0]) for n in allocation['nics'].values()
+        selected = sorted((n['rail'], n['port'].split(':')[0]) for n in mapped_nics(record, placement).values()
                           if n['rail'] is not None)
         adapters = [name for _, name in selected]
     graph = parse_graph(raw, adapters, policy.tagged)
@@ -99,7 +103,7 @@ def read_rank(folder, record, reasons, placement):
     if placement is not None:
         require(log['gpu'] == placement['gpuOrder'][record['localRank']], 'rank_gpu_mismatch')
         require(log['ibPorts'] == {nic['port'] for nic in placement['nics'].values()}, 'hca_set_mismatch')
-        require(log['filter'] is None and all(c['rail'] is None for c in log['channels']), 'unexpected_filter')
+        require(log['filter'] is None, 'unexpected_filter')
         runtime = placement['nccl']
         cross = runtime['crossNic']
         unset = runtime.get('crossNicUnset') is True
@@ -148,7 +152,14 @@ def inventory(folder, record, seen, used_gpus, placement):
                 observed, = snapshot['devices'][pci]['ports']
                 require(observed.get('rate') == nic['rate'] and
                         observed.get('rail', nic['railName']) == nic['railName'], 'link_changed')
+    if placement is not None:
+        # A worker may see only the grant, but every visible NIC needs both
+        # counter samples. An extra disappearing NIC cannot be assumed idle.
+        visible = [{pci for pci, dev in view['devices'].items() if dev['kind'] == 'ib'}
+                   for view in (before, after)]
+        require(visible[0] == visible[1], 'changed_visible_ports')
     ports, gpus, identities = {}, {}, {}
+    nics = mapped_nics(record, placement)
     for pci, device in after['devices'].items():
         prior = before['devices'][pci]
         slot = int(device['localityGroup'].split('-')[1])
@@ -172,7 +183,7 @@ def inventory(folder, record, seen, used_gpus, placement):
         delta = counter_delta(prior, port)
         # Historical placement evidence can label granted ports, but must
         # not hide activity on any other visible port in a baseline capture.
-        nic = (plan or placement or {}).get('nics', {}).get(pci)
+        nic = nics.get(pci)
         ports[name] = dict(slot=slot, railIndex=nic['rail'] if nic else None,
                            send=0, receive=0, txBytes=None, rxBytes=None)
         if delta is not None:

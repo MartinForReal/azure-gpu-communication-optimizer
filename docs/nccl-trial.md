@@ -347,8 +347,10 @@ private-block/                 One retained Pod per machine
 ```
 
 1. Independently verify and authorize all four workers. Use synchronized
-   clocks. Before **each** run, refresh the full request and grants, including
-   the resting pair. Use a unique workload attempt in the request, all four
+   clocks. After the previous run finishes and before **each** new run,
+   refresh all four guest observations and grants, including the resting pair.
+   An independent operator map can span runs while its generation and validity
+   hold. Use a unique workload attempt in the request, all four
    grants and all ranks. Retain the same machines, Pods, required rails,
    inventory generation, wiring, ordered PCI grants and link modes. Bind
    `gpuPCI` to local rank order. Keep inventory on the operator side.
@@ -375,7 +377,8 @@ The replay checks every attempt's evidence at first start through last finish,
 not at replay time. It binds grants to rank identities, before/after GPU and
 port identity, active rates, unfiltered HCA enumeration, graph groups, directed
 IB/GDR connectors, counters and correct results. Each rank's worker snapshot
-can contain only that Pod's grant. Each required rail needs traffic evidence
+can be limited to that Pod's grant; every visible IB port needs both samples.
+Each required rail needs traffic evidence
 in both directions. An incomplete block returns exit 1 and no partial timings.
 Use `inspect` on the affected pair for transport diagnostics, not rail identity.
 
