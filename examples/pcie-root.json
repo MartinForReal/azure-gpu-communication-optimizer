@@ -1,0 +1,57 @@
+{
+  "apiVersion": "resource.k8s.io/v1",
+  "kind": "ResourceClaimTemplate",
+  "metadata": {
+    "name": "pcie-root-v1"
+  },
+  "spec": {
+    "spec": {
+      "devices": {
+        "requests": [
+          {
+            "name": "gpu",
+            "exactly": {
+              "deviceClassName": "gpu.nvidia.com",
+              "count": 1,
+              "selectors": [
+                {
+                  "cel": {
+                    "expression": "cel.bind(a, device.attributes[\"resource.kubernetes.io\"], \"pcieRoot\" in a && type(a.pcieRoot) in [string] && a.pcieRoot.matches(\"^pci[0-9a-fA-F]{4}:[0-9a-fA-F]{2}$\"))"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "name": "nic",
+            "exactly": {
+              "deviceClassName": "dranet.net",
+              "count": 1,
+              "selectors": [
+                {
+                  "cel": {
+                    "expression": "cel.bind(nic, device.attributes[\"dra.net\"], \"rdma\" in nic && nic.rdma == true && \"encapsulation\" in nic && nic.encapsulation == \"infiniband\")"
+                  }
+                },
+                {
+                  "cel": {
+                    "expression": "cel.bind(a, device.attributes[\"resource.kubernetes.io\"], \"pcieRoot\" in a && type(a.pcieRoot) in [string] && a.pcieRoot.matches(\"^pci[0-9a-fA-F]{4}:[0-9a-fA-F]{2}$\"))"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "constraints": [
+          {
+            "requests": [
+              "gpu",
+              "nic"
+            ],
+            "matchAttribute": "resource.kubernetes.io/pcieRoot"
+          }
+        ]
+      }
+    }
+  }
+}

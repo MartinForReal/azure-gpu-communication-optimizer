@@ -1,4 +1,4 @@
-"""Exercise the real scheduler with synthetic devices in a new disposable kind cluster."""
+"""Exercise the real scheduler with synthetic devices in gate-off and gate-on kind clusters."""
 
 import argparse
 import json
@@ -16,8 +16,31 @@ ROOT = "resource.kubernetes.io/pcieRoot"
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
-def fixtures(node):
-    # Conflicting guest PCI roots for each local pair; never match them by accident.
+def pcie_devices(kind):
+    # No endpoint addresses: these candidates cannot satisfy the NDv5 selectors.
+    def device(suffix, root, *, rdma=True, encapsulation="infiniband"):
+        attrs = {} if root is None else {ROOT: root}
+        if kind == "nic":
+            attrs["dra.net/rdma"] = {"bool": rdma}
+            if encapsulation is not None:
+                attrs["dra.net/encapsulation"] = {"string": encapsulation}
+        return {"name": f"{kind}-{suffix}", "attributes": attrs}
+
+    # Equal invalid values on both sides must neither match nor poison valid siblings.
+    yield device("integer", {"int": 7})
+    yield device("missing", None)
+    yield device("empty", {"string": ""})
+    yield device("placeholder", {"string": "unknown"})
+    gpu_root = {"string": "pci0000:40"}
+    if kind == "nic":
+        yield device("ethernet", gpu_root, encapsulation="ether")
+        yield device("no-encapsulation", gpu_root, encapsulation=None)
+        yield device("no-rdma", gpu_root, rdma=False)
+    yield device("different", gpu_root if kind == "gpu" else {"string": "pci0000:80"})
+    yield device("shared", {"string": "pci0000:c0"})
+
+
+def fixtures(node, *, include_ndv5):
     for kind, driver, key, addresses in (
         ("gpu", "gpu.nvidia.com", "resource.kubernetes.io/pciBusID", {5: "0009", 4: "0008", 1: "0001", 2: "0002"}),
         ("nic", "dra.net", "dra.net/pciAddress", {1: "0101", 4: "0104", 5: "0105", 3: "0103"}),
@@ -25,28 +48,53 @@ def fixtures(node):
         yield {"apiVersion": "resource.k8s.io/v1", "kind": "DeviceClass",
                "metadata": {"name": "dranet.net" if kind == "nic" else driver},
                "spec": {"selectors": [{"cel": {"expression": f'device.driver == "{driver}"'}}]}}
-        devices = [{"name": f"{kind}-{i:02}", "attributes": {key: {"string": addr + ":00:00.0"},
-                    ROOT: {"string": "pci" + addr + ":00"}}}
-                   for i, addr in addresses.items()]
-        if kind == "nic":
-            for dev in devices:
-                dev["attributes"]["dra.net/rdma"] = {"bool": True}
-            # A non-RDMA device would otherwise complete the last free GPU pair.
-            devices.append({"name": "non-rdma", "attributes": {key: {"string": "0102:00:00.0"},
-                                                               "dra.net/rdma": {"bool": False}}})
+        devices = []
+        if include_ndv5:
+            # Conflicting guest PCI roots for each local pair; never match them by accident.
+            for i, addr in addresses.items():
+                attrs = {key: {"string": addr + ":00:00.0"}, ROOT: {"string": "pci" + addr + ":00"}}
+                if kind == "nic":
+                    attrs["dra.net/rdma"] = {"bool": True}
+                devices.append({"name": f"{kind}-{i:02}", "attributes": attrs})
+            if kind == "nic":
+                # A non-RDMA device would otherwise complete the last free GPU pair.
+                devices.append({"name": "non-rdma", "attributes": {key: {"string": "0102:00:00.0"},
+                                                                   "dra.net/rdma": {"bool": False}}})
+        devices.extend(pcie_devices(kind))
         yield {"apiVersion": "resource.k8s.io/v1", "kind": "ResourceSlice",
                "metadata": {"name": driver}, "spec": {"driver": driver, "nodeName": node,
                "pool": {"name": node, "generation": 1, "resourceSliceCount": 1}, "devices": devices}}
 
 
-def check(kubectl, node):
+def verify_gates(kubectl, node, *, derived):
+    # Check both Ready control-plane Pods, not just the input to kind.
+    expected = ["AllAlpha=false", f"DRADerivedAttributes={str(derived).lower()}", "DRAListTypeAttributes=false"]
+    observed = {}
+    for component in ("kube-apiserver", "kube-scheduler"):
+        pod = json.loads(kubectl("wait", "-n", "kube-system", f"pod/{component}-{node}",
+                                 "--for=condition=Ready", "--timeout=60s", "-o", "json"))
+        container = next(c for c in pod["spec"]["containers"] if c["name"] == component)
+        argv = container["command"] + container.get("args", [])
+        observed[component] = sorted(gate for arg in argv if arg.startswith("--feature-gates=")
+                                     for gate in arg.partition("=")[2].split(","))
+    if any(gates != expected for gates in observed.values()):
+        raise RuntimeError(f"expected {expected}, observed {observed}")
+    for component, gates in observed.items():
+        print(component + ":", ", ".join(gates))
+
+
+def check(kubectl, node, *, derived):
     def create(obj):
         kubectl("create", "-f", "-", stdin=json.dumps(obj))
 
-    def verify(name, mode, group=None):
+    def published_root(driver, device):
+        inventory = json.loads(kubectl("get", "resourceslice", driver, "-o", "json"))["spec"]["devices"]
+        return next((d.get("attributes", {}).get(ROOT) for d in inventory if d["name"] == device), None)
+
+    def verify(name, template, group=None, *, requests=("gpu", "nic")):
         create({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name}, "spec": {
             "nodeSelector": {"node.kubernetes.io/instance-type": SKU, "kubernetes.io/os": "linux"},
-            "resourceClaims": [{"name": "pair", "resourceClaimTemplateName": "ndv5-" + mode}],
+            "resourceClaims": [{"name": "pair", "resourceClaimTemplateName": template}],
             "containers": [{"name": "worker", "image": "registry.k8s.io/pause:3.10",
                             "resources": {"claims": [{"name": "pair"}]}}]}})
         deadline = time.monotonic() + 60
@@ -58,36 +106,61 @@ def check(kubectl, node):
                     continue
                 claim = json.loads(kubectl("get", "resourceclaim", ref["resourceClaimName"], "-o", "json"))
                 spec = claim["spec"]["devices"]
-                if mode == "annotated" and claim["metadata"].get("annotations", {}).get(ROOT) != "ndv5-05":
+                if template == "ndv5-annotated" and claim["metadata"].get("annotations", {}).get(ROOT) != "ndv5-05":
                     raise RuntimeError("template annotation did not reach the claim")
-                if mode == "derived" and (not all(r["exactly"].get("derivedAttributes") for r in spec["requests"])
-                                          or spec["constraints"][0]["matchAttribute"] != "derived/localityGroup"):
+                if template == "ndv5-derived" and (
+                        not all(r["exactly"].get("derivedAttributes") for r in spec["requests"])
+                        or spec["constraints"][0]["matchAttribute"] != "derived/localityGroup"):
                     raise RuntimeError("apiserver dropped the derived pairing rule")
-                if mode == "shadow" and not all(r["exactly"]["derivedAttributes"][0]["name"] == ROOT
-                                                for r in spec["requests"]):
+                if template == "ndv5-shadow" and not all(
+                        r["exactly"]["derivedAttributes"][0]["name"] == ROOT for r in spec["requests"]):
                     raise RuntimeError("missing PCI root override")
+                if template == "pcie-root-v1" and (spec["constraints"][0]["matchAttribute"] != ROOT or
+                                                   any("derivedAttributes" in r["exactly"] for r in spec["requests"])):
+                    raise RuntimeError("expected a direct match on the published PCIe root")
                 grant = claim.get("status", {}).get("allocation")
                 bound = pod["spec"].get("nodeName")
-                if not group:
+                if group is None:
                     if grant or bound:
-                        raise RuntimeError(f"allocated a forbidden pair for {name}")
+                        raise RuntimeError(f"unexpected allocation for {name}: {grant or bound}")
                     if any(c.get("reason") == "Unschedulable" and "cannot allocate all claims" in c.get("message", "")
                            for c in status.get("conditions", [])):
                         print(name, "correctly blocked")
                         return
                 elif grant and bound == node:
                     results = grant["devices"]["results"]
-                    if len(results) != 2 or {r["request"]: r["device"] for r in results} != {
-                            "gpu": "gpu-" + group, "nic": "nic-" + group}:
-                        raise RuntimeError(f"unexpected allocation: {results}")
-                    print(name, "matched pair", group)
+                    expected = {request: f"{request}-{group}" for request in requests}
+                    if len(results) != len(expected) or {r["request"]: r["device"] for r in results} != expected:
+                        raise RuntimeError(f"{name}: expected {expected}, got {results}")
+                    print(name, "matched", *expected.values())
                     return
             time.sleep(1)
         raise RuntimeError(f"unexpected result for {name}: {kubectl('get', 'events')}")
 
     kubectl("label", "node", node, "node.kubernetes.io/instance-type=" + SKU)
-    for obj in fixtures(node):
+    for obj in fixtures(node, include_ndv5=derived):
         create(obj)
+
+    native = json.loads((EXAMPLES / "pcie-root.json").read_text())
+    create(native)
+    verify("pcie-root", "pcie-root-v1", "shared")
+    verify("pcie-unequal", "pcie-root-v1")  # Only unequal eligible roots remain.
+    if not derived:
+        roots = [published_root("gpu.nvidia.com", "gpu-integer"), published_root("dra.net", "nic-integer")]
+        if roots != [{"int": 7}, {"int": 7}]:
+            raise RuntimeError(f"missing integer root controls: {roots}")
+        print("published ineligible GPU and NIC roots:", *roots)
+        # Test each original request alone. Neither matchAttribute nor the other
+        # request can hide a missing guard. Each unequal sibling is usable once.
+        for request in native["spec"]["spec"]["devices"]["requests"]:
+            kind = request["name"]
+            probe = f"pcie-{kind}-only"
+            create({**native, "metadata": {"name": probe},
+                    "spec": {"spec": {"devices": {"requests": [request]}}}})
+            verify(probe, probe, "different", requests=(kind,))
+            verify(probe + "-invalid", probe)
+        return
+
     for mode in ("exact", "derived"):
         create(json.loads((EXAMPLES / f"ndv5-{mode}.json").read_text()))
 
@@ -122,46 +195,52 @@ def check(kubectl, node):
     root_template("annotated", shadow=False)
     root_template("filtered", shadow=True, filter_root=True)
     root_template("shadow", shadow=True)
-    verify("guest", "guest")
-    verify("annotated", "annotated")
-    verify("filtered", "filtered")
-    verify("shadow", "shadow", "05")
+    verify("guest", "ndv5-guest")
+    verify("annotated", "ndv5-annotated")
+    verify("filtered", "ndv5-filtered")
+    verify("shadow", "ndv5-shadow", "05")
     for driver, device, expected in (("gpu.nvidia.com", "gpu-05", "pci0009:00"), ("dra.net", "nic-05", "pci0105:00")):
-        inventory = json.loads(kubectl("get", "resourceslice", driver, "-o", "json"))["spec"]["devices"]
-        if next(d for d in inventory if d["name"] == device)["attributes"][ROOT]["string"] != expected:
+        if published_root(driver, device) != {"string": expected}:
             raise RuntimeError("driver inventory changed")
-    verify("fixed", "exact", "04")
-    verify("busy", "exact")  # 01 is still free, but 04 was requested.
-    verify("flexible", "derived", "01")
-    verify("unpaired", "derived")  # GPU 02 and NIC 03 remain.
-    print("PASS: native allocation without AGCO. Synthetic devices; no drivers registered.")
+    verify("fixed", "ndv5-exact", "04")
+    verify("busy", "ndv5-exact")  # 01 is still free, but 04 was requested.
+    verify("flexible", "ndv5-derived", "01")
+    verify("unpaired", "ndv5-derived")  # GPU 02 and NIC 03 remain.
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kind", default="kind")
-    args = parser.parse_args()
+def run_cluster(kind, *, derived):
     name = "agco-dra-" + secrets.token_hex(8)
-    with tempfile.TemporaryDirectory() as work:
+    with tempfile.TemporaryDirectory(prefix=name + "-") as work:
         cfg = str(Path(work) / "kubeconfig")
-        env = {**os.environ, "KUBECONFIG": cfg}
+        env = {**os.environ, "KUBECONFIG": cfg, "KUBECACHEDIR": str(Path(work) / "cache")}
         target = ["--name", name, "--kubeconfig", cfg]
         def kubectl(*argv, stdin=None):
             cmd = ["kubectl", "--kubeconfig", cfg, "--context", "kind-" + name, *argv]
             return subprocess.check_output(cmd, input=stdin, text=True, timeout=75, env=env)
 
         config = {"kind": "Cluster", "apiVersion": "kind.x-k8s.io/v1alpha4",
-                  "featureGates": {"DRADerivedAttributes": True}}
+                  "featureGates": {"AllAlpha": False, "DRADerivedAttributes": derived,
+                                   "DRAListTypeAttributes": False}}
         try:
-            subprocess.run([args.kind, "create", "cluster", *target, "--image", IMAGE,
+            subprocess.run([kind, "create", "cluster", *target, "--image", IMAGE,
                             "--wait", "120s", "--config", "-"], text=True, input=json.dumps(config),
                            check=True, env=env)
             node = name + "-control-plane"
             if kubectl("get", "nodes", "-o", "name").strip() != "node/" + node:
                 raise RuntimeError("unexpected kind node")
-            check(kubectl, node)
+            verify_gates(kubectl, node, derived=derived)
+            check(kubectl, node, derived=derived)
         finally:
-            subprocess.run([args.kind, "delete", "cluster", *target], check=True, env=env)
+            subprocess.run([kind, "delete", "cluster", *target], check=True, env=env)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kind", default="kind")
+    args = parser.parse_args()
+    run_cluster(args.kind, derived=False)
+    run_cluster(args.kind, derived=True)
+    print("PASS: native allocation without AGCO. Synthetic devices; no drivers registered.")
 
 
 if __name__ == "__main__":

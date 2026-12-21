@@ -10,7 +10,7 @@ import tempfile
 import time
 import urllib.request
 
-from verify_locality import check_comparison
+from verify_locality import check_comparison, placement_example
 
 
 SKU = 'Standard_ND96isr_H100_v5'
@@ -41,7 +41,7 @@ def fixture(root):
     (root / 'features.d').mkdir()
 
 
-def check(agent, root, export, example=False, aligned=False):
+def check(agent, root, export, example=False, aligned=False, placement=False):
     fixture(root)
     features = root / 'features.d/agco'
     args = [agent, '--sku', SKU, '--sysfs', root / 'sys', '--gpu-proc', root / 'proc',
@@ -65,6 +65,9 @@ def check(agent, root, export, example=False, aligned=False):
     report = json.loads(subprocess.check_output([*args, '--pci-map']))
     if not report.get('railProfile') or report.get('fabric') != 'lab':
         raise RuntimeError('no validated rail profile')
+    if placement:
+        print(json.dumps(placement_example(report)))
+        return
     # The second synthetic host connects the same PCI slots to the opposite rails.
     # Ask the real agent to fingerprint that wiring instead of reproducing the hash here.
     swapped = [dict(port) for port in sample_layout['ports']]
@@ -84,7 +87,10 @@ def check(agent, root, export, example=False, aligned=False):
         inventory.write_text(json.dumps({**sample_layout, key: bad}))
         if subprocess.run([*args, '--pci-map'], capture_output=True, timeout=5).returncode == 0:
             raise RuntimeError(f'accepted invalid rail inventory: {key}')
-    inventory.write_text(json.dumps(sample_layout))
+    # The daemon gets its own fresh synthetic inventory. Slow CLI subprocesses
+    # must not consume the previous fixture's deadline before this test starts.
+    daemon_deadline = datetime.now(timezone.utc) + timedelta(minutes=2)
+    inventory.write_text(json.dumps(sample_layout | {'expiresAt': daemon_deadline.isoformat()}))
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         addr = '127.0.0.1:' + str(sock.getsockname()[1])
@@ -100,7 +106,7 @@ def check(agent, root, export, example=False, aligned=False):
             if 'feature.node.kubernetes.io/agco-pci-profile=ndv5' not in data or 'agco-rail-profile=' not in data or 'agco-fabric-group=lab' not in data:
                 raise RuntimeError(data)
             expires = datetime.fromisoformat(data.splitlines()[0].split('=')[1].replace('Z', '+00:00'))
-            if not 90 < (expires - datetime.now(timezone.utc)).total_seconds() <= 120:
+            if expires != daemon_deadline.replace(microsecond=0) or expires <= datetime.now(timezone.utc):
                 raise RuntimeError('unexpected feature expiration')
             with urllib.request.urlopen('http://' + addr + '/metrics', timeout=3) as response:
                 metrics = response.read().decode()
@@ -122,10 +128,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('agent', type=Path)
     parser.add_argument('--export', type=Path, help='save a synthetic feature file for an NFD worker test')
-    parser.add_argument('--example', action='store_true', help='print a synthetic comparison input and exit')
+    sample = parser.add_mutually_exclusive_group()
+    sample.add_argument('--example', action='store_true', help='print a synthetic comparison input and exit')
+    sample.add_argument('--placement-example', action='store_true', help='print four synthetic workers for --placement-pairs')
     parser.add_argument('--aligned', action='store_true', help='use matching PCI-to-rail layouts with --example')
     args = parser.parse_args()
     if args.aligned and not args.example:
         parser.error('--aligned requires --example')
     with tempfile.TemporaryDirectory() as work:
-        check(args.agent.resolve(strict=True), Path(work), args.export, args.example, args.aligned)
+        check(args.agent.resolve(strict=True), Path(work), args.export, args.example, args.aligned, args.placement_example)

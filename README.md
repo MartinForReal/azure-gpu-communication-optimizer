@@ -25,6 +25,9 @@ Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
   These examples work without AGCO.
 - Right devices, wrong path? [Check the port](docs/diagnostics.md) and
   [verify the XML mount](docs/user-guide.md).
+- Same local path, different speeds between workers? [Compare the first
+  switches on each rail](docs/rail-comparison.md#compare-worker-placement).
+  This offline experiment requires independent fabric evidence.
 
 ## Hardware results: 16 H200 GPUs over InfiniBand
 
@@ -61,6 +64,7 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Prefer profile-matched nodes or measure per-port traffic | [Optional NFD and metrics](docs/node-discovery.md) (source build) |
 | Compare expected, assigned and observed paths | [Read-only diagnostics](docs/diagnostics.md) (source build) |
 | Ask Kubernetes for a matched GPU and IB adapter | [Native DRA examples](docs/dra-scheduling.md) (no agent) |
+| Plan a placement test without changing the scheduler | [Rail comparison](docs/rail-comparison.md) · [Optional SHARP input](docs/sharp-leaves.md) (source tools) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
 | Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
 

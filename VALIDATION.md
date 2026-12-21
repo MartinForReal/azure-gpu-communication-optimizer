@@ -18,7 +18,12 @@ read six generated labels and ignored an expired file. This did not test
 NFD master reconciliation, physical rails or production host mounts.
 
 Run the [multi-worker replay](docs/rail-comparison.md#offline-replay) for the
-cross-node join and grant filters. The [paired performance screen](docs/performance-replay.md)
+cross-node join and grant filters. Its [four-worker example](docs/rail-comparison.md#compare-worker-placement)
+checks all six two-worker comparisons, reordered input, swapped layouts,
+incomplete or shared leaves, and stale or changed grants. Run
+`python3 -B -m unittest discover -s test -p 'test_sharp_leaves.py'` for the
+[SHARP adapter](docs/sharp-leaves.md), including a successful conversion that
+the independent comparison rejects as stale. The [paired performance screen](docs/performance-replay.md)
 uses separate workload timings. Neither synthetic run qualifies real hardware.
 
 ### NCCL trial rehearsal
@@ -106,8 +111,16 @@ a worker. The hardware kit does not depend on this test.
 ## Scheduler validation
 
 Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.
-The [harness](test/verify-dra.py) creates and deletes a disposable cluster
-using a private kubeconfig. It installs neither AGCO nor real device drivers.
+The [harness](test/verify-dra.py) creates and deletes two disposable clusters
+in sequence using private kubeconfigs. It installs neither AGCO nor real device
+drivers. It checks the API server and scheduler flags for each run.
+
+With `DRADerivedAttributes` off and on, the [direct example](examples/pcie-root.json)
+requires a valid shared PCIe root and native IB attributes. The gate-off test
+also exercises each request separately: a valid but unequal sibling can be
+allocated alone, but missing, empty, integer and placeholder roots cannot.
+The NIC controls reject non-RDMA, Ethernet and missing encapsulation. This
+does not test whether a guest's PCIe root describes physical locality.
 
 On kind (Kubernetes v1.37.0 node image, `DRADerivedAttributes` enabled), the
 real controller created claims from the [native templates](docs/dra-scheduling.md).

@@ -140,11 +140,11 @@ def check_worker_filters(bundle):
     select('candidate', None, mode='--suggest-hcas', request=unchanged)
 
 
-def check_comparison(report, other_report, example):
-    a, b = make_worker(report, 1), make_worker(report, 2)
-    b['evidence']['ports'].reverse()
+def synthetic_request(report, count=2):
+    workers = [make_worker(report, index + 1) for index in range(count)]
+    workers[1]['evidence']['ports'].reverse()
     request = dict(workload='job-a', fabric='lab', authority='operator', generation='g1',
-                   requiredRails=['r0', 'r1'], workers=[a, b])
+                   requiredRails=['r0', 'r1'], workers=workers)
 
     for w in request['workers']:
         w['grant'] = dict(gpuPCI=['000c:00:00.0', '000b:00:00.0'],
@@ -157,6 +157,114 @@ def check_comparison(report, other_report, example):
                           peerPodUIDs=['pod-' + p['instance'] for p in request['workers'] if p is not w],
                           expiresAt=w['pciMap']['expiresAt'])
         bind_grant_ids(w)
+    return request
+
+
+def placement_example(report):
+    request = synthetic_request(report, 4)
+    drop_extra_grants(request['workers'])
+    for i, worker in enumerate(request['workers']):
+        worker['grant']['nccl'] = nccl_runtime()
+        if i in (1, 3):
+            for port in worker['evidence']['ports']:
+                port['leaf'] = 'private-leaf-alt-' + port['rail']
+    return request
+
+
+def check_placement(report, other_report):
+    request = placement_example(report)
+
+    def compare(data):
+        result = subprocess.run(COMMAND + ['--placement-pairs'], input=json.dumps(data),
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode or result.stderr:
+            raise RuntimeError(f'placement comparison failed with exit {result.returncode}')
+        if any(value in result.stdout for value in ('private-leaf', 'worker-', 'GPU-', ':00:00.0', 'mlx5', 'hcaFilter')):
+            raise RuntimeError('placement output must contain only anonymous comparisons')
+        return json.loads(result.stdout)
+
+    response = compare(request)
+    if response['status'] != 'different' or response['placement'] != {
+            'status': 'candidate', 'same': [[0, 2], [1, 3]],
+            'different': [[0, 1], [0, 3], [1, 2], [2, 3]]}:
+        raise RuntimeError('expected six anonymous two-worker comparisons, not a four-worker run')
+
+    # Report indexes are local to the request, not machine identities.
+    workers = request['workers']
+    ordered = request | {'workers': [workers[i] for i in (0, 2, 3, 1)]}
+    if compare(ordered)['placement']['same'] != [[0, 1], [2, 3]]:
+        raise RuntimeError('pair membership changed when workers were reordered')
+    # Preserve the ordinary match gate even if placement analysis is possible.
+    suggestion = subprocess.check_output(COMMAND + ['--suggest-hcas'], input=json.dumps(request), text=True, timeout=10)
+    if json.loads(suggestion)['trial']['status'] != 'withheld' or 'placement' in json.loads(suggestion):
+        raise RuntimeError('cross-leaf comparison must never authorize an HCA filter')
+
+    def withheld(data, case):
+        result = compare(data)['placement']
+        if result['status'] != 'withheld' or 'same' in result or 'different' in result:
+            raise RuntimeError(f'placement pairs not withheld for {case}')
+
+    broken = deepcopy(request)
+    broken['workers'][2]['grant']['reachable'] = False
+    withheld(broken, 'unreachable peer')
+
+    replaced = deepcopy(request)
+    replaced['workers'][3]['grant']['podUID'] = 'pod-replacement'
+    withheld(replaced, 'replaced Pod')
+
+    # Even if all leaves match within each pair, different layouts or
+    # different grants would change more than the placement variable.
+    changed = deepcopy(request)
+    changed['workers'][2] = placement_example(other_report)['workers'][2]
+    withheld(changed, 'swapped PCI-to-rail layout')
+    changed = deepcopy(request)
+    changed['workers'][0]['grant']['nicPCI'].append('0101:00:00.0')
+    bind_grant_ids(changed['workers'][0])
+    withheld(changed, 'additional granted adapter')
+    changed = deepcopy(request)
+    changed['workers'][3]['grant']['gpuPCI'].reverse()
+    bind_grant_ids(changed['workers'][3])
+    withheld(changed, 'changed GPU order')
+    changed = deepcopy(request)
+    changed['workers'][0]['grant']['nccl']['crossNic'] = 0
+    withheld(changed, 'changed transport policy')
+
+    partial = deepcopy(request)
+    for i in (1, 3):
+        next(p for p in partial['workers'][i]['evidence']['ports'] if p['rail'] == 'r0')['leaf'] = 'private-leaf-r0'
+    withheld(partial, 'one common leaf between groups')
+    shared = deepcopy(request)
+    for worker in shared['workers']:
+        ports = worker['evidence']['ports']
+        next(p for p in ports if p['rail'] == 'r1')['leaf'] = next(p['leaf'] for p in ports if p['rail'] == 'r0')
+    withheld(shared, 'one first switch for multiple rails')
+    changed = deepcopy(request)
+    ib_port(changed['workers'][1])['adapter'] = 'mlx5_ib25'
+    withheld(changed, 'changed local HCA layout')
+
+    for section, field, value in [('grant', 'peerInstances', ['worker-1']),
+                                  ('grant', 'capacityVerified', False),
+                                  ('grant', 'expiresAt', workers[0]['observedAt']),
+                                  ('evidence', 'generation', 'g2'),
+                                  ('evidence', 'ports', []),
+                                  ('pciMap', 'profileMatched', False)]:
+        changed = deepcopy(request)
+        changed['workers'][2][section][field] = value
+        withheld(changed, field)
+    down = deepcopy(request)
+    ib_port(down['workers'][0])['state'] = '1: DOWN'
+    withheld(down, 'down link')
+    one_group = deepcopy(request)
+    for w in one_group['workers']:
+        for p in w['evidence']['ports']:
+            p['leaf'] = 'private-leaf-' + p['rail']
+    withheld(one_group, 'one group')
+    withheld(request | {'workers': workers[:3]}, 'three workers')
+
+
+def check_comparison(report, other_report, example):
+    request = synthetic_request(report)
+    a, b = request['workers']
     switched = make_worker(other_report, 2)
     switched['grant'] = deepcopy(b['grant'])
     switched['grant']['nccl'] = nccl_runtime()
@@ -165,6 +273,8 @@ def check_comparison(report, other_report, example):
         request['workers'][1] = switched
         print(json.dumps(request))
         return
+
+    check_placement(report, other_report)
 
     def compare(status, suggest=False, tag_rails=False, require_reduction=False, **changes):
         cmd = COMMAND + (['--suggest-rail-ids'] if tag_rails else ['--suggest-hcas'] if suggest else [])
@@ -357,6 +467,8 @@ def check_comparison(report, other_report, example):
         if compare('match', workers=[a, bad], suggest=True)['trial']['status'] != 'withheld':
             raise RuntimeError(f'grant guard failed for {field}')
     for flags in (['--worker-filter', 'candidate'], ['--suggest-hcas', '--worker-filter', 'control'],
+                  ['--placement-pairs', '--worker-plan', 'control'], ['--placement-pairs', '--suggest-hcas'],
+                  ['--placement-pairs', '--suggest-rail-ids'], ['--placement-pairs', '--compare-cross-nic'],
                   ['--require-reduction'], ['--suggest-hcas', '--suggest-rail-ids'],
                   ['--suggest-rail-ids', '--require-reduction']):
         invalid_mode = subprocess.run(COMMAND + flags, input=json.dumps(request),

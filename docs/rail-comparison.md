@@ -12,6 +12,7 @@ reference pair   allocated port        rail ID   operator evidence
 ```
 
 **Try it:** [offline example](#offline-replay) | [real inputs](#input-contract) |
+[worker placement](#compare-worker-placement) | [SHARP snapshot](sharp-leaves.md) |
 [rail identity](#compare-rail-identity-without-changing-ports) |
 [cross-NIC policy](#compare-cross-nic-policy) |
 [run and inspect the benchmark](nccl-trial.md) |
@@ -108,6 +109,59 @@ Exit 0 means a report, **not** a match. Inspect `status`, `reason` when present,
 `differentRailIndexes` (zero-based) and `expiresAt`. Malformed input exits 2
 without echoing it. Keep the independent fabric gate even if evidence is absent.
 
+## Compare worker placement
+
+**Does sharing the first switch on each rail help this job?** Test the same
+four eligible NDv5 workers in six separate two-worker runs. Do not compare
+just the fastest and slowest pair: one slow machine can skew that result.
+
+```text
+Worker index      0     1     2     3
+Rail 0 leaf       A     C     A     C
+Rail 1 leaf       B     D     B     D
+
+Same leaves       (0,2) (1,3)
+Different leaves  (0,1) (0,3) (1,2) (2,3)
+```
+
+Rehearse without a cluster using the real inventory command on synthetic devices:
+
+```sh
+python3 -B test/verify-reporting.py bin/agent --placement-example |
+  python3 -B scripts/compare-rails.py --placement-pairs
+```
+
+The whole group reports `status: different`. Only `placement.status: candidate`
+returns `same` and `different` arrays of zero-based input indexes. They describe
+this snapshot only. Regenerate after any change or expiry. This is not a
+four-worker benchmark, launch plan, scheduler policy or prediction of hop count.
+
+For real inputs, use the [private comparison request](#input-contract) and
+the [grant checks](#run-an-opt-in-nic-filter-trial) below. If you have an approved
+[SHARP snapshot](sharp-leaves.md), you can fill missing leaf IDs before comparing.
+Do not invent rail numbers from interface names. Require:
+
+- Exactly four distinct workers and at least two required rails. Within each
+  worker, the required rails use distinct leaves. Two pairs match on **every**
+  requested rail. The two groups share **no** leaves. A shared-switch fabric
+  or partial overlap is not this experiment.
+- The same ordered GPU and NIC PCI grants, local adapter mapping, PCI-to-rail
+  layout and [attested NCCL settings](#compare-rail-identity-without-changing-ports).
+  Grant only the paired NICs. Hold workload, XML, rank order, message sizes and
+  competing load fixed independently; the tool cannot verify them at launch.
+- Each worker's `podUID` and all three `peerPodUIDs` in `peerInstances` order.
+  Recheck authority, capacity and reachability for each real run. A missing
+  mapping or stale grant must not turn into a placement preference.
+
+When `placement.status` is `withheld`, check its reason and the top-level
+status. Do not launch from this output. The existing worker plans still require
+matching leaves; do not use them or the fixed-placement `pair` command for this
+contrast. The operator runs each pair separately, interleaves repeats and checks
+correctness, actual endpoints and isolated port deltas. Compare each worker's
+same-leaf result against its two other peers. Report failures, time including
+queue and retries, and variation across repeats. A difference in this small
+sample is a reason to investigate, not evidence for a scheduling default.
+
 ## Run an opt-in NIC filter trial
 
 Only for a symmetric, exclusive GPU job, set `workload` to the current job
@@ -171,8 +225,8 @@ worker 2: r0=6, r1=7     =mlx5_ib6:1,mlx5_ib7:1       =mlx5_ib6:1:0,mlx5_ib7:1:1
 ```
 
 Use the same [input contract](#input-contract), grants and exact peer checks
-as above. For this experiment only, every worker must add an `nccl` object
-inside its `grant`. The synthetic example supplies these declarations:
+as above. Rail identity, cross-NIC and placement comparisons require each
+worker's `grant.nccl` object. The synthetic example supplies these declarations:
 
 ```json
 {"version":"2.32.7","net":"built-in-ib","crossNic":2,"unmerged":true,"singlePlaneVerified":true,

@@ -36,6 +36,12 @@ UID: the same target must keep its value after the reorder and receive no
 value after replacement. A replay verifies evidence handling; use the [hardware pilot](aks-infiniband-pilot.md)
 for performance claims.
 
+For placement changes, replay [the four-worker case](rail-comparison.md#compare-worker-placement).
+Require two matching pairs, four disjoint comparisons and no worker filters.
+Change one leaf or replace just one Pod and check that no pair list survives.
+For device constraints, run the [gate-off and gate-on scheduler cases](../VALIDATION.md#scheduler-validation);
+test each request alone so the other selector cannot mask a missing guard.
+
 ### When changing the benchmark, NCCL version or capture format
 
 Run [the rank rehearsal](nccl-trial.md#rehearse-before-reserving-gpus) as well as

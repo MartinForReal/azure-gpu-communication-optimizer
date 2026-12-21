@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
+from itertools import combinations
 import json
 import os
 import re
@@ -96,7 +97,46 @@ def traffic(worker, ports, rails, reference):
         return None
 
 
-def compare(request):
+def placement_pairs(request, result, rows):
+    # A pair is a control only if every requested rail agrees. A different
+    # pair must not share even a subset of the leaves with the control.
+    withheld = {'status': 'withheld', 'reason': 'no_balanced_contrast'}
+    rails, workers = request['requiredRails'], request['workers']
+    if len(rows) != 4 or len(rails) < 2 or any(len(set(row)) != len(rails) for row in rows):
+        return withheld
+    same, different = [], []
+    for a, b in combinations(range(4), 2):
+        if rows[a] == rows[b]:
+            same.append([a, b])
+        elif set(rows[a]).isdisjoint(rows[b]):
+            different.append([a, b])
+        else:
+            return withheld
+    if len(same) != 2:
+        return withheld
+
+    # Validate local pairing within each matching group. Never offer an HCA
+    # filter across different leaves, or change the worker-plan gate.
+    local_layouts = set()
+    for pair in same:
+        plan = trial_plan([workers[i] for i in pair], rails)
+        if plan['status'] != 'candidate':
+            return plan
+        local_layouts.update(w['hcaFilter'] for w in plan['workers'])
+    baseline = workers[0]['grant']
+    settings = attested_nccl_settings(baseline)
+    if (settings is None or len(local_layouts) != 1 or len(baseline['nicPCI']) != len(rails)
+            or len({w['pciMap']['railProfile'] for w in workers}) != 1
+            or any(w['grant'][key] != baseline[key] for w in workers for key in ('gpuPCI', 'nicPCI'))
+            or any(attested_nccl_settings(w['grant']) != settings for w in workers)):
+        return {'status': 'withheld', 'reason': 'unmatched_controls'}
+    plan = check_grants(request, result, {'status': 'candidate', 'same': same, 'different': different})
+    if plan['status'] == 'candidate' and not current_pods(workers):
+        return {'status': 'withheld', 'reason': 'unverified_pods'}
+    return plan
+
+
+def compare(request, *, placement=False):
     rails, workers = request['requiredRails'], request['workers']
     if not valid_rails(rails):
         return unknown('invalid_required_rails')
@@ -148,6 +188,8 @@ def compare(request):
     differences = [i for i, column in enumerate(zip(*rows)) if len(set(column)) > 1]
     result = {'status': 'different' if differences else 'match', 'differentRailIndexes': differences,
               'expiresAt': min(deadlines).isoformat()}
+    if placement:
+        result['placement'] = placement_pairs(request, result, rows)
     if any('before' in w for w in workers):
         result['traffic'] = [traffic(w, ports, rails, reference) for w, ports in zip(workers, inventories)]
     return result
@@ -159,8 +201,13 @@ def suggest(request, result, options):
     workers = request['workers']
     plan = trial_plan(workers, request['requiredRails'], tag_rails=options.suggest_rail_ids,
                       require_reduction=options.require_reduction)
+    return check_grants(request, result, plan)
+
+
+def check_grants(request, result, plan):
     if plan['status'] != 'candidate':
         return plan
+    workers = request['workers']
     now = datetime.now(timezone.utc)
     deadline = timestamp(result['expiresAt'])
     cohort = {worker['instance'] for worker in workers}
@@ -180,7 +227,7 @@ def suggest(request, result, options):
                 return {'status': 'withheld', 'reason': 'unverified_allocation'}
             deadline = min(deadline, interval(grant['observedAt'], grant['expiresAt'], now),
                            timestamp(grant['observedAt']) + timedelta(minutes=3))
-    except (KeyError, ValueError, TypeError, OverflowError):
+    except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
         return {'status': 'withheld', 'reason': 'invalid_allocation_evidence'}
     if deadline <= now:
         return {'status': 'withheld', 'reason': 'expired_allocation'}
@@ -188,21 +235,26 @@ def suggest(request, result, options):
     return plan
 
 
+def current_pods(workers):
+    # Check the whole cohort before returning anything, including a peer that
+    # was rescheduled on the same machine during the same workload attempt.
+    pods = {w['instance']: w['grant'].get('podUID') for w in workers}
+    if not all(valid_id(uid) for uid in pods.values()) or len(set(pods.values())) != len(pods):
+        return False
+    for worker in workers:
+        grant = worker['grant']
+        if grant.get('peerPodUIDs') != [pods[peer] for peer in grant['peerInstances']]:
+            return False
+    return True
+
+
 def select_worker(request, result):
     plan = result['trial']
     if (plan['status'] != 'candidate' or 'NCCL_IB_HCA' in os.environ
             or os.environ.get('AGCO_TRIAL_WORKLOAD') != request['workload']
-            or datetime.now(timezone.utc) >= timestamp(result['expiresAt'])):
+            or datetime.now(timezone.utc) >= timestamp(result['expiresAt'])
+            or not current_pods(request['workers'])):
         return None
-    # Check the whole cohort before returning anything, including a peer that
-    # was rescheduled on the same machine during the same workload attempt.
-    pods = {w['instance']: w['grant'].get('podUID') for w in request['workers']}
-    if not all(valid_id(uid) for uid in pods.values()) or len(set(pods.values())) != len(pods):
-        return None
-    for worker in request['workers']:
-        grant = worker['grant']
-        if grant.get('peerPodUIDs') != [pods[peer] for peer in grant['peerInstances']]:
-            return None
     target = os.environ.get('AGCO_TRIAL_INSTANCE')
     pod_uid = os.environ.get('AGCO_TRIAL_POD_UID')
     for worker, advice in zip(request['workers'], plan['workers'], strict=True):
@@ -291,6 +343,8 @@ class TrialParser(argparse.ArgumentParser):
 if __name__ == '__main__':
     parser = TrialParser(description=__doc__)
     trial = parser.add_mutually_exclusive_group()
+    trial.add_argument('--placement-pairs', action='store_true',
+                       help='compare two matched pairs across four workers; no launch plan or HCA filter')
     trial.add_argument('--suggest-hcas', action='store_true',
                        help='limit a verified trial to GPU-local allocated HCAs')
     trial.add_argument('--suggest-rail-ids', action='store_true',
@@ -321,7 +375,9 @@ if __name__ == '__main__':
         parser.error('--require-reduction requires --suggest-hcas')
     try:
         request = read_input(sys.stdin.buffer)
-        result = compare(request)
+        result = compare(request, placement=args.placement_pairs)
+        if args.placement_pairs:
+            result.setdefault('placement', {'status': 'withheld', 'reason': 'no_verified_leaves'})
         if experiment:
             result['trial'] = suggest(request, result, args)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):

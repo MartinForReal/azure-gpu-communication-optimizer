@@ -25,10 +25,26 @@ not who creates the claim. AGCO does neither job.
 
 ## Choose a rule only if pairing is missing
 
-For **one exclusive full GPU and one exclusive IB adapter** on a verified
-NDv5 layout, use two requests in **one** claim. Independent claims cannot
-share this constraint. If both drivers expose the same trusted locality key,
-use `matchAttribute` on that key directly. Otherwise:
+For **one exclusive full GPU and one exclusive IB adapter**, use two requests
+in **one** claim. Independent claims cannot share a `matchAttribute` constraint.
+
+**Trusted PCIe roots:** use [pcie-root-v1](../examples/pcie-root.json) only
+when both drivers publish the [standard `resource.kubernetes.io/pcieRoot`](https://kubernetes.io/docs/reference/node/dra-standard-device-attributes/)
+and you have verified its meaning on this platform. Both requests require a
+`pci<domain>:<bus>` string because two empty strings would also compare equal.
+The scheduler compares the roots directly, without an alpha gate or a mapping
+from endpoint addresses. A shared root does not prove exact PCIe neighbors or
+GPUDirect RDMA.
+
+The NIC must also report `dra.net/rdma: true` and `dra.net/encapsulation: infiniband`.
+[DRANET v1.6.0](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/pkg/inventory/db.go#L983-L1002)
+gets encapsulation from a network interface and publishes the root only if
+discovery succeeds. An IB-only virtual function (VF) can lack that interface.
+The [GB300 sample](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/examples/azure_aks_examples/gb300/resourceslice-dranet.yaml)
+reports RDMA and a PCI address but neither encapsulation nor `pcieRoot`. The
+strict template excludes a VF missing **either** field.
+
+If guest roots are missing or misleading on a verified NDv5 layout:
 
 - **Any compatible pair:** the [derived example](../examples/ndv5-derived.json)
   maps each driver's guest PCI address to a group with CEL. The scheduler
@@ -79,9 +95,10 @@ constraint per pair, for example `[gpu-a, nic-a]` and `[gpu-b, nic-b]`.
 Do not put `count: 2` on both sides of one match: that requires all four
 devices to share a group. For a full node with every endpoint already granted,
 let NCCL use the topology to choose paths. DRA does not bind ranks to ports.
-Inter-node fabric eligibility is a separate check: where available, a shared
-`azure.dra.net/interconnectSubgroupId` selector can restrict the NICs of all
-workers to a chosen [IB fabric](https://github.com/kubernetes-sigs/dranet/tree/main/examples/azure_aks_examples).
+Across nodes, use [`azure.dra.net/interconnectSubgroupId`](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/pkg/cloudprovider/azure/azure.go)
+only to filter for subgroup membership where you have verified the mapping.
+A match does not establish IB fabric eligibility, identify a physical rail or
+leaf, or prove end-to-end reachability.
 
 ## Where can I add data?
 
@@ -181,8 +198,10 @@ and the [scheduler controls](../VALIDATION.md#scheduler-validation).
    kubectl --context "${CTX:?}" -n "${NS:?}" create --dry-run=server -o yaml -f examples/ndv5-derived.json
    ```
 
-   Confirm both `derivedAttributes` entries and `matchAttribute` survive.
-   A dry run alone does not test scheduling. If the gate is unavailable,
+   For the derived example, confirm both `derivedAttributes` entries and
+   `matchAttribute` survive. For `pcie-root-v1`, use `-f examples/pcie-root.json`
+   instead and check both requests' selectors and the root `matchAttribute`.
+   A dry run alone does not test scheduling. If `DRADerivedAttributes` is off,
    use the exact example or a driver-provided common attribute.
 3. Manage the chosen template with your workload deployment. Reference it
    in the **Pod spec**, for example under `spec.template.spec` of a Job:
@@ -193,7 +212,7 @@ and the [scheduler controls](../VALIDATION.md#scheduler-validation).
      node.kubernetes.io/instance-type: Standard_ND96isr_H100_v5
    resourceClaims:
    - name: pair
-     resourceClaimTemplateName: ndv5-derived  # or ndv5-exact
+     resourceClaimTemplateName: ndv5-derived  # or ndv5-exact, pcie-root-v1
    containers:
    - name: worker
      image: registry.k8s.io/pause:3.10  # replace with your workload

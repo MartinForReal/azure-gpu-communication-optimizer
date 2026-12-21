@@ -85,6 +85,12 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   inventories to operator evidence. Only an explicit request with current
   attested grants can produce a candidate NCCL filter. A filter is not a
   runtime setting, rank binding, placement policy or proof of a speedup.
+  An optional [SHARP input](docs/sharp-leaves.md) joins each supplied port GUID
+  to a single leaf; the operator still verifies provenance, time and scope.
+  Separately, [placement pairs](docs/rail-comparison.md#compare-worker-placement)
+  identify two within-group and four cross-group comparisons only for four
+  workers with matched controls and two disjoint groups of leaves. No placement
+  output may authorize a launch or relax the normal matching-leaf gate.
   The optional [rail-ID experiment](docs/rail-comparison.md#compare-rail-identity-without-changing-ports)
   varies NCCL rail identity while holding the HCA set fixed. [Worker output](docs/rail-comparison.md#select-a-worker-by-identity)
   selects one value by workload attempt, machine incarnation and worker Pod
