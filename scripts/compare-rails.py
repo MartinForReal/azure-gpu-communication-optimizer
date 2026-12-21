@@ -63,6 +63,8 @@ def index_ports(report, reference, seen_ids):
 
 def leaf_row(evidence, ports, rails):
     leaves = {}
+    if not isinstance(evidence['ports'], list):
+        raise TypeError('expected a port list')
     for record in evidence['ports']:
         rail = record['rail']
         if rail in leaves or rail not in ports:
@@ -197,7 +199,7 @@ def compare(request, *, placement=False):
         rows = [leaf_row(w['evidence'], ports, rails) for w, ports in zip(workers, inventories)]
         if not all(valid_id(leaf) for row in rows for leaf in row):
             evidence_error = unknown('missing_leaf')
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError):
         evidence_error = unknown('invalid_evidence_join')
     if '1: DOWN' in states:
         # A definite exclusion still stands if another worker lacks a map.

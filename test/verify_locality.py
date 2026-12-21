@@ -382,8 +382,10 @@ def check_comparison(report, other_report, example):
         compare('unknown', workers=[a, invalid])
 
     # Fail closed for malformed input without reflecting the source in logs.
+    malformed = deepcopy(request)
+    malformed['workers'][0]['evidence']['ports'] = None
     for raw in ('{"private-leaf":', 'null', '{"workers":[]}', '{"private-leaf":1,"private-leaf":2}',
-                '{"fabric":"wrong",' + json.dumps(request)[1:], '[]' * 200):
+                '{"fabric":"wrong",' + json.dumps(request)[1:], '[]' * 200, json.dumps(malformed)):
         result = subprocess.run(COMMAND, input=raw, capture_output=True, text=True, timeout=10)
         if result.returncode != 2 or result.stdout or result.stderr != 'invalid comparison input\n':
             raise RuntimeError('malformed input was accepted or leaked diagnostics')
