@@ -28,6 +28,10 @@ class Mode(NamedTuple):
     def inspect_groups(self):
         return self.experiment == 'rail' or self.compare_cross_nic
 
+    @property
+    def pairing(self):
+        return self.experiment == 'pairing'
+
 
 MODES = {
     'baseline': Mode('xml', None, False),
@@ -37,6 +41,8 @@ MODES = {
     'rail-candidate': Mode('rail', 'candidate', True, tagged=True),
     'cross-control': Mode('cross', 'control', True, cross_nic=2),
     'cross-candidate': Mode('cross', 'candidate', True, cross_nic=0),
+    'pairing-control': Mode('pairing', 'control', True),
+    'pairing-candidate': Mode('pairing', 'candidate', True),
 }
 
 
@@ -49,14 +55,23 @@ def require(condition, code):
         raise Withheld(code)
 
 
-def reference_devices():
+def reference_xml():
     xml = (ROOT / 'profiles/ndv5-topo.xml').read_bytes()
     if hashlib.sha256(xml).hexdigest() != PROFILE['sha256']:
         raise ValueError('reference digest')
+    return ElementTree.fromstring(xml)
+
+
+def reference_devices():
     kinds = {'0x030200': 'gpu', '0x020700': 'ib'}
     return {dev.get('busid'): (kinds[dev.get('class')], f'ndv5-{i:02}')
-            for i, bridge in enumerate(ElementTree.fromstring(xml).findall('cpu/pci'), 1)
+            for i, bridge in enumerate(reference_xml().findall('cpu/pci'), 1)
             for dev in bridge.findall('pci')}
+
+
+def valid_rate(rate):
+    return isinstance(rate, str) and re.fullmatch(
+        r'[1-9][0-9]{0,3}(?:\.[0-9]+)? Gb/sec(?: \([1-9][0-9]?X [A-Z0-9]+\))?', rate)
 
 
 def valid_id(value):
@@ -115,13 +130,47 @@ def check_granted_devices(grant, size, snapshot):
     return by_rail
 
 
+def ordered_pairs(plan):
+    """The two verified local pairs in the operator's claimed CUDA order."""
+    devices = reference_devices()
+    nics = {devices[nic][1]: nic for nic in plan['nics']}
+    return [(gpu, nics[devices[gpu][1]]) for gpu in plan['pairing']['gpuOrder']]
+
+
+def pairing_gpu(plan):
+    # Only the focus worker's negative control uses its other granted GPU.
+    selected = plan['pairing']
+    rail = selected['railIndex']
+    if selected['focus'] and MODES[plan['mode']].arm == 'control':
+        rail = 1 - rail
+    binding, = ((i, gpu) for i, (gpu, nic) in enumerate(ordered_pairs(plan)) if plan['nics'][nic]['rail'] == rail)
+    return binding
+
+
 def check_plan(plan, mode, identity, size, snapshot, start):
     require(type(plan['schema']) is int and plan['schema'] == 1
             and all(re.fullmatch('[a-f0-9]{64}', plan[k]) for k in ('cohort', 'placement'))
             and plan['target'] == identity and plan['mode'] == mode, 'wrong_target_or_arm')
     require(start < timestamp(plan['expiresAt']) <= start + timedelta(minutes=3), 'invalid_window')
-    by_rail = check_granted_devices(plan, size, snapshot)
     policy = MODES[mode]
+    if policy.pairing:
+        # A single rank selects one of two complete, already granted pairs.
+        # Check the reserve pair too. Both bridges must share one XML CPU.
+        require(size == 1 and len(plan['nics']) == 2 and type(plan['crossNic']) is int and plan['crossNic'] == 2,
+                'wrong_pairing_layout')
+        by_rail = check_granted_devices(plan, 2, snapshot)
+        endpoints = plan['gpus'].keys() | plan['nics'].keys()
+        require(any(endpoints <= {dev.get('busid') for dev in cpu.findall('pci/pci')}
+                    for cpu in reference_xml().findall('cpu')), 'different_profile_cpus')
+        require(valid_rate(plan['linkRate']) and all(snapshot['devices'][pci]['ports'][0].get('rate')
+                == plan['linkRate'] for pci in plan['nics']), 'link_changed')
+        selected = plan['pairing']
+        rail, order = selected['railIndex'], selected['gpuOrder']
+        require(type(selected['focus']) is bool and type(rail) is int and rail in (0, 1)
+                and isinstance(order, list) and len(order) == 2 and set(order) == plan['gpus'].keys()
+                and plan['hcaFilter'] == '=' + by_rail[rail], 'wrong_pairing_selection')
+        return
+    by_rail = check_granted_devices(plan, size, snapshot)
     ports = [f'{by_rail[i]}:{i}' if policy.tagged else by_rail[i] for i in range(size)]
     expected = '=' + ','.join(ports) if policy.filtered else None
     require(plan['hcaFilter'] == expected and (policy.experiment == 'prune' or size >= 2), 'wrong_filter')

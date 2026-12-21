@@ -86,6 +86,38 @@ def ring_paths(rows, policy, rails):
     return channels
 
 
+def check_pairing(base, observe):
+    observed = {'PIX': 0, 'PHB': 0}
+    for cpu in base.findall('cpu'):
+        bdfs = {endpoint.attrib['busid'] for endpoint in cpu.findall('pci/pci')}
+        group = [slot for slot in SLOTS if set(PAIRS[slot]) <= bdfs]
+        if len(group) != 4:
+            raise RuntimeError('expected four reference pairs within each XML CPU group')
+        # Hold each HCA fixed while changing only the GPU. Using each HCA in
+        # turn tests both directions of every same-CPU crossover.
+        for net in group:
+            for gpu in [net] + [slot for slot in group if slot != net]:
+                tree = deepcopy(base)
+                keep = {PAIRS[gpu][0], PAIRS[net][1]}
+                for bridge in tree.findall('cpu/pci'):
+                    for endpoint in bridge.findall('pci'):
+                        if endpoint.attrib['busid'] not in keep:
+                            bridge.remove(endpoint)
+                # Rank 0 is the only modeled local participant; the remote
+                # rank of the two-node job is not modeled. Preserve device IDs.
+                tree.find('.//gpu').set('rank', '0')
+                kind, modes = ('PIX', '1:1') if gpu == net else ('PHB', '0:0')
+                expected = f'0 {gpu} {net} {kind} {modes}'
+                rows = observe(tree, 'pairing')
+                if rows != [expected]:
+                    raise RuntimeError(f'GPU {gpu}, fixed NET {net}: expected {expected!r}; got {rows!r}')
+                observed[kind] += 1
+    if observed != {'PIX': 8, 'PHB': 24}:
+        raise RuntimeError(f'incomplete pairing crossover: {observed}')
+    print(f"PASS: fixed NET, one local GPU: {observed['PIX']}/8 paired PIX (send/receive GDR enabled); "
+          f"{observed['PHB']}/24 ordered same-CPU non-local PHB (both disabled)")
+
+
 def check(exe, tmp):
     def observe(tree, *args):
         model = tmp / 'system.xml'
@@ -134,6 +166,8 @@ def check(exe, tmp):
     if not all(c[0] != c[-1] for c in grouped):
         raise RuntimeError('expected distinct NETs on the same synthetic rail')
     print('PASS: changing group membership changed strict search on all eight channels')
+
+    check_pairing(topology(), observe)
 
 
 if __name__ == '__main__':

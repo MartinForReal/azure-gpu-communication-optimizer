@@ -23,6 +23,7 @@ static const struct worker_pair {
     {"000B:00:00.0", "mlx5_ib6", "/sys/devices/pci0107:00/0107:00:00.0", 7, 0x6b},
 };
 static const struct worker_pair *pair;
+static unsigned char worker;
 
 // A handle distinct from the ordinal; a byte of simulated device memory.
 static const CUdevice gpu = 43;
@@ -57,8 +58,11 @@ CUresult cuDeviceGet(CUdevice *dev, int ordinal)
     *dev = gpu;
     if (getenv("WORKER_FIXTURE")) {
         const char *mask = getenv("CUDA_VISIBLE_DEVICES");
-        if (!mask || strcmp(mask, "7,6") || ordinal < 0 || ordinal > 1)
+        const char *host = getenv("WORKER_FIXTURE");
+        if (!mask || strcmp(mask, "7,6") || ordinal < 0 || ordinal > 1 ||
+            (strcmp(host, "1") && strcmp(host, "2")))
             return CUDA_ERROR_INVALID_DEVICE;
+        worker = host[0] - '0';
         pair = &worker_pairs[ordinal];
         return CUDA_SUCCESS;
     }
@@ -71,7 +75,7 @@ CUresult cuDeviceGetUuid_v2(CUuuid *id, CUdevice dev)
     for (int i = 0; i < 16; i++)
         id->bytes[i] = i * 17;
     if (pair)
-        *id = (CUuuid){.bytes = {[3] = 1, [6] = 0x40, [8] = (char)0x80, [15] = pair->uuid_tail}};
+        *id = (CUuuid){.bytes = {[3] = worker, [6] = 0x40, [8] = (char)0x80, [15] = pair->uuid_tail}};
     if (scenario("uuid-mismatch"))
         id->bytes[15] ^= 1;
     if (scenario("zero-uuid-reply"))
@@ -281,7 +285,7 @@ int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union ibv_gi
     *gid = (union ibv_gid){.raw = {0xfe, 0x80, 0, 0, 0, 0, 0, 0,
                                    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
     if (pair)
-        *gid = (union ibv_gid){.raw = {0xfe, 0x80, [15] = pair->guid_tail}};
+        *gid = (union ibv_gid){.raw = {0xfe, 0x80, [15] = pair->guid_tail + 100 * (worker - 1)}};
     if (scenario("prefix"))
         gid->raw[7] = 1;
     if (scenario("guid"))

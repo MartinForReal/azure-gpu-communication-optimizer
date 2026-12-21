@@ -90,25 +90,53 @@ static ncclResult_t inspect(ncclTopoSystem* system, bool ring) {
   return ncclSuccess;
 }
 
-static ncclResult_t run(const char* path, bool ring) {
+static ncclResult_t inspectPairing(ncclTopoSystem* system) {
+  if (system->nHosts != 1 || system->nodes[GPU].count != 1 || system->nodes[NET].count != 1 ||
+      system->nodes[NVS].count != 0) {
+    fprintf(stderr, "Expected one host, one GPU, one NET and no NVSwitch\n");
+    return ncclInvalidArgument;
+  }
+  // Model only the local rank of a two-node job. There is no second local
+  // GPU for PXN and no remote topology or transport to initialize.
+  system->inter = 1;
+  NCCLCHECK(ncclTopoComputePaths(system, nullptr));
+  const auto& gpu = system->nodes[GPU].nodes[0];
+  int64_t netId;
+  int dev, n;
+  NCCLCHECK(ncclTopoGetLocalNet(system, gpu.gpu.rank, 0, &netId, &dev));
+  NCCLCHECK(ncclTopoIdToIndex(system, NET, netId, &n));
+  ncclTopoGdrMode send, receive;
+  NCCLCHECK(ncclTopoCheckGdr(system, gpu.gpu.rank, netId, 1, &send));
+  NCCLCHECK(ncclTopoCheckGdr(system, gpu.gpu.rank, netId, 0, &receive));
+  printf("%d %d %d %s %d:%d\n", gpu.gpu.rank, gpu.gpu.dev, dev,
+         topoPathTypeStr[gpu.paths[NET][n].type], send, receive);
+  return ncclSuccess;
+}
+
+enum class Model { Paths, Ring, Pairing };
+
+static ncclResult_t run(const char* path, Model model) {
   ncclXml* xml = nullptr;
   ncclTopoSystem* system = nullptr;
   NCCLCHECK(xmlAlloc(&xml, NCCL_TOPO_XML_MAX_NODES));
   ncclResult_t result = ncclTopoGetXmlFromFile(path, xml, 1);
   if (result == ncclSuccess) result = ncclTopoGetSystemFromXml(xml, &system, 0);
   free(xml);
-  if (result == ncclSuccess) result = inspect(system, ring);
+  if (result == ncclSuccess) {
+    result = model == Model::Pairing ? inspectPairing(system) : inspect(system, model == Model::Ring);
+  }
   if (system) ncclTopoFree(system);
   return result;
 }
 
 int main(int argc, char** argv) {
-  if (argc == 2) return run(argv[1], false) != ncclSuccess;
+  if (argc == 2) return run(argv[1], Model::Paths) != ncclSuccess;
+  if (argc == 3 && !strcmp(argv[2], "pairing")) return run(argv[1], Model::Pairing) != ncclSuccess;
   if ((argc != 3 && argc != 4) || strcmp(argv[2], "ring")) return 2;
   // 'ring' alone exercises the compiled default in a fresh process.
   if (argc == 4) {
     if (strcmp(argv[3], "0") && strcmp(argv[3], "2")) return 2;
     crossNic = argv[3];
   }
-  return run(argv[1], true) != ncclSuccess;
+  return run(argv[1], Model::Ring) != ncclSuccess;
 }

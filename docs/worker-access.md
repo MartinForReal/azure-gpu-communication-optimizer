@@ -5,6 +5,10 @@ copies the tools.** This optional source kit is for the [split-Pod
 trial](pod-groups.md). The released AGCO node agent [mounts the topology
 XML](../injector.go) with `noexec`. It does not mount or run a checker.
 
+For a [fixed-port pairing experiment](pairing-trial.md), use only the staging
+step below. The benchmark wrapper calls the same native probe for both GPUs;
+it uses a different plan, not this split-Pod `--grant` command.
+
 ```text
 Trusted operator                  One worker Pod
 ----------------                  -----------------------------------------

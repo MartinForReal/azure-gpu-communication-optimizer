@@ -94,4 +94,5 @@ echo "PASS: $checks synthetic access probe cases (no hardware)"
 # Supply AGENT CHECKER [--mpi] to include the operator and worker commands.
 if [ "$#" -gt 0 ]; then
     python3 -B test/verify-worker-access.py "$@" --driver-fixture "$work/fixture"
+    python3 -B test/verify-pairing.py "$1" --driver-fixture "$work/fixture"
 fi

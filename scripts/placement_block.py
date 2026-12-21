@@ -1,11 +1,12 @@
-"""Compare all six pairs of one retained quartet. Historical evidence only."""
+"""Replay a complete block varying worker placement or local GPU pairing, never both."""
 
 from datetime import datetime, timezone
 
 from nccl_channels import NCCL_VERSION
-from rail_evidence import compare_at, local_grant, placement_id
-from trial_profile import require, timestamp
-from trial_report import analyze_ranks, roster
+from pairing_trial import pairing_plans
+from rail_evidence import compare_at, fingerprint, local_grant, placement_id
+from trial_profile import MODES, require, timestamp
+from trial_report import analyze_ranks, connector_delta, roster
 from trial_worker import load
 
 
@@ -60,11 +61,10 @@ def participants(grants, workload, ranks):
     return owners
 
 
-def placement(root):
-    names = [f'run-{i}' for i in range(1, 7)]
+def captures(root, count):
+    """Use the actual capture interval, not the time of replay, for historical checks."""
+    names = [f'run-{i}' for i in range(1, count + 1)]
     require({p.name for p in root.iterdir()} == set(names), 'incomplete_block')
-    runs, samples = [], {}
-    attempts, communicators = set(), set()
     previous_end = None
     for name in names:
         folder = root / name
@@ -75,14 +75,21 @@ def placement(root):
         end = max(timestamp(r.record['endedAt']) for r in ranks.values())
         require((previous_end is None or previous_end <= start) and end <= datetime.now(timezone.utc),
                 'invalid_run_order')
-        result = compare_at(request, start, placement=True)
-        require(result.get('placement', {}).get('status') == 'candidate'
-                and end < timestamp(result['expiresAt']), 'unverified_placement')
         if previous_end is not None:
             require(all(timestamp(observation['observedAt']) >= previous_end
                         for worker in request['workers'] for observation in (worker, worker['grant'])),
                     'reused_observation')
         previous_end = end
+        yield request, ranks, start, end
+
+
+def placement(root):
+    runs, samples = [], {}
+    attempts, communicators = set(), set()
+    for request, ranks, start, end in captures(root, 6):
+        result = compare_at(request, start, placement=True)
+        require(result.get('placement', {}).get('status') == 'candidate'
+                and end < timestamp(result['expiresAt']), 'unverified_placement')
         grants = cohort_grants(request)
         layout = (placement_id(request), grants)
         if not runs:
@@ -120,3 +127,80 @@ def placement(root):
                          railTraffic=sorted(traffic, key=lambda t: (t['fromWorker'], t['railIndex']))))
     return dict(kind='nccl_placement_block', status='observed', scope='one_quartet', reasons=[],
                 runs=runs, rows=contrasts(samples, same))
+
+
+def endpoint(run, ranks, rank, rail):
+    worker = run.report['workers'][ranks[rank].worker]
+    path, = worker['paths']
+    port, = (p for p in worker['ports'] if p['railIndex'] == rail)
+    require(path['sendSlots'] == path['receiveSlots'] == [port['slot']]
+            and port['txBytes'] and port['rxBytes'], 'incomplete_pairing_traffic')
+    sends, receives = [], []
+    for (_, _, src, dst), ends in run.edges.items():
+        if src == rank:
+            sends.append(ends['send'].gdr)
+        if dst == rank:
+            receives.append(ends['receive'].gdr)
+    return dict(gpuSlot=path['gpuSlot'], portSlot=port['slot'], txBytes=port['txBytes'], rxBytes=port['rxBytes'],
+                send=len(sends), receive=len(receives), gdrSend=sum(sends), gdrReceive=sum(receives))
+
+
+def pairing_observation(run, ranks, focus, rail, arm):
+    # Only the focus control can be nonlocal or stage instead of using GDR.
+    allowed = {'nonlocal_port', 'non_gdr_channel'} if arm == 'control' else set()
+    require(run.edges and set(run.report['reasons']) <= allowed and run.report['topology'] == 'reference',
+            'inconclusive_pairing')
+    active = endpoint(run, ranks, focus, rail)
+    peer = endpoint(run, ranks, 1 - focus, rail)
+    require((active['gpuSlot'] == active['portSlot']) == (arm == 'candidate')
+            and peer['gpuSlot'] == peer['portSlot'] and peer['send'] == peer['gdrSend']
+            and peer['receive'] == peer['gdrReceive'], 'wrong_pairing_path')
+    return dict(railIndex=rail, arm=arm, focus=active, peer=peer)
+
+
+def pairing_contrast(rail, control, candidate):
+    rows = []
+    for a, b in zip(control.report['rows'], candidate.report['rows'], strict=True):
+        rows.append(dict(bytes=a['bytes'], nonlocalUs=a['timeUs'], localUs=b['timeUs'],
+                         timeChangePct=round(100 * (b['timeUs'] / a['timeUs'] - 1), 3),
+                         nonlocalBusBw=a['busBw'], localBusBw=b['busBw']))
+    delta = connector_delta(control.edges, candidate.edges)
+    return dict(railIndex=rail, connectorDelta=delta, rows=rows)
+
+
+def pairing(root):
+    """Reverse GPU roles on the other port; never select just the favorable rail."""
+    runs, samples = [], {}
+    attempts, communicators = set(), set()
+    for request, ranks, start, end in captures(root, 4):
+        mode = ranks[0].record['mode']
+        require(len(ranks) == 2 and MODES[mode].pairing, 'wrong_pairing_layout')
+        # Reconstruct exactly what could have been issued then, using both
+        # independently supplied host snapshots. No live clock override.
+        plans = pairing_plans(request, mode, start)
+        layout = (placement_id(request), cohort_grants(request), request['pairing']['focusPodUID'])
+        setup = {}
+        for rank, rec in ranks.items():
+            record = rec.record
+            instance = record['target']['instance']
+            require(instance in plans and fingerprint(record['plan']) == fingerprint(plans[instance])
+                    and end < timestamp(plans[instance]['expiresAt']), 'unmatched_pairing_plan')
+            setup[rank] = (instance, record['setupSha256'], record['xmlPath'])
+        if not runs:
+            reference, settings = layout, setup
+        require(layout == reference, 'changed_placement')
+        require(setup == settings, 'changed_setup')
+        run = analyze_ranks(ranks)
+        communicator = int(run.communicator, 16)
+        require(run.workload not in attempts and communicator not in communicators, 'reused_attempt')
+        attempts.add(run.workload)
+        communicators.add(communicator)
+        focus, = (rank for rank, r in ranks.items() if r.record['plan']['pairing']['focus'])
+        rail = request['requiredRails'].index(request['pairing']['rail'])
+        key = rail, MODES[mode].arm
+        require(key not in samples, 'duplicate_pairing_arm')
+        runs.append(pairing_observation(run, ranks, focus, *key))
+        samples[key] = run
+    rails = [pairing_contrast(i, samples[i, 'control'], samples[i, 'candidate']) for i in range(2)]
+    return dict(kind='nccl_pairing_block', status='observed', scope='one_port_at_a_time', reasons=[],
+                focusRank=focus, runs=runs, rails=rails)

@@ -1,7 +1,6 @@
 """Rehearse one complete placement block with synthetic workers and real rank wrappers."""
 
 import argparse
-from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
@@ -15,6 +14,7 @@ from tempfile import TemporaryDirectory
 trial = runpy.run_path(str(Path(__file__).with_name('verify-trial.py')))
 call, rehearse, fixture_file = (trial[key] for key in ('call', 'rehearse', 'fixture_file'))
 TRIAL = trial['TRIAL']
+edited = trial['edited']
 
 
 def capture_block(agent, root, env):
@@ -39,24 +39,6 @@ def capture_block(agent, root, env):
         for src, name in zip(outputs[::-1] if i % 2 else outputs, ('left', 'right')):
             shutil.copytree(src, folder / name)
     return block
-
-
-@contextmanager
-def edited(changes):
-    def write(path, text):
-        if path.name == 'cohort.json':
-            path.write_text(text)
-        else:
-            fixture_file(path, text)
-
-    original = {p: p.read_text() for p in changes}
-    try:
-        for path, value in changes.items():
-            write(path, value if isinstance(value, str) else json.dumps(value))
-        yield
-    finally:
-        for path, text in original.items():
-            write(path, text)
 
 
 def inspect(block, env, failure=None):

@@ -8,6 +8,7 @@ import re
 
 
 NCCL_VERSION = '2.32.7'
+GDR_OVERRIDES = frozenset({'NCCL_NET_GDR_LEVEL', 'NCCL_IB_GDR_LEVEL', 'NCCL_NET_GDR_READ', 'NCCL_NET_GDR_C2C'})
 
 
 # src/debug.cc:358-393 samples the logging thread's CUDA device. Proxy threads
@@ -221,7 +222,7 @@ def _messages(text):
         yield process, cuda, message
 
 
-def parse_rank(text: str, *, require_plain_ib=False) -> dict:
+def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None) -> dict:
     """Return one rank's identity, optional HCA setting and NET records in log order.
 
     A complete Init is required. Discovery and local channels alone are not
@@ -232,6 +233,10 @@ def parse_rank(text: str, *, require_plain_ib=False) -> dict:
     selected = set()
     records = []
     for owner, cuda, message in _messages(text):
+        # A distance override is a different experiment even if the expected
+        # HCA is still selected (src/graph/paths.cc:295,542).
+        if fixed_hca is not None and message.partition(' ')[0] in GDR_OVERRIDES:
+            raise ValueError('unexpected GDR override')
         if ' - Init ' in message:
             match = _INIT.fullmatch(message)
             if (not match or init or match['cuda'] != cuda
@@ -249,7 +254,8 @@ def parse_rank(text: str, *, require_plain_ib=False) -> dict:
             # Generic ENV traces aren't the native plugin's once-only read
             # (src/transport/net_ib/init.cc:464-465). Still disqualify an
             # experiment that explicitly requires no override of any kind.
-            if require_plain_ib:
+            if require_plain_ib or (fixed_hca is not None and message.removeprefix(
+                    'NCCL_IB_HCA set by environment to ') not in (fixed_hca, fixed_hca + '.')):
                 raise ValueError('unexpected HCA override')
             continue
         elif message.startswith('NCCL_IB_HCA '):
@@ -288,9 +294,12 @@ def parse_rank(text: str, *, require_plain_ib=False) -> dict:
     nvml = _number(init['nvml'])
     ports = _ib_ports(summary, virtual) if summary is not None else {}
     # Check the complete discovery list before reducing it to selected paths.
-    if require_plain_ib and any(tag is not None or link != 'IB' for _, _, tag, link in ports.values()):
+    if (require_plain_ib or fixed_hca is not None) and any(
+            tag is not None or link != 'IB' for _, _, tag, link in ports.values()):
         raise ValueError('expected untagged native IB only')
     ib_ports = {f'{name}:{port}' for name, port, _, link in ports.values() if link == 'IB'}
+    if fixed_hca is not None and (hca_filter != fixed_hca or ib_ports != {fixed_hca.removeprefix('=')}):
+        raise ValueError('expected one fixed HCA')
     channels = []
     seen = set()
     for record in records:

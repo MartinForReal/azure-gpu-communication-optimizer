@@ -7,7 +7,7 @@ import json
 import re
 
 from locality_plan import attested_nccl_settings, trial_plan, valid_rails
-from trial_profile import PROFILE, counter_delta, reference_devices, timestamp, valid_id
+from trial_profile import PROFILE, counter_delta, reference_devices, timestamp, valid_id, valid_rate
 
 
 def interval(observation, expiry, now):
@@ -100,8 +100,7 @@ def matched_ports(inventories, rails):
     for rail in rails:
         ports = [inventory[rail][1] for inventory in inventories]
         rate = ports[0].get('rate')
-        if not isinstance(rate, str) or not re.fullmatch(
-                r'[1-9][0-9]{0,3}(?:\.[0-9]+)? Gb/sec(?: \([1-9][0-9]?X [A-Z0-9]+\))?', rate):
+        if not valid_rate(rate):
             return False
         if any(p.get('rate') != rate or p['adapter'] != ports[0]['adapter'] for p in ports[1:]):
             return False

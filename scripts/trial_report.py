@@ -11,7 +11,7 @@ from nccl_channels import NCCL_VERSION, connector_key, parse_graph, parse_rank
 from nccl_results import parse_results
 from trial_input import read_input
 from trial_profile import (MODES, PROFILE, Withheld, check_granted_devices, check_plan,
-                           counter_delta, require, timestamp, valid_id)
+                           counter_delta, pairing_gpu, require, timestamp, valid_id)
 from trial_worker import check_snapshot, evidence_bytes, load
 
 
@@ -82,13 +82,15 @@ def mapped_nics(record, placement):
 
 
 def read_rank(folder, record, reasons, placement):
+    policy = MODES[record['mode']]
+    plan = record['plan']
     try:
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
-        log = parse_rank(raw, require_plain_ib=placement is not None)
+        log = parse_rank(raw, require_plain_ib=placement is not None,
+                         fixed_hca=plan['hcaFilter'] if policy.pairing else None)
     except (OSError, ValueError):
         raise Withheld('invalid_rank_log') from None
     require(log['rank'] == record['rank'] and log['world'] == record['world'], 'wrong_rank_log')
-    policy = MODES[record['mode']]
     adapters = []
     if policy.inspect_groups or placement is not None:
         selected = sorted((n['rail'], n['port'].split(':')[0]) for n in mapped_nics(record, placement).values()
@@ -112,10 +114,12 @@ def read_rank(folder, record, reasons, placement):
         require(not graph['imported'] and not graph['fallback'] and graph['winners'] <= {0, cross},
                 'uncontrolled_graph')
         require(graph['groups'] is not None and not graph['conflict'], 'unknown_rail_groups')
-    plan = record['plan']
+    if policy.pairing:
+        require(not graph['policies'] and not graph['imported'] and not graph['fallback'], 'uncontrolled_graph')
+        require((log['cuda'], log['gpu']) == pairing_gpu(plan), 'rank_gpu_mismatch')
     if plan is not None:
         require(log['filter'] == plan['hcaFilter'], 'wrong_effective_filter')
-        if policy.filtered:
+        if policy.filtered and not policy.pairing:
             expected_ports = {n['port'] for n in plan['nics'].values() if n['rail'] is not None}
             if log['ibPorts'] != expected_ports:
                 reasons.add('hca_set_mismatch')
@@ -136,6 +140,7 @@ def inventory(folder, record, seen, used_gpus, placement):
     before, after = (read_input(io.BytesIO(evidence(folder / name, record)))
                      for name in ('before.json', 'after.json'))
     plan = record['plan']
+    pairing = MODES[record['mode']].pairing
     local_only = record['world'] == record['localSize']
     for snapshot in (before, after):
         check_snapshot(snapshot, record['sku'], local_only)
@@ -152,7 +157,7 @@ def inventory(folder, record, seen, used_gpus, placement):
                 observed, = snapshot['devices'][pci]['ports']
                 require(observed.get('rate') == nic['rate'] and
                         observed.get('rail', nic['railName']) == nic['railName'], 'link_changed')
-    if placement is not None:
+    if placement is not None or pairing:
         # A worker may see only the grant, but every visible NIC needs both
         # counter samples. An extra disappearing NIC cannot be assumed idle.
         visible = [{pci for pci, dev in view['devices'].items() if dev['kind'] == 'ib'}
@@ -171,7 +176,7 @@ def inventory(folder, record, seen, used_gpus, placement):
                 identities[pci] = uuid
                 gpus[pci] = slot
             continue
-        if local_only or (plan is not None and pci not in plan['nics']):
+        if local_only or (plan is not None and pci not in plan['nics'] and not pairing):
             continue
         port, = device['ports']
         name = f"{port['adapter']}:{port['number']}"
@@ -186,6 +191,8 @@ def inventory(folder, record, seen, used_gpus, placement):
         nic = nics.get(pci)
         ports[name] = dict(slot=slot, railIndex=nic['rail'] if nic else None,
                            send=0, receive=0, txBytes=None, rxBytes=None)
+        if pairing and nic and nic['rail'] != plan['pairing']['railIndex']:
+            ports[name]['heldOut'] = True
         if delta is not None:
             ports[name].update(delta)
     return gpus, ports, identities
@@ -256,7 +263,7 @@ def transport(ranks, logs, inventories, mode, reasons):
             if not all(any(p[direction] for p in rows) for direction in ('send', 'receive')):
                 reasons.add('missing_ib_channels')
             for port in rows:
-                if port['railIndex'] is not None and not (port['send'] or port['receive']):
+                if port['railIndex'] is not None and not port.get('heldOut') and not (port['send'] or port['receive']):
                     reasons.add('unused_required_rail')
                 if port['txBytes'] is None or port['rxBytes'] is None:
                     reasons.add('invalid_counter_interval')
@@ -289,7 +296,8 @@ def rail_traffic(ranks, edges, workers):
             txBytes=send_port['txBytes'], rxBytes=receive_port['rxBytes']))
         row['sendRanks'].add(src)
         row['receiveRanks'].add(dst)
-    required = {p['railIndex'] for worker in workers for p in worker['ports'] if p['railIndex'] is not None}
+    required = {p['railIndex'] for worker in workers for p in worker['ports']
+                if p['railIndex'] is not None and not p.get('heldOut')}
     if set(grouped) != {(src, 1 - src, rail) for rail in required for src in (0, 1)}:
         return None
     return [dict(row, sendRanks=sorted(row['sendRanks']), receiveRanks=sorted(row['receiveRanks']))
@@ -343,9 +351,12 @@ def analyze_ranks(ranks, *, placement_grants=None):
             rank = record['rank']
             log = logs[rank] = read_rank(folder, record, reasons, placement)
             process = result['processes'][rank]
+            # The pairing test alone selects a verified CUDA ordinal other
+            # than the local MPI rank. read_rank checked it against the plan.
             require(process.host == host and process.pid not in pids
                     and log['process'] == f'{host}:{process.pid}'
-                    and log['cuda'] == process.cuda == record['localRank'], 'wrong_rank_process')
+                    and log['cuda'] == process.cuda and (MODES[mode].pairing or process.cuda == record['localRank']),
+                    'wrong_rank_process')
             pids.add(process.pid)
             gpu = log['gpu']
             require(gpu in gpus and gpu not in used and result['gpus'][rank] == gpu, 'gpu_mismatch')
@@ -364,6 +375,10 @@ def analyze_ranks(ranks, *, placement_grants=None):
             reasons.add('conflicting_rail_groups')
         groups[target['instance']] = observed.pop() if len(observed) == 1 else None
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
+    if MODES[mode].pairing:
+        choices = [r.record['plan']['pairing'] for r in ranks.values()]
+        require(sum(c['focus'] for c in choices) == 1 and len({c['railIndex'] for c in choices}) == 1,
+                'mixed_pairing_design')
     if not result['correct']:
         reasons.add('incorrect_result')
     counts, workers, edges = transport(ranks, logs, inventories, mode, reasons)
@@ -423,6 +438,7 @@ def pair(control, candidate):
             'reused_attempt')
     a, b = before.report, after.report
     control_mode, candidate_mode = MODES[a['mode']], MODES[b['mode']]
+    require(not (control_mode.pairing or candidate_mode.pairing), 'pairing_block_required')
     mode = control_mode.experiment
     if mode == 'xml':
         matched = a['topology'] == 'absent' and b['topology'] == 'reference'

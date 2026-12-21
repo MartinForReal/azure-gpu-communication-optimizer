@@ -126,6 +126,12 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   Report both peer contrasts per anchor only with complete matching controls,
   distinct attempts and authorization covering every run. Never substitute
   this descriptive comparison for a scheduling result.
+  In the separate [pairing crossover](docs/pairing-trial.md) use two verified
+  pairs per worker but one MPI rank and one active HCA per host. Check both
+  granted GPU ordinals and NICs with the native probe. Hold both ports and the
+  peer GPU fixed, changing only the focus GPU in the benchmark child. Repeat
+  with the other port. Compare only complete four-run blocks. A deliberately
+  nonlocal control must never be a job recommendation or an ordinary filter.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 

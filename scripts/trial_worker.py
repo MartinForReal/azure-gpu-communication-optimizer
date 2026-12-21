@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import subprocess
 
+from nccl_channels import GDR_OVERRIDES
 from trial_input import MAX_INPUT_BYTES, read_input, worker_target
-from trial_profile import MODES, PROFILE, check_plan, reference_devices, require, timestamp, valid_id
+from trial_profile import (MODES, PROFILE, check_plan, ordered_pairs, pairing_gpu,
+                           reference_devices, require, timestamp, valid_id)
 
 
 ARGS = '-b 16M -e 1G -f 4 -g 1 -t 1 -w 5 -n 20 -c 1 -d float -o sum'.split()
@@ -68,12 +70,16 @@ def environment(folder, plan):
     policy = MODES[plan['mode']] if plan is not None else None
     if policy is not None:
         restricted.update(('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE', 'NCCL_NET'))
-        if policy.compare_cross_nic:
+        if policy.compare_cross_nic or policy.pairing:
             # This test needs live search. Imports skip it and dump paths can
             # collide across ranks or trigger a second XML load.
             external = {'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'}
             require(external.isdisjoint(env), 'graph_override')
             restricted.update(external)
+        if policy.pairing:
+            overrides = GDR_OVERRIDES | {'NCCL_CROSS_NIC'}
+            require(overrides.isdisjoint(env), 'transport_override')
+            restricted.update(overrides)
     config_files = []
     user_file = env.get('NCCL_CONF_FILE') or Path.home() / '.nccl.conf'
     for path in (Path(user_file), Path('/etc/nccl.conf')):
@@ -115,8 +121,27 @@ def evidence_bytes(path):
     return raw
 
 
+def confirm_pairing(probe, plan):
+    # Use the same native interface as agco-access. One MPI rank per worker,
+    # but two GPU ordinals. Never change or guess the worker's CUDA view.
+    require(probe.name == 'agco-access-probe' and probe.is_file() and os.access(probe, os.X_OK),
+            'invalid_access_probe')
+    for ordinal, (gpu, nic) in enumerate(ordered_pairs(plan)):
+        port = plan['nics'][nic]
+        uuid = 'GPU-' + plan['gpus'][gpu][4:].lower()
+        adapter = port['port'].removesuffix(':1')
+        line = f"2 {ordinal} {gpu} {uuid} {nic} {adapter} 1 {port['guid']}\n"
+        remaining = (timestamp(plan['expiresAt']) - datetime.now(timezone.utc)).total_seconds()
+        require(remaining > 0, 'invalid_window')
+        result = subprocess.run([probe.absolute()], input=line.encode('ascii'), timeout=min(20, remaining),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        require(result.returncode == 0 and result.stdout == b'agco-access-v1 ok\n', 'pairing_access_failed')
+    require(datetime.now(timezone.utc) < timestamp(plan['expiresAt']), 'invalid_window')
+
+
 def run(args):
     require((args.mode == 'baseline') == (args.plan is None), 'wrong_input_for_mode')
+    require(MODES[args.mode].pairing == (args.access_probe is not None), 'wrong_probe_for_mode')
     plan = load(args.plan) if args.plan else None
     sku = args.sku if args.mode == 'baseline' else plan['sku']
     if sku not in PROFILE['skus']:
@@ -141,6 +166,11 @@ def run(args):
     check_snapshot(before, sku, world == size)
     if plan is not None:
         check_plan(plan, args.mode, identity, size, before, datetime.now(timezone.utc))
+        if MODES[args.mode].pairing:
+            confirm_pairing(args.access_probe, plan)
+            setup.update(hashlib.sha256(evidence_bytes(args.access_probe)).digest())
+            ordinal, _ = pairing_gpu(plan)
+            env['NCCL_TESTS_DEVICE'] = str(ordinal)
     if args.action == 'check':
         return 0
     os.umask(0o077)

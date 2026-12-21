@@ -62,7 +62,7 @@ uses distinct per-port deltas, opposite local adapter order, repeated channels
 and a missing reverse direction. It verifies joins, not concurrent transfers.
 Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
 
-Two additional offline checks use the same synthetic host inventory:
+These additional offline checks use the same synthetic host inventory:
 
 - `python3 -B test/verify-pod-groups.py bin/agent` compares [multiple Pods per
   node](docs/pod-groups.md). It distinguishes per-Pod from aggregate rail
@@ -72,6 +72,11 @@ Two additional offline checks use the same synthetic host inventory:
   through the baseline rank wrapper. It checks both directions on two rails,
   restricted worker views, historical expiry, altered controls, failed results
   and repeated attempts. These simulated ranks do not measure GPU performance.
+- `python3 -B test/verify-pairing.py bin/agent` runs the [four-run crossover](docs/pairing-trial.md).
+  It deliberately swaps HCA order on the second worker. It verifies the
+  benchmark child's exact GPU ordinal, unchanged visibility and fixed port,
+  and checks both endpoint logs and isolated counters. The [native probe
+  rehearsal](#worker-access) repeats this with synthetic driver calls.
 
 ### Native benchmark startup
 
@@ -110,6 +115,15 @@ guests. All eight reference pairs were unique, including when two NIC device
 numbers were swapped. With the NIC capability off on one slot, seven kept
 their unique PIX path. These are [NCCL path and GDR decisions](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/paths.cc#L734-L877),
 not proof that a VM supports GPUDirect RDMA.
+
+In a separate **fixed-port** case, one local GPU participated and only one
+NET was eligible. For each of the eight ports, the harness tried each of
+the four GPUs in the same XML CPU group. With the reference GPU, NCCL
+reported PIX and GDR eligibility for send and receive in **8/8** cases. With
+the other GPUs, it reported PHB and neither direction eligible in **24/24**
+cases. There was no other local GPU rank for an NVLink relay. This checks
+the local path model on one side of a two-worker job, **not** transport
+initialization, actual DMA, switch placement or elapsed time.
 
 The [host harness](test/nccl-model.cc) assumes working GPU peer access. The
 ring case adds synthetic NVSwitch links and calls NCCL's [local ring search](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1245-L1468)

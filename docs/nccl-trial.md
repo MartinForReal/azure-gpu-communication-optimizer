@@ -5,6 +5,10 @@ The first run tests GPU communication without a network requirement. The second
 exercises the local GPU-to-NIC path on both ends of a network connection. Only
 then add GPUs and rails. You can start without a switch map.
 
+To measure **local GPU choice** without switching network endpoints, use
+the separate [four-run pairing test](pairing-trial.md). It alone uses one
+MPI rank with two verified GPUs per worker and requires the native probe.
+
 ```text
 One worker           GPU 0 ------- GPU 1              control, no IB claim
 Two workers          GPU -> NIC === IB === NIC -> GPU  check both endpoints

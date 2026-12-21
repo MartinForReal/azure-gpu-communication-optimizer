@@ -40,6 +40,17 @@ def arm_filter(advice, arm):
     return advice['hcaFilter'] if arm == 'candidate' else advice.get('controlHcaFilter')
 
 
+def pairing_plan(request, arm):
+    from pairing_trial import pairing_plans
+    identity = worker_target()
+    plans = pairing_plans(request, 'pairing-' + arm, datetime.now(timezone.utc))
+    plan = plans.get(identity['instance'])
+    if (not plan or plan['target'] != identity or datetime.now(timezone.utc) >= timestamp(plan['expiresAt'])
+            or any(k in os.environ for k in ('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_TESTS_DEVICE'))):
+        raise Withheld('unverified_target')
+    return plan
+
+
 def worker_plan(request, result, target, mode):
     # Send just this target's grant to the benchmark. Keep peer records and
     # fabric inventory at the operator. A digest detects mixed input snapshots.
@@ -93,6 +104,8 @@ if __name__ == '__main__':
                        help='compare identical HCAs with and without explicit NCCL rail IDs')
     trial.add_argument('--compare-cross-nic', action='store_true',
                        help='plan 2 vs 0 on the same ports of aligned workers; requires --worker-plan')
+    trial.add_argument('--compare-pairing', action='store_true',
+                       help='hold both IB ports fixed and change one GPU; requires --worker-plan')
     parser.add_argument('--require-reduction', action='store_true',
                         help='with --suggest-hcas, withhold unchanged active grant sets')
     output = parser.add_mutually_exclusive_group()
@@ -101,6 +114,16 @@ if __name__ == '__main__':
     output.add_argument('--worker-plan', action='append', choices=('control', 'candidate'),
                         help='emit a private short-lived plan for one benchmark worker')
     args = parser.parse_args()
+    if args.compare_pairing:
+        if not args.worker_plan or len(args.worker_plan) != 1 or args.require_reduction:
+            parser.error('pairing requires a single worker plan')
+        try:
+            print(json.dumps(pairing_plan(read_input(sys.stdin.buffer), args.worker_plan[0])))
+        except Withheld:
+            sys.exit('pairing plan withheld')
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, RecursionError):
+            parser.exit(2, 'invalid pairing input\n')
+        sys.exit(0)
     if args.compare_cross_nic and not args.worker_plan:
         parser.error('cross-NIC comparisons require a worker plan')
     selection = args.worker_filter or args.worker_plan

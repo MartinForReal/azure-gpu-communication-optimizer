@@ -75,17 +75,20 @@ def rank_evidence(gpus, rank, log, control=False):
     return log, table
 
 
-def stand_in(folder, rank, log, results, expected=None, cross=None):
+def stand_in(folder, rank, log, results, expected=None, cross=None, *, device=None):
     # Real overlapping worker processes. Do not synthesize timestamps in good runs.
-    (folder / f'input-{rank}.json').write_text(json.dumps([expected, cross, log, results]))
+    (folder / f'input-{rank}.json').write_text(json.dumps([expected, cross, log, results, device]))
     return executable(folder / 'all_reduce_perf', """import json, os, time
 from pathlib import Path
 rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
 world = int(os.environ['OMPI_COMM_WORLD_SIZE'])
 folder = Path(__file__).parent
-expected, cross, log, results = json.loads((folder / f'input-{rank}.json').read_text())
+expected, cross, log, results, device = json.loads((folder / f'input-{rank}.json').read_text())
 assert os.getenv('NCCL_IB_HCA') == expected
 assert os.getenv('NCCL_CROSS_NIC') == cross
+assert os.getenv('NCCL_TESTS_DEVICE') == device
+if device is not None:
+    assert os.environ['CUDA_VISIBLE_DEVICES'] == '7,6'
 barrier = Path(os.environ['FIXTURE_WORLD'])
 (barrier / f'ready-{rank}').touch()
 for _ in range(500):
@@ -291,6 +294,25 @@ def fixture_file(path, content):
         record = json.loads(manifest.read_text())
         record['files'][path.name] = hashlib.sha256(content.encode()).hexdigest()
         manifest.write_text(json.dumps(record))
+
+
+@contextmanager
+def edited(changes):
+    """Change a private fixture as if it had been captured that way, then restore it."""
+    def write(path, text):
+        if path.name == 'cohort.json':
+            path.write_text(text)
+        else:
+            fixture_file(path, text)
+
+    original = {p: p.read_text() for p in changes}
+    try:
+        for path, value in changes.items():
+            write(path, value if isinstance(value, str) else json.dumps(value))
+        yield
+    finally:
+        for path, text in original.items():
+            write(path, text)
 
 
 @contextmanager
