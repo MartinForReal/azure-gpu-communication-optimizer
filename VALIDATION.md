@@ -252,6 +252,25 @@ Manual `ConfigMap` vs AGCO `NCCL_TOPO_DUMP_FILE` equivalence, 5× interleaved
 AllReduce repeats with `-c 1`, and override/sidecar/subset/restricted-HCA/1-GPU
 edge cases).
 
+## UCX selection
+
+On clean Linux with `libucp.so.0`, run `python3 -B test/verify-ucx-binding.py bin/agent`.
+This calls `--plan` using synthetic sysfs and passes the resulting settings
+to UCX's native configuration reader in isolated processes. Ubuntu UCX
+1.16.0 returned these values locally:
+
+| Supplied setting | Null prefix | `NIXL` prefix |
+| --- | --- | --- |
+| Neither | `all` | `all` |
+| Scoped only | `all` | Scoped port |
+| Process-wide only | Global port | Global port |
+| Both, different (test only) | Global port | Scoped port |
+
+AGCO never supplies both. The test checks the parser and loaded library
+identity, not which [prefix a NIXL build requests](docs/user-guide.md#nixl-or-vllm-experimental).
+It creates no UCX endpoint and transfers no KV data. Verify the loaded
+backend, selected data port, correctness and latency on the target workers.
+
 ## Containerd CDI ordering
 
 `test/verify-chart.sh` creates a **disposable** kind cluster and checks the
@@ -273,6 +292,8 @@ an unrelated adapter such as a runner's `uverbs0` does not invalidate a test.
 | --- | --- |
 | Unmarked GPU + NIC, or GPU alone | One read-only XML mount, no NIC hints |
 | GPU + NIC and explicit NIXL request, inference enabled | XML and `NIXL_UCX_NET_DEVICES=mlx5_7:1` |
+| GPU + NIC and current `ucx` request, inference and direct UCX enabled | XML and `UCX_NET_DEVICES=mlx5_7:1` |
+| `ucx` without assigned verbs, legacy-only request or existing empty UCX setting | XML only; preserve any user setting |
 | Explicit opt-out, excluded namespace, CPU only or NIC only | No adjustment |
 | Existing `NCCL_TOPO_FILE` | Preserve user setting, no AGCO mount |
 

@@ -137,6 +137,7 @@ func main() {
 	flag.StringVar(&p.mode, "mode", "native", "native or explicit")
 	policy := flag.String("injection-policy", "opt-in", "unmarked GPU containers: opt-in or auto")
 	flag.BoolVar(&p.inference, "inference", false, "allow experimental inference bindings")
+	flag.BoolVar(&p.allowUCX, "allow-ucx", false, "allow opt-in process-wide UCX_NET_DEVICES binding (requires --inference)")
 	exclude := flag.String("exclude", "", "additional comma-separated excluded namespaces")
 	listen := flag.String("listen", ":9090", "readiness and metrics address")
 	plan := flag.Bool("plan", false, "read one NRI CreateContainerRequest JSON from stdin; print decision, do not connect to NRI")
@@ -148,6 +149,9 @@ func main() {
 	flag.BoolVar(&o.ibMetrics, "ib-metrics", false, "export cached InfiniBand port counters and link gauges")
 	flag.StringVar(&o.railInventory, "rail-inventory", "", "operator-owned per-host NDv5 port mapping JSON (NFD or --pci-map)")
 	flag.Parse()
+	if p.allowUCX && !p.inference {
+		log.Fatal("--allow-ucx requires --inference")
+	}
 	if o.railInventory != "" && (!filepath.IsAbs(o.railInventory) || *show || *plan || *checkPath || *showVersion || (!*pciMap && o.nfdDir == "")) {
 		log.Fatal("--rail-inventory needs an absolute path and either --nfd-dir or live --pci-map")
 	}

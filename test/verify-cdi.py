@@ -98,7 +98,7 @@ for flags, expected in [([], 'policy'), (['--injection-policy=auto'], 'requested
     if result['decision'] != expected:
         sys.exit(f'Unexpected plan for {flags}: {result}')
 
-docker('exec', '-d', node, agent, *args, '--injection-policy=auto', '--listen=127.0.0.1:19090')
+docker('exec', '-d', node, agent, *args, '--allow-ucx', '--injection-policy=auto', '--listen=127.0.0.1:19090')
 for _ in range(30):
     if run('sh', '-c', 'curl -fs http://127.0.0.1:19090/readyz || :') == 'ready':
         break
@@ -109,18 +109,21 @@ else:
 prefix = 'gpu-topology.aks.azure.com/'
 both = ['gpu', 'nic']
 hint = 'NIXL_UCX_NET_DEVICES=mlx5_7:1'
+ucx = 'UCX_NET_DEVICES=mlx5_7:1'
+ucx_request = {prefix + 'inference': 'ucx'}
 override = 'NCCL_TOPO_FILE=/workload.xml'
 images = json.loads(run('crictl', 'images', '-o', 'json'))['images']
 pause = next(tag for im in images for tag in im.get('repoTags') or [] if tag.startswith('registry.k8s.io/pause:'))
 
 
-def check(name, assigned, mount, env=None, annotations=None, namespace='training'):
+def check(name, assigned, mount, env=None, annotations=None, namespace='training', user_env=None):
     pod = {'metadata': {'name': name, 'namespace': namespace, 'uid': str(uuid.uuid4())},
            'annotations': annotations or {}, 'linux': {'cgroup_parent': '/test.slice'}, 'log_directory': base}
     config = {'metadata': {'name': name}, 'image': {'image': pause}, 'linux': {}, 'log_path': name + '.log',
               'CDI_devices': [{'name': kind + '=' + d} for d in assigned]}
-    if env == override:
-        config['envs'] = [{'key': 'NCCL_TOPO_FILE', 'value': '/workload.xml'}]
+    if user_env is not None:
+        key, value = user_env.split('=', 1)
+        config['envs'] = [{'key': key, 'value': value}]
     put(base + '/pod.json', pod)
     put(base + '/container.json', config)
     sandbox = run('crictl', 'runp', base + '/pod.json')
@@ -143,8 +146,12 @@ def check(name, assigned, mount, env=None, annotations=None, namespace='training
 check('unmarked', both, True)
 check('gpu-only', ['gpu'], True)
 check('nixl', both, True, hint, {prefix + 'inference': 'nixl'})
-check('opt-out', both, False, annotations={prefix + 'inject': 'false'})
+check('ucx', both, True, ucx, ucx_request)
+check('ucx-gpu-only', ['gpu'], True, annotations=ucx_request)
+check('ucx-legacy-only', both, True, annotations={'gpu-topology.example.com/inference': 'ucx'})
+check('ucx-empty-override', both, True, 'UCX_NET_DEVICES=', ucx_request, user_env='UCX_NET_DEVICES=')
+check('opt-out', both, False, annotations={**ucx_request, prefix + 'inject': 'false'})
 check('excluded', both, False, namespace='excluded')
-check('user-config', both, False, override)
+check('user-config', both, False, override, user_env=override)
 check('nic-only', ['nic'], False)
 check('cpu', [], False)

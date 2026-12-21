@@ -28,6 +28,15 @@ function Assert-Render([string]$version, [string[]]$options, [string]$expected, 
         if ($flags.Count -ne 1 -or $flags[0].Trim() -cne "- --injection-policy=$policy") {
             throw "Expected exactly one --injection-policy=$policy argument for $version $options"
         }
+        $ucx = @($output -match '^\s*- --allow-ucx\b')
+        if ($options -contains 'allowUCX=true') {
+            if ($ucx.Count -ne 1 -or $ucx[0].Trim() -cne '- --allow-ucx' -or
+                @($output -match '^\s*- --inference=true$').Count -ne 1) {
+                throw "Expected both --inference=true and --allow-ucx exactly once for $version $options"
+            }
+        } elseif ($ucx.Count -ne 0) {
+            throw "Unexpected --allow-ucx argument for $version $options"
+        }
     }
     Write-Output "PASS $version $options"
 }
@@ -47,6 +56,15 @@ Assert-Render '1.36.4' @('--set', 'admission.enabled=true') $withPolicy
 Assert-Render '1.36.4' @('--set-string', 'admission.enabled=true') $withPolicy
 Assert-Render '1.35.0' @('--set', 'admission.enabled=true') '' 'native admission requires Kubernetes 1.36'
 Assert-Render '1.36.4' @('--set-string', 'admission.enabled=typo') '' 'admission.enabled must be true or false'
+
+# Direct UCX is an independent inference opt-in; disabled must work with older agents.
+Assert-Render '1.36.4' @('--set', 'inference=true') $agent
+Assert-Render '1.36.4' @('--set', 'inference=true', '--set', 'allowUCX=false') $agent
+Assert-Render '1.36.4' @('--set', 'inference=true', '--set', 'allowUCX=true') $agent
+Assert-Render '1.36.4' @('--set', 'allowUCX=true') '' 'allowUCX requires inference=true'
+Assert-Render '1.36.4' @('--set', 'inference=true', '--set-string', 'allowUCX=false') '' 'allowUCX must be boolean'
+Assert-Render '1.36.4' @('--set', 'inference=true', '--set', 'allowUCX=1') '' 'allowUCX must be boolean'
+Assert-Render '1.36.4' @('--set', 'inference=true', '--set', 'allowUCX=null') '' 'allowUCX must be boolean'
 
 # Discovery and reporting must not grant API access, add a second agent or mount
 # writable host paths when not explicitly enabled.

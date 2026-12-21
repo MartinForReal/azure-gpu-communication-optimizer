@@ -83,6 +83,9 @@ captures or real identifiers in fixtures.
    with a server-side dry run. This tests API acceptance only.
 3. For example changes, run the separate [scheduler test](../VALIDATION.md#scheduler-validation).
    Preserve both negative controls. A grant does not establish device preparation.
+4. For inference changes, check the [native UCX consumer](../VALIDATION.md#ucx-selection)
+   and the final CDI-created process environment separately. Never infer a
+   process-wide binding from a NIXL-only setting.
 
 ## Maintenance
 

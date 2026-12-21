@@ -69,6 +69,16 @@ and recreating affected workloads. Preserve old files until no consumers remain.
 Non-goals: per-rank XML rewriting, custom scheduler/InferencePool controller,
 guaranteed injection, MIG/time-slice qualification, firmware or runtime changes.
 
+## Direct UCX opt-in (source only)
+
+Preserve scoped `nixl` and worker-side `vllm` behavior. Only with `--inference`,
+`--allow-ucx` and the current `gpu-topology.aks.azure.com/inference: "ucx"`
+annotation can an eligible single-GPU worker get `UCX_NET_DEVICES`. Require
+one unambiguous active IB pair and one matching verbs declaration. Keep
+the existing policy, override and XML gates. Never switch a scoped request
+to the broader process-wide setting on a version guess. See the
+[consumer compatibility checks](docs/user-guide.md#nixl-or-vllm-experimental).
+
 ## One-shot diagnostics (source only)
 
 [Inspect the path](docs/diagnostics.md) without an agent installation, NRI

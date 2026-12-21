@@ -203,7 +203,8 @@ to the regular injection policy. Test the exact framework build before rollout.
 
 | `gpu-topology.aks.azure.com/inference` | Adjustment |
 | --- | --- |
-| `nixl` | Set `NIXL_UCX_NET_DEVICES` only for one GPU with a matching active IB port. |
+| `nixl` | Set `NIXL_UCX_NET_DEVICES` for one GPU. Requires a NIXL build that reads the scoped prefix. |
+| `ucx` (source only) | Also requires `allowUCX=true`. Set process-wide `UCX_NET_DEVICES` for a single-GPU worker. |
 | `vllm` | Set `VLLM_GPU_NIC_PCIE_MAPPING` and `VLLM_NIC_SELECTION_VARS=UCX_NET_DEVICES:1` for worker-side selection. |
 
 Only an XML bridge with one GPU and one HCA is a pair. NDv4's shared bridges
@@ -212,7 +213,7 @@ device to NRI by path **and** device number. No device access is granted. An
 existing NIC selection variable cancels tuning. Use only where host IB device
 names and PCI identities are visible unchanged in the workload. UCX restrictions
 can reduce multi-rail performance. Validate GPU subsets and all-to-all reachability
-before enabling on real jobs. Do not set both strategies in one container.
+before enabling on real jobs. Choose [one strategy for the actual consumer](docs/user-guide.md#nixl-or-vllm-experimental).
 
 ## Operator boundaries and rollback
 

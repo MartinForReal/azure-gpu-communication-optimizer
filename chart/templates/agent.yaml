@@ -10,6 +10,8 @@
 {{- $policy := .Values.injection.policy -}}
 {{- if not (has $policy (list "opt-in" "auto")) }}{{ fail "injection.policy must be opt-in or auto" }}{{ end -}}
 {{- if and (eq $policy "auto") (eq (toString .Values.admission.enabled) "true") }}{{ fail "auto requires admission.enabled=false" }}{{ end -}}
+{{- if not (kindIs "bool" .Values.allowUCX) }}{{ fail "allowUCX must be boolean" }}{{ end -}}
+{{- if and .Values.allowUCX (ne (toString .Values.inference) "true") }}{{ fail "allowUCX requires inference=true" }}{{ end -}}
 {{- if not (regexMatch "^[0-9]{2}$" (toString .Values.nriIndex)) }}{{ fail "nriIndex must have two digits" }}{{ end -}}
 {{- if not (and (kindIs "bool" .Values.ibMetrics) (kindIs "bool" .Values.nfd.enabled) (kindIs "bool" .Values.nfd.railInventory)) }}{{ fail "ibMetrics, nfd.enabled and nfd.railInventory must be boolean" }}{{ end -}}
 {{- if and .Values.nfd.railInventory (not .Values.nfd.enabled) }}{{ fail "railInventory requires nfd.enabled" }}{{ end -}}
@@ -55,6 +57,9 @@ spec:
             - --injection-policy={{ $policy }}
             - --sku={{ .Values.sku }}
             - --inference={{ .Values.inference }}
+            {{- if .Values.allowUCX }}
+            - --allow-ucx
+            {{- end }}
             - {{ printf "--exclude=%s" (append .Values.excludedNamespaces .Release.Namespace | join ",") | quote }}
             {{- if .Values.ibMetrics }}
             - --ib-metrics

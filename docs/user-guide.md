@@ -374,8 +374,10 @@ future defaulting, not explicit Pod requests or existing labels.
 
 ### NIXL or vLLM (experimental)
 
-Set `inference: true` in your chosen Helm values and perform an upgrade with
-the full values file. In the worker Pod template, request **one** adapter:
+**Choose the setting the running worker reads.** An NCCL topology file does
+not select the port for a NIXL cache transfer. Set `inference: true` in your
+Helm values and use the full values file on upgrade. In the worker Pod
+template, request **one** mode:
 
 ```yaml
 metadata:
@@ -384,17 +386,44 @@ metadata:
     gpu-topology.aks.azure.com/inference: "vllm"
 ```
 
-- `nixl`: one GPU only. Proposes `NIXL_UCX_NET_DEVICES` with the local HCA and
-  port 1. Verify that the NIXL build supports that prefix and uses UCX.
-- `vllm`: proposes `VLLM_GPU_NIC_PCIE_MAPPING` and
-  `VLLM_NIC_SELECTION_VARS=UCX_NET_DEVICES:1` for worker-side binding. Use a
-  compatible vLLM worker implementation with the same PCI identities visible.
+```text
+One GPU, direct NIXL       Does the backend ask UCX for the NIXL prefix?
+                             yes -> nixl   NIXL_UCX_NET_DEVICES
+                             no  -> ucx    UCX_NET_DEVICES (broader scope)
+Several GPUs in a worker   vllm -> each supported process selects its own NIC
+```
 
-Both need an unambiguous XML pair per GPU, active single-port InfiniBand and
+- `nixl`: scoped to prefix-aware NIXL, one GPU only. The [upstream change](https://github.com/ai-dynamo/nixl/commit/957c3eb838ad6a5aa682e8b1d221c2073e99dbc5)
+  passes `NIXL` to UCX. In contrast, [v1.5.2](https://github.com/ai-dynamo/nixl/blob/e72c52c78478d2e1ca9e9c57b872114e113ad767/src/plugins/ucx/config.cpp#L88-L97)
+  and [v1.6.0](https://github.com/ai-dynamo/nixl/blob/cf2461e0efd5839a975d325c92c317b827462745/src/plugins/ucx/config.cpp#L106-L115)
+  use a null prefix. On those builds, seeing `NIXL_UCX_NET_DEVICES` in the
+  environment does **not** mean the UCX backend used it.
+- `ucx`: **source build only**, one GPU. Set both `inference: true` and
+  `allowUCX: true` in Helm (host binary: `--inference --allow-ucx`). Use
+  the current annotation above with value `"ucx"`. The agent proposes e.g.
+  `UCX_NET_DEVICES=mlx5_ib3:1`. This can restrict **all UCX users** that
+  inherit the setting, including MPI. Use only with explicit agreement on
+  that scope and an unchanged IB device name in the worker. There is no
+  automatic fallback from `nixl`. A backend [device list](https://github.com/ai-dynamo/nixl/blob/cf2461e0efd5839a975d325c92c317b827462745/src/plugins/ucx/ucx_utils.cpp#L555-L566)
+  can override the environment. When scope is uncertain, leave tuning off.
+- `vllm`: supplies `VLLM_GPU_NIC_PCIE_MAPPING` and
+  `VLLM_NIC_SELECTION_VARS=UCX_NET_DEVICES:1`. The [worker translator](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/executor/vllm_net_devices.py#L139-L218)
+  needs matching GPU and NIC PCI identities inside the worker. On vLLM
+  v0.35.0, [uni](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/executor/uniproc_executor.py#L49-L70)
+  and [mp](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/executor/multiproc_executor.py#L1023-L1060)
+  call it before worker initialization. The [Ray actor](https://github.com/vllm-project/vllm/blob/4cc0dd4cb95e7cbe783e2532778520cfda95b914/vllm/v1/executor/ray_executor_v2.py#L158-L191)
+  calls the worker constructor directly. Do not assume these hints bind a
+  Ray worker or assign one HCA to all ranks in a multi-GPU worker.
+
+All three need an unambiguous XML pair per GPU, active single-port IB and
 the matching allocated verbs path **and** device number. If that evidence is
 missing, NCCL can still receive its XML without any NIC restriction. A visible
 NCCL override skips the entire adjustment, including inference. A NIC override
 only suppresses NIC tuning. Measure remote KV transfer correctness, latency and
 TTFT separately; a collective benchmark cannot establish inference performance.
+Compare default, manual and injected selection at the same load. Verify the
+actual payload port on both ends, not only the connection handshake. To
+remove the broader setting, remove the `ucx` request, turn off `allowUCX`
+and recreate the affected workers. Existing processes retain their settings.
 
 See [Operations](operations.md) for configuration, monitoring and rollback.

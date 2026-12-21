@@ -1,10 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"flag"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +25,64 @@ func workload() (*api.PodSandbox, *api.Container) {
 		{Type: "c", Major: 231, Minor: 6, Path: "/dev/infiniband/uverbs6"},
 	}}}
 	return pod, c
+}
+
+func TestDirectUCXCLI(t *testing.T) {
+	// Like the installed binary, the real CLI exits on invalid flags.
+	if flag.Arg(0) == "--plan" {
+		os.Args = append(os.Args[:1], flag.Args()...)
+		main()
+		os.Exit(0)
+	}
+	o := node(t)
+	pod, c := workload()
+	pod.Annotations[domain+"inference"] = "ucx"
+	request, err := json.Marshal(api.CreateContainerRequest{Pod: pod, Container: c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := []string{"-test.run=^TestDirectUCXCLI$", "--", "--plan", "--sku", o.sku, "--sysfs", o.sys, "--gpu-proc", o.proc, "--state", o.state}
+	for _, tc := range []struct {
+		name    string
+		flags   []string
+		want    string
+		errText string
+	}{
+		{"default off", nil, "", ""},
+		{"inference alone", []string{"--inference"}, "", ""},
+		{"explicitly off", []string{"--inference", "--allow-ucx=false"}, "", ""},
+		{"both enabled", []string{"--inference", "--allow-ucx"}, "UCX_NET_DEVICES=mlx5_7:1", ""},
+		{"ucx alone rejected", []string{"--allow-ucx"}, "", "--allow-ucx requires --inference"},
+		{"false inference rejected", []string{"--inference=false", "--allow-ucx=true"}, "", "--allow-ucx requires --inference"},
+		{"non-boolean rejected", []string{"--inference", "--allow-ucx=maybe"}, "", "invalid boolean value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], append(slices.Clone(base), tc.flags...)...)
+			cmd.Stdin = bytes.NewReader(request)
+			out, err := cmd.CombinedOutput()
+			if tc.errText != "" {
+				if err == nil || !strings.Contains(string(out), tc.errText) {
+					t.Fatalf("expected %q, got %v: %s", tc.errText, err, out)
+				}
+				return
+			}
+			var plan struct {
+				Decision   string
+				Adjustment *api.ContainerAdjustment
+			}
+			if err != nil || json.Unmarshal(out, &plan) != nil || plan.Decision != "requested" || len(plan.Adjustment.GetMounts()) != 1 {
+				t.Fatalf("expected normal injection, got %v: %s", err, out)
+			}
+			env := plan.Adjustment.GetEnv()
+			if tc.want == "" {
+				if len(env) != 0 {
+					t.Fatalf("unexpected inference environment: %v", env)
+				}
+			} else if len(env) != 1 || env[0].Key+"="+env[0].Value != tc.want {
+				t.Fatalf("expected only %s, got %v", tc.want, env)
+			}
+		})
+	}
 }
 
 // The real runtime-side NRI adaptation talks to our stub over an isolated
