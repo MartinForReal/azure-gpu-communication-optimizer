@@ -291,6 +291,21 @@ missing evidence or a problematic B do not produce a clean pair.
 
 ### Did NCCL actually change the path?
 
+- `railTraffic` joins the sending and receiving ranks to the same operator
+  rail index and the corresponding port TX and RX byte deltas. Read one row
+  per direction per rail. Two channels on one port do **not** multiply its
+  byte count. For example, rows `0 → 1` on indexes `0` and `1` are consistent
+  with two aligned rails carrying traffic during the capture. They do not
+  prove simultaneity, link saturation, a particular switch path or which rank
+  owned each byte. Use synchronized time-series samples for overlap. The
+  field is `null` for an unmapped baseline, a local test, a diagnostic-only
+  capture or missing coverage in either direction on any required rail.
+  `incomplete` errors omit the field. A [PXN relay](https://developer.nvidia.com/blog/doubling-all2all-performance-with-nvidia-collective-communication-library-2-12/)
+  can be useful; it just isn't evidence of a direct GPU-to-NIC pair.
+- For `inspect`, worker indexes follow the input directories. For `pair`,
+  `railTraffic.control` and `railTraffic.candidate` both number the worker
+  with MPI rank zero as worker 0, even if directory order differs. If either
+  arm has no summary, the paired field is `null`.
 - `workers[].railGroupCount` counts local NCCL groups for the tested ports,
   not physical switches. `railGroupingChanged` compares which ports NCCL groups
   together, not the ID numbers. These fields are `null` for missing or

@@ -203,7 +203,7 @@ def check_local(root, worker, env):
     summary = json.loads(call(TRIAL + ['inspect', root / 'gpu-only'], env).stdout)
     if (summary['scope'] != 'one_worker' or summary['topology'] != 'absent'
             or summary['channels']['ib'] or summary['channels']['crossRail'] is not None
-            or summary['workers'][0]['ports']):
+            or summary['workers'][0]['ports'] or summary['railTraffic'] is not None):
         raise RuntimeError('GPU-only control asserted fabric evidence')
 
 
@@ -592,6 +592,49 @@ def check_inspection(root, workers, env):
         raise RuntimeError('wrong controlled trial measurements')
     if observed['workers'][0]['paths'][0] != dict(rank=0, gpuSlot=8, sendSlots=[8], receiveSlots=[8]):
         raise RuntimeError('cannot identify the reference pair used by a rank')
+    # Make every endpoint distinguishable, even though the worker-local PCI
+    # slots repeat. The second worker connects those slots to opposite rails.
+    originals = {}
+    for directory, ranks, deltas in ((workers[0], 0, ((100, 110), (200, 210))),
+                                     (workers[1], 2, ((300, 310), (400, 410)))):
+        path = directory / f'rank-{ranks}/after.json'
+        originals[path] = path.read_text()
+        after = json.loads(originals[path])
+        for pci, (tx, rx) in zip(('0108:00:00.0', '0107:00:00.0'), deltas):
+            port = after['devices'][pci]['ports'][0]
+            port.update(txBytes=68 + tx, rxBytes=76 + rx)
+        fixture_file(path, json.dumps(after))
+    observed = json.loads(call(TRIAL + ['inspect', *workers], env).stdout)
+    if observed.get('railTraffic') != [
+            {'fromWorker': 0, 'toWorker': 1, 'railIndex': 0, 'sendRanks': [0], 'receiveRanks': [2],
+             'txBytes': 100, 'rxBytes': 410},
+            {'fromWorker': 0, 'toWorker': 1, 'railIndex': 1, 'sendRanks': [1], 'receiveRanks': [3],
+             'txBytes': 200, 'rxBytes': 310},
+            {'fromWorker': 1, 'toWorker': 0, 'railIndex': 0, 'sendRanks': [2], 'receiveRanks': [0],
+             'txBytes': 400, 'rxBytes': 110},
+            {'fromWorker': 1, 'toWorker': 0, 'railIndex': 1, 'sendRanks': [3], 'receiveRanks': [1],
+             'txBytes': 300, 'rxBytes': 210}]:
+        raise RuntimeError('missing aligned rail evidence across swapped local NIC layouts')
+    # A second channel between the same ranks is not a second byte counter.
+    original_logs = {p: p.read_text() for w in workers for p in w.glob('rank-*/nccl.log')}
+    for path, text in original_logs.items():
+        added = ''.join(line.replace('Channel 00/', 'Channel 01/')
+                        for line in text.splitlines(keepends=True) if 'Channel 00/' in line)
+        fixture_file(path, text + added)
+    repeated = json.loads(call(TRIAL + ['inspect', *workers], env).stdout)
+    if repeated['channels']['gdr'] != 16 or repeated['railTraffic'] != observed['railTraffic']:
+        raise RuntimeError('repeated connectors double-counted traffic on the same rail')
+    for path, text in originals.items():
+        fixture_file(path, text)
+    # One missing complete edge still leaves both workers sending and receiving.
+    # Never turn that into a verified bidirectional rail summary.
+    for path, text in original_logs.items():
+        fixture_file(path, ''.join(line for line in text.splitlines(keepends=True) if '3[7] -> 1[6]' not in line))
+    partial = json.loads(call(TRIAL + ['inspect', *workers], env).stdout)
+    if partial['channels']['gdr'] != 6 or partial['railTraffic'] is not None:
+        raise RuntimeError('incomplete directional evidence counted as verified rail traffic')
+    for path, text in original_logs.items():
+        fixture_file(path, text)
     print('PASS: per-rank channel, transport, counter and benchmark join')
     folder = workers[0] / 'rank-0'
     original = {name: (folder / name).read_text() for name in
@@ -612,7 +655,8 @@ def check_inspection(root, workers, env):
         try:
             fixture_file(path, replacement)
             response = call(TRIAL + ['inspect', *workers], env, 1)
-            if reason not in json.loads(response.stdout)['reasons'] or response.stderr:
+            diagnostic = json.loads(response.stdout)
+            if reason not in diagnostic['reasons'] or response.stderr or diagnostic.get('railTraffic') is not None:
                 raise RuntimeError(f'{reason} not diagnosed: {response.stdout[:200]}')
             if any(k in response.stdout for k in ('worker-', 'pod-', 'GPU-', 'mlx5', 'private', ':00:00')):
                 raise RuntimeError('private data in report')
@@ -656,7 +700,7 @@ def check_inspection(root, workers, env):
     bad_path = json.loads(call(TRIAL + ['inspect', *workers[::-1]], env, 1).stdout)
     if (bad_path['workers'][1]['paths'][0]['sendSlots'] != [7]
             or bad_path['workers'][1]['paths'][0]['receiveSlots'] != [8]
-            or bad_path['channels']['crossRail'] != 1):
+            or bad_path['channels']['crossRail'] != 1 or bad_path['railTraffic'] is not None):
         raise RuntimeError('directional mispairing lost after reordering workers')
     fixture_file(folder / 'nccl.log', log)
     reject('nccl.log', '\n'.join(line for line in log.splitlines() if '[send]' not in line),
@@ -665,6 +709,10 @@ def check_inspection(root, workers, env):
                        (68, 'idle_channel_port')):
         after = json.loads(original['after.json'])
         after['devices']['0108:00:00.0']['ports'][0]['txBytes'] = tx
+        reject('after.json', json.dumps(after), reason)
+    for rx, reason in ((0, 'invalid_counter_interval'), (76, 'idle_channel_port')):
+        after = json.loads(original['after.json'])
+        after['devices']['0108:00:00.0']['ports'][0]['rxBytes'] = rx
         reject('after.json', json.dumps(after), reason)
     record = json.loads(original['record.json'])
     reject('record.json', json.dumps(record | {'exitCode': 1}), 'failed_process')
@@ -699,6 +747,12 @@ def check_pairs(root, workers, bundle, env):
         raise RuntimeError('unchanged rank-local paths presented as a gain')
     if comparison['railGroupingChanged'] is not False:
         raise RuntimeError('distinct group relabeling shown as a grouping change')
+    # The control directories were reversed. Worker 0 in both summaries must
+    # still be the host of rank 0, not the first path on the command line.
+    traffic = comparison.get('railTraffic')
+    if (not traffic or traffic['control'] != traffic['candidate'] or len(traffic['control']) != 4
+            or traffic['control'][0]['sendRanks'] != [0] or traffic['control'][0]['fromWorker'] != 0):
+        raise RuntimeError('paired traffic is missing or follows directory order')
     with shared_graph_id(control[0]):
         grouped = json.loads(call(pair, env).stdout)
         if grouped['railGroupingChanged'] is not True or grouped['rankPortsChanged']:
@@ -728,7 +782,8 @@ def check_pairs(root, workers, bundle, env):
     path = workers[0] / 'rank-0/stdout.txt'
     stdout = path.read_text()
     fixture_file(path, stdout.replace('0 OK', '3 FAILED'))
-    if json.loads(call(pair, env, 1).stdout)['rows']:
+    incorrect = json.loads(call(pair, env, 1).stdout)
+    if incorrect['rows'] or incorrect['railTraffic'] is not None:
         raise RuntimeError('timing delta published for an incorrect result')
     fixture_file(path, stdout)
     for local in (0, 1):
@@ -749,9 +804,13 @@ def check_pairs(root, workers, bundle, env):
         raise RuntimeError('matched default vs restricted set lost its pruning comparison')
     left = rehearse(root, bundle, env, 'xml-control')
     right = rehearse(root, bundle, env, 'xml-candidate')
+    unmapped = json.loads(call(TRIAL + ['inspect', *right], env).stdout)
+    if unmapped['railTraffic'] is not None or not unmapped['channels']['ib']:
+        raise RuntimeError('active IB ports without an operator mapping do not establish a rail')
     unfiltered = TRIAL + ['pair', '--control', *left, '--candidate', *right]
     comparison = json.loads(call(unfiltered, env).stdout)
     if (comparison['experiment'] != 'xml' or comparison['candidate']['crossRail'] is not None
+            or comparison['railTraffic'] is not None
             or len(comparison['rows']) != 4):
         raise RuntimeError('unfiltered XML comparison asserted rail identity')
     log_file = right[0] / 'rank-0/nccl.log'

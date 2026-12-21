@@ -108,6 +108,9 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   correct result, the loaded topology, both connector directions and traffic
   on the same ports. Distinguish unknown evidence from an observed poor path.
   Neither a channel log nor a byte delta establishes a performance improvement.
+  `railTraffic` joins aligned directed endpoints to per-port deltas once per
+  rail and direction. Unknown or inconclusive paths have no rail summary.
+  It is not a per-rank byte count or evidence of concurrent transmission.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 
@@ -118,7 +121,11 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
    Kubernetes owns claim generation and allocation. Drivers own inventory and
    device preparation. No AGCO admission hook for claims, driver SDK, node
    API writes, queue configuration or second topology daemon. The optional
-   [NFD feature file](docs/node-discovery.md) advertises node inventory only.
+   [NFD feature file](docs/node-discovery.md) advertises inventory and optional
+   placement hints only. With a trusted, fresh NDv5 `leafSet`, publish one
+   opaque group for a complete active rail-to-leaf map. No hint for incomplete
+   or ambiguous evidence. The [workload](docs/peer-placement.md) can prefer the
+   group of a peer without requiring it. No raw switch IDs in node labels.
 2. Validate the reference against real driver attributes, then compare the
    allocation with the observed port on the same host. Verify alpha feature
    availability separately. Keep classic device plugin support at runtime.

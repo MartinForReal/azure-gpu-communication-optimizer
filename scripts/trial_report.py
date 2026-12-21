@@ -234,6 +234,32 @@ def transport(ranks, logs, inventories, mode, reasons):
     return counts, workers, edges if complete else None
 
 
+def rail_traffic(ranks, edges, workers):
+    """Join both ends of each directed rail once, not once per connector."""
+    if not edges:
+        return None
+    ports = [{p['slot']: p for p in worker['ports']} for worker in workers]
+    grouped = {}
+    for (_, _, src, dst), endpoints in edges.items():
+        sender, receiver = ranks[src].worker, ranks[dst].worker
+        send_port = ports[sender][endpoints['send'].slot]
+        receive_port = ports[receiver][endpoints['receive'].slot]
+        rail = send_port['railIndex']
+        if (rail is None or rail != receive_port['railIndex']
+                or not send_port['txBytes'] or not receive_port['rxBytes']):
+            return None
+        row = grouped.setdefault((sender, receiver, rail), dict(
+            fromWorker=sender, toWorker=receiver, railIndex=rail, sendRanks=set(), receiveRanks=set(),
+            txBytes=send_port['txBytes'], rxBytes=receive_port['rxBytes']))
+        row['sendRanks'].add(src)
+        row['receiveRanks'].add(dst)
+    required = {p['railIndex'] for worker in workers for p in worker['ports'] if p['railIndex'] is not None}
+    if set(grouped) != {(src, 1 - src, rail) for rail in required for src in (0, 1)}:
+        return None
+    return [dict(row, sendRanks=sorted(row['sendRanks']), receiveRanks=sorted(row['receiveRanks']))
+            for _, row in sorted(grouped.items())]
+
+
 def analyze(roots):
     ranks = roster(roots)
     base = ranks[0].record
@@ -312,6 +338,7 @@ def analyze(roots):
         topology='absent' if digest is None else 'reference' if digest == PROFILE['sha256'] else 'other',
         status='diagnostic_only' if reasons else 'observed', reasons=sorted(reasons),
         correct=result['correct'], rows=result['rows'], channels=counts, workers=workers,
+        railTraffic=rail_traffic(ranks, edges, workers) if not reasons else None,
     )
     return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs, edges, groups)
 
@@ -332,6 +359,21 @@ def connector_delta(a, b):
         gdr += any(a[key][d].gdr != b[key][d].gdr for d in ('send', 'receive'))
     return dict(added=len(b) - len(common), removed=len(a) - len(common), common=len(common),
                 portChanges=ports, gdrChanges=gdr)
+
+
+def paired_traffic(control, candidate):
+    # The operator may supply worker directories in different orders. Anchor
+    # the comparison to the owner of MPI rank zero in both two-worker runs.
+    if not control['railTraffic'] or not candidate['railTraffic']:
+        return None
+
+    def ordered(run):
+        if run['workers'][0]['paths'][0]['rank'] == 0:
+            return run['railTraffic']
+        flipped = [dict(row, fromWorker=row['toWorker'], toWorker=row['fromWorker']) for row in run['railTraffic']]
+        return sorted(flipped, key=lambda row: (row['fromWorker'], row['railIndex']))
+
+    return {'control': ordered(control), 'candidate': ordered(candidate)}
 
 
 def pair(control, candidate):
@@ -368,5 +410,6 @@ def pair(control, candidate):
     return dict(kind='nccl_trial_pair', experiment=mode, rankPortsChanged=rank_ports(a) != rank_ports(b),
                 status='diagnostic_only' if reasons else 'observed', reasons=reasons, rows=rows,
                 railGroupingChanged=grouping_changed, connectorDelta=connector_delta(before.edges, after.edges),
+                railTraffic=paired_traffic(a, b),
                 control=a['channels'], candidate=b['channels'],
                 controlReasons=a['reasons'], candidateReasons=b['reasons'])

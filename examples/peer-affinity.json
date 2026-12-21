@@ -1,0 +1,17 @@
+{
+  "affinity": {
+    "podAffinity": {
+      "preferredDuringSchedulingIgnoredDuringExecution": [
+        {
+          "weight": 100,
+          "podAffinityTerm": {
+            "labelSelector": {
+              "matchLabels": {"job-attempt-id": "train-42-1"}
+            },
+            "topologyKey": "feature.node.kubernetes.io/agco-leaf-group"
+          }
+        }
+      ]
+    }
+  }
+}

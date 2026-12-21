@@ -17,6 +17,27 @@ and cleanup. A separate offline NFD v0.20.1 worker (`-oneshot -no-publish`)
 read six generated labels and ignored an expired file. This did not test
 NFD master reconciliation, physical rails or production host mounts.
 
+Use `python3 -B test/verify-leaf-group.py bin/agent` for the additional
+[opt-in leaf hint](docs/node-discovery.md#optional-leaf-group-for-peer-pods).
+It compares two synthetic hosts with different local wiring and the same
+required first switches. Changing one assignment must change the group.
+Missing, expired or ambiguous evidence must not publish the group.
+`--export PATH` saves a short-lived synthetic feature file for a standalone
+NFD reader. In a separate offline NFD v0.20.1 run, the local source saw
+seven labels including the leaf group, and none from the expired control.
+Refreshing the same reporter after a simulated GPU replacement withdrew
+the three operator hints but kept four local labels. Refreshing the trusted
+inventory restored the group. Reading a file does not prove the cluster
+adopted it.
+
+Run [the peer preference test](docs/peer-placement.md#reproduce-the-scheduling-check)
+to check the consumer separately. The default Kubernetes v1.37.0 scheduler
+in a disposable three-node kind cluster preferred a peer's leaf group when
+eligible. A changed peer label changed the choice. The preference did not
+override host separation or fabric eligibility. Absent labels, other attempts
+and other namespaces supplied no locality bonus. A pending Pod bound when
+a host became available. This used synthetic node labels, not GPU hardware.
+
 Run the [multi-worker replay](docs/rail-comparison.md#offline-replay) for the
 cross-node join and grant filters. The [four-worker example](docs/rail-comparison.md#compare-worker-placement)
 prints a positive fixture only. The ordinary `test/verify-reporting.py bin/agent`
@@ -36,7 +57,10 @@ XML A/B, swapped IB wiring, explicit rail IDs, pruning and wrong-path diagnostic
 `--mpi` adds a real localhost two-rank CPU Allreduce with Open MPI and verifies
 that it cannot count as NCCL evidence. The rehearsal checks concurrent rank
 lifetimes, process identity, both endpoint ordinals and file digests. It does
-**not** load CUDA or NCCL. Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
+**not** load CUDA or NCCL. The [directed rail check](docs/nccl-trial.md#did-nccl-actually-change-the-path)
+uses distinct per-port deltas, opposite local adapter order, repeated channels
+and a missing reverse direction. It verifies joins, not concurrent transfers.
+Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
 
 ### Native benchmark startup
 

@@ -28,6 +28,8 @@ Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
 - Same local path, different speeds between workers? [Compare the first
   switches on each rail](docs/rail-comparison.md#compare-worker-placement).
   This offline experiment requires independent fabric evidence.
+- Have a current switch map for every port? [Prefer a peer's group](docs/peer-placement.md)
+  using the existing scheduler. Keep eligibility and device requests separate.
 
 ## Hardware results: 16 H200 GPUs over InfiniBand
 

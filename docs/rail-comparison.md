@@ -113,6 +113,10 @@ without echoing it. Keep the independent fabric gate even if evidence is absent.
 
 ## Compare worker placement
 
+For an opt-in scheduling preference, see [peer placement](peer-placement.md).
+That hint compares the complete inventory. The experiment below checks a
+specific set of rails, grants and workers, not a node label.
+
 **Does sharing the first switch on each rail help this job?** Test the same
 four eligible NDv5 workers in six separate two-worker runs. Do not compare
 just the fastest and slowest pair: one slow machine can skew that result.

@@ -42,6 +42,11 @@ Change one leaf or replace just one Pod and check that no pair list survives.
 For device constraints, run the [gate-off and gate-on scheduler cases](../VALIDATION.md#scheduler-validation);
 test each request alone so the other selector cannot mask a missing guard.
 
+When changing NFD hints, run `python3 -B test/verify-leaf-group.py bin/agent`
+with the fresh Linux build. For [peer preference changes](peer-placement.md),
+exercise scheduling and fallback separately from NFD discovery. A field on
+a node, a bound Pod and an active rail require different evidence.
+
 ### When changing the benchmark, NCCL version or capture format
 
 Run [the rank rehearsal](nccl-trial.md#rehearse-before-reserving-gpus) as well as

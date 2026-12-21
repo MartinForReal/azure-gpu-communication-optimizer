@@ -18,11 +18,13 @@ type pciEndpoint struct {
 	UUID        string   `json:"uuid,omitempty"`
 	Ports       []ibPort `json:"ports,omitempty"`
 	Verbs       []string `json:"verbs,omitempty"`
+	otherPorts  bool     // This HCA also has ports omitted from the native IB view.
 }
 
 type pciMapReport struct {
 	ProfileMatched  bool       `json:"profileMatched"`
 	RailProfile     string     `json:"railProfile,omitempty"`
+	LeafGroup       string     `json:"leafGroup,omitempty"`
 	Fabric          string     `json:"fabric,omitempty"`
 	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
 	pairs           map[string]string
@@ -80,7 +82,10 @@ func pciMapping(o options, profileOnly bool) (pciMapReport, error) {
 			}
 		}
 		if len(ports) > 0 {
-			attach(bdf, pciEndpoint{Kind: "ib", NUMA: d.NUMA, Ports: ports, Verbs: d.Verbs})
+			attach(bdf, pciEndpoint{
+				Kind: "ib", NUMA: d.NUMA, Ports: ports, Verbs: d.Verbs,
+				otherPorts: len(ports) != len(d.Ports),
+			})
 		}
 	}
 	m.ProfileMatched = m.complete(t)
