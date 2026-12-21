@@ -418,8 +418,9 @@ Several GPUs in a worker   vllm -> each supported process selects its own NIC
 All three need an unambiguous XML pair per GPU, active single-port IB and
 the matching allocated verbs path **and** device number. If that evidence is
 missing, NCCL can still receive its XML without any NIC restriction. A visible
-NCCL override skips the entire adjustment, including inference. A NIC override
-only suppresses NIC tuning. Measure remote KV transfer correctness, latency and
+`NCCL_TOPO_FILE` or `NCCL_CONF_FILE` skips the entire adjustment. An existing
+UCX or vLLM selection variable suppresses only NIC tuning. `NCCL_IB_HCA`
+alone does not configure UCX or suppress these hints. Measure KV transfer correctness, latency and
 TTFT separately; a collective benchmark cannot establish inference performance.
 Compare default, manual and injected selection at the same load. Verify the
 actual payload port on both ends, not only the connection handshake. To

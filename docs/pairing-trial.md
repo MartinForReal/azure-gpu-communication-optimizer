@@ -66,7 +66,7 @@ binding and background load. Keep the reference XML on **both** workers in
   alongside the existing benchmark kit. This experiment uses the probe
   directly, **not** `agco-access --grant` or a split-Pod assignment. The
   worker script checks both GPU ordinals, UUIDs, PCI addresses and verbs
-  ports before it selects one GPU. Neither the probe nor `check` transfers data.
+  ports before it selects one GPU. Neither the probe nor `check` sends IB traffic.
 
 ## 2. Run the four combinations
 
@@ -84,20 +84,34 @@ Add this field to the operator input. Use the live focus Pod UID and the
 chosen rail's name from `requiredRails`. Keep the focus Pod fixed.
 
 ```json
-"pairing": {"focusPodUID": "pod-worker-1", "rail": "r0"}
+{"pairing": {"focusPodUID": "pod-worker-1", "rail": "r0"}}
 ```
 
-On the trusted operator side, select one plan **per worker** from the same
-input. Use the same `control` or `candidate` arm for both. Use new private
-output paths and stop if either plan is withheld.
+On the trusted operator side, set `arm` to `control` or `candidate`. Generate
+**one launch ID per attempt** from the frozen input. Give that value to the
+launcher, not a different value to each worker. The two fingerprints bind
+both exact plans, including the common inventory, active rail and arm. They
+detect mixed files; they do not authorize a job or authenticate an operator.
 
 ```bash
 set -euo pipefail
 umask 077
+launch_id=$(python3 -B scripts/compare-rails.py --fixed-port-pairing --launch-id "$arm" < "$cohort")
+```
+
+Now export one plan **per worker** using that same input and arm. Set
+`attempt`, `instance` and `uid` independently from the current job. Use a
+new private directory for each target. Stop if either plan is withheld.
+
+```bash
 AGCO_TRIAL_WORKLOAD="$attempt" AGCO_TRIAL_INSTANCE="$instance" AGCO_TRIAL_POD_UID="$uid" \
-  python3 -B scripts/compare-rails.py --compare-pairing --worker-plan "$arm" \
+  python3 -B scripts/compare-rails.py --fixed-port-pairing --worker-plan "$arm" \
   < "$cohort" > "$private/plan.json"
 ```
+
+On exit 1 there is no plan or ID on stdout. The JSON diagnostic on stderr
+distinguishes `ineligible` (for example, a down port), `different` (leaves do
+not match) and `unknown` (such as stale evidence). Exit 2 is invalid input.
 
 Use the job's existing private input channel to deliver each plan to just
 its worker after startup. Use a new directory on each worker for every
@@ -115,14 +129,18 @@ set -euo pipefail
 for action in check run; do
   mpirun --hostfile "$hosts" -np 2 --map-by ppr:1:node --bind-to none --timeout 120 \
     python3 -B /opt/agco/scripts/nccl-trial.py "$action" "pairing-$arm" \
-    --plan "/run/trial/$attempt/plan.json" --identity-dir "/run/trial/$attempt/id" --output "$out" \
+    --launch-id "$launch_id" --plan "/run/trial/$attempt/plan.json" \
+    --identity-dir "/run/trial/$attempt/id" --output "$out" \
     --access-probe /opt/agco-access/agco-access-probe \
     --agent /opt/agco/bin/agent --binary /opt/nccl_tests/build/all_reduce_perf
 done
 ```
 
-`check` opens devices but does not start a collective. `run` repeats the
-checks and starts the same validated AllReduce as the baseline. Its child gets
+`check` verifies the common launch ID and opens devices but does not start a
+collective. Wait for both checks to pass. `run` repeats the local checks and
+starts the same validated AllReduce as the baseline. There is no distributed
+lock: keep the launch ID and all inputs unchanged between steps, and abort
+the job if either worker fails. Only the benchmark child gets
 one [exact HCA port](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-ib-hca)
 and one verified CUDA ordinal. Only the focus control deliberately selects
 the GPU from the **other** pair. Do not force GPUDirect RDMA (GDR), import
@@ -145,6 +163,12 @@ control may have a nonlocal path or a non-GDR connector. Wrong results, changed
 grants, mixed attempts, missing evidence or a failed run withhold **all**
 comparisons. Diagnose one attempt with `inspect`; the intentional nonlocal
 control should be diagnostic-only. Do not discard failures from the job ledger.
+
+The setup digest compares each worker's inherited CPU mask, CUDA, NCCL,
+OpenMP, NVIDIA and loader settings, configuration files, benchmark and probe
+bytes across attempts. It does not identify the actual libraries the process
+loaded or how it pinned threads later. Independently check the worker image,
+driver, loaded builds, runtime affinity, isolation and equal offered load.
 
 On exit 0, `runs` shows endpoint slots, GDR connector counts and isolated port
 deltas. `rails` shows out-of-place times, bus bandwidth and connector changes

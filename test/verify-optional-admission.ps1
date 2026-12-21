@@ -65,6 +65,10 @@ Assert-Render '1.36.4' @('--set', 'allowUCX=true') '' 'allowUCX requires inferen
 Assert-Render '1.36.4' @('--set', 'inference=true', '--set-string', 'allowUCX=false') '' 'allowUCX must be boolean'
 Assert-Render '1.36.4' @('--set', 'inference=true', '--set', 'allowUCX=1') '' 'allowUCX must be boolean'
 Assert-Render '1.36.4' @('--set', 'inference=true', '--set', 'allowUCX=null') '' 'allowUCX must be boolean'
+# Removing a default during render models the missing key in --reuse-values
+# from a release that predates process-wide UCX selection. It must stay off.
+Assert-Render '1.36.4' @('--is-upgrade', '--set', 'inference=true', '--set', 'allowUCX=null') $agent
+Assert-Render '1.36.4' @('--is-upgrade', '--set', 'inference=true', '--set-string', 'allowUCX=false') '' 'allowUCX must be boolean'
 
 # Discovery and reporting must not grant API access, add a second agent or mount
 # writable host paths when not explicitly enabled.

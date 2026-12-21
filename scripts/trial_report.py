@@ -115,7 +115,8 @@ def read_rank(folder, record, reasons, placement):
                 'uncontrolled_graph')
         require(graph['groups'] is not None and not graph['conflict'], 'unknown_rail_groups')
     if policy.pairing:
-        require(not graph['policies'] and not graph['imported'] and not graph['fallback'], 'uncontrolled_graph')
+        require(not graph['policies'] and not graph['imported'] and not graph['fallback']
+                and graph['winners'] <= {0, 2}, 'uncontrolled_graph')
         require((log['cuda'], log['gpu']) == pairing_gpu(plan), 'rank_gpu_mismatch')
     if plan is not None:
         require(log['filter'] == plan['hcaFilter'], 'wrong_effective_filter')
@@ -376,9 +377,11 @@ def analyze_ranks(ranks, *, placement_grants=None):
         groups[target['instance']] = observed.pop() if len(observed) == 1 else None
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
     if MODES[mode].pairing:
-        choices = [r.record['plan']['pairing'] for r in ranks.values()]
-        require(sum(c['focus'] for c in choices) == 1 and len({c['railIndex'] for c in choices}) == 1,
-                'mixed_pairing_design')
+        from pairing_trial import pairing_launch_id
+        plans = {rank: r.record['plan'] for rank, r in ranks.items()}
+        launch_id = pairing_launch_id(plans)
+        require(len({p['pairing']['railIndex'] for p in plans.values()}) == 1
+                and all(r.record.get('launchId') == launch_id for r in ranks.values()), 'unmatched_pairing_plan')
     if not result['correct']:
         reasons.add('incorrect_result')
     counts, workers, edges = transport(ranks, logs, inventories, mode, reasons)

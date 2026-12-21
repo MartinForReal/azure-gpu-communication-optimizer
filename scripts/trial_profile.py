@@ -49,6 +49,10 @@ MODES = {
 class Withheld(Exception):
     """Only static diagnostic codes may cross the private capture boundary."""
 
+    def __init__(self, reason, *, status='unknown'):
+        super().__init__(reason)
+        self.status = status
+
 
 def require(condition, code):
     if not condition:

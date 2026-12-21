@@ -111,6 +111,13 @@ def environment(folder, plan):
     settings = {k: v for k, v in os.environ.items() if k.startswith(('NCCL_', 'CUDA_'))
                 and k not in ('NCCL_TOPO_FILE', 'NCCL_CONF_FILE')}
     setup = hashlib.sha256(json.dumps([settings, config_files], sort_keys=True).encode())
+    if policy is not None and policy.pairing:
+        # These are the inputs at launch, not proof of the DSOs eventually
+        # loaded or of a library's later CPU pinning. Store no raw values.
+        loader = {k: v for k, v in os.environ.items() if k.startswith(('LD_', 'OMP_', 'NVIDIA_'))}
+        affinity = sorted(os.sched_getaffinity(0))
+        require(affinity, 'unknown_cpu_mask')
+        setup.update(json.dumps([loader, affinity], sort_keys=True).encode())
     return env, setup
 
 
@@ -142,6 +149,7 @@ def confirm_pairing(probe, plan):
 def run(args):
     require((args.mode == 'baseline') == (args.plan is None), 'wrong_input_for_mode')
     require(MODES[args.mode].pairing == (args.access_probe is not None), 'wrong_probe_for_mode')
+    require(len(args.launch_id or []) == int(MODES[args.mode].pairing), 'wrong_pairing_launch')
     plan = load(args.plan) if args.plan else None
     sku = args.sku if args.mode == 'baseline' else plan['sku']
     if sku not in PROFILE['skus']:
@@ -167,6 +175,8 @@ def run(args):
     if plan is not None:
         check_plan(plan, args.mode, identity, size, before, datetime.now(timezone.utc))
         if MODES[args.mode].pairing:
+            from pairing_trial import check_launch_id
+            check_launch_id(plan, args.launch_id[0])
             confirm_pairing(args.access_probe, plan)
             setup.update(hashlib.sha256(evidence_bytes(args.access_probe)).digest())
             ordinal, _ = pairing_gpu(plan)
@@ -196,5 +206,7 @@ def run(args):
                   target=identity, plan=plan, mode=args.mode, sku=sku, rank=rank, world=world,
                   localRank=local, localSize=size, startedAt=start.isoformat(), endedAt=end.isoformat(),
                   exitCode=result.returncode)
+    if args.launch_id:
+        record['launchId'] = args.launch_id[0]
     (folder / 'record.json').write_text(json.dumps(record))
     return int(result.returncode != 0)

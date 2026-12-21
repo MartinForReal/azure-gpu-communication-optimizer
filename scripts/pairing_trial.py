@@ -1,10 +1,27 @@
 """An isolated two-rail crossover. Never offer a nonlocal choice as job advice."""
 
+import re
+
 from locality_plan import attested_nccl_settings, trial_plan
 from nccl_channels import NCCL_VERSION
 from rail_evidence import (check_grants, compare_at, current_pods, fingerprint, grants_in_scope,
                            local_grant, placement_id)
-from trial_profile import MODES, check_plan, require
+from trial_profile import MODES, Withheld, check_plan, require
+
+
+def pairing_launch_id(plans):
+    # Order by experimental role, not by a request array or the MPI hostfile.
+    # Each digest includes the whole cohort fingerprint, arm and fixed rail.
+    focus, peer = sorted(plans.values(), key=lambda p: not p['pairing']['focus'])
+    require(focus['pairing']['focus'] and not peer['pairing']['focus'], 'mixed_pairing_design')
+    return fingerprint(focus) + ':' + fingerprint(peer)
+
+
+def check_launch_id(plan, value):
+    require(re.fullmatch('[0-9a-f]{64}:[0-9a-f]{64}', value), 'wrong_pairing_launch')
+    focus, peer = value.split(':')
+    require(focus != peer and fingerprint(plan) == (focus if plan['pairing']['focus'] else peer),
+            'wrong_pairing_launch')
 
 
 def pairing_plans(request, mode, now):
@@ -13,7 +30,8 @@ def pairing_plans(request, mode, now):
     require(MODES[mode].pairing and len(workers) == len(rails) == 2
             and set(spec) == {'focusPodUID', 'rail'} and spec['rail'] in rails, 'invalid_pairing_design')
     result = compare_at(request, now)
-    require(result['status'] == 'match', 'unverified_placement')
+    if result['status'] != 'match':
+        raise Withheld(result.get('reason', 'different_required_leaves'), status=result['status'])
     grants = [w['grant'] for w in workers]
     approved = check_grants(request, result, trial_plan(workers, rails), now)
     require(approved['status'] == 'candidate' and grants_in_scope(request, grants) and current_pods(workers)

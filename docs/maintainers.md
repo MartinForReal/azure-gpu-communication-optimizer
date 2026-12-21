@@ -45,7 +45,8 @@ run `python3 -B test/verify-pod-groups.py bin/agent`. Swap valid grants between
 roles without changing a single GPU-to-NIC pair; the checker must flag it.
 For [GPU selection](pairing-trial.md), run `python3 -B test/verify-pairing.py bin/agent`.
 Keep one faster and one slower rail in the fixture. Check a valid worker with
-the wrong CUDA ordinal and an idle spare port with unexplained traffic. The
+the wrong CUDA ordinal and an idle spare port with unexplained traffic. Mix two
+individually valid plans under one launch ID and withhold before launch. The
 [native probe check](../VALIDATION.md#worker-access) must also run the crossover.
 When changing what runs inside the worker, exercise the [three delivery checks](../VALIDATION.md#worker-access).
 Keep the version-only smoke test distinct from a real rank invocation. Start

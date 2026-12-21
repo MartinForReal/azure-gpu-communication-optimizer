@@ -40,15 +40,21 @@ def arm_filter(advice, arm):
     return advice['hcaFilter'] if arm == 'candidate' else advice.get('controlHcaFilter')
 
 
-def pairing_plan(request, arm):
-    from pairing_trial import pairing_plans
-    identity = worker_target()
+def pairing_output(request, arm, shared):
+    from pairing_trial import pairing_launch_id, pairing_plans
     plans = pairing_plans(request, 'pairing-' + arm, datetime.now(timezone.utc))
+    if any(k in os.environ for k in ('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_TESTS_DEVICE')):
+        raise Withheld('transport_override')
+    now = datetime.now(timezone.utc)
+    if any(now >= timestamp(p['expiresAt']) for p in plans.values()):
+        raise Withheld('expired_allocation')
+    if shared:
+        return pairing_launch_id(plans)
+    identity = worker_target()
     plan = plans.get(identity['instance'])
-    if (not plan or plan['target'] != identity or datetime.now(timezone.utc) >= timestamp(plan['expiresAt'])
-            or any(k in os.environ for k in ('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_TESTS_DEVICE'))):
+    if not plan or plan['target'] != identity:
         raise Withheld('unverified_target')
-    return plan
+    return json.dumps(plan)
 
 
 def worker_plan(request, result, target, mode):
@@ -104,8 +110,8 @@ if __name__ == '__main__':
                        help='compare identical HCAs with and without explicit NCCL rail IDs')
     trial.add_argument('--compare-cross-nic', action='store_true',
                        help='plan 2 vs 0 on the same ports of aligned workers; requires --worker-plan')
-    trial.add_argument('--compare-pairing', action='store_true',
-                       help='hold both IB ports fixed and change one GPU; requires --worker-plan')
+    trial.add_argument('--fixed-port-pairing', action='store_true',
+                       help='hold both IB ports fixed and change one GPU; use --worker-plan or --launch-id')
     parser.add_argument('--require-reduction', action='store_true',
                         help='with --suggest-hcas, withhold unchanged active grant sets')
     output = parser.add_mutually_exclusive_group()
@@ -113,17 +119,22 @@ if __name__ == '__main__':
                         help='emit only the exact HCA value for the target workload, machine and Pod UID')
     output.add_argument('--worker-plan', action='append', choices=('control', 'candidate'),
                         help='emit a private short-lived plan for one benchmark worker')
+    output.add_argument('--launch-id', action='append', choices=('control', 'candidate'),
+                        help='print both plan fingerprints for a shared fixed-port launch')
     args = parser.parse_args()
-    if args.compare_pairing:
-        if not args.worker_plan or len(args.worker_plan) != 1 or args.require_reduction:
-            parser.error('pairing requires a single worker plan')
+    if args.fixed_port_pairing:
+        selection = args.worker_plan or args.launch_id
+        if not selection or len(selection) != 1 or args.require_reduction:
+            parser.error('pairing requires a single worker plan or launch ID')
         try:
-            print(json.dumps(pairing_plan(read_input(sys.stdin.buffer), args.worker_plan[0])))
-        except Withheld:
-            sys.exit('pairing plan withheld')
+            print(pairing_output(read_input(sys.stdin.buffer), selection[0], bool(args.launch_id)))
+        except Withheld as error:
+            sys.exit(json.dumps({'status': error.status, 'reason': str(error)}))
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, RecursionError):
             parser.exit(2, 'invalid pairing input\n')
         sys.exit(0)
+    if args.launch_id:
+        parser.error('launch IDs are for fixed-port pairing only')
     if args.compare_cross_nic and not args.worker_plan:
         parser.error('cross-NIC comparisons require a worker plan')
     selection = args.worker_filter or args.worker_plan

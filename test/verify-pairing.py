@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 from tempfile import TemporaryDirectory
@@ -15,8 +16,16 @@ from verify_locality import bind_grant_ids, drop_extra_grants
 
 trial = runpy.run_path(str(Path(__file__).with_name('verify-trial.py')))
 PLANNER, TRIAL, call, target = (trial[k] for k in ('PLANNER', 'TRIAL', 'call', 'target'))
-SELECT = PLANNER + ['--compare-pairing', '--worker-plan']
+SELECT = PLANNER + ['--fixed-port-pairing', '--worker-plan']
+LAUNCH = PLANNER + ['--fixed-port-pairing', '--launch-id']
 edited = trial['edited']
+
+
+def launch_id(data, env, arm):
+    result = call(LAUNCH + [arm], env, data=data)
+    if result.stderr or not re.fullmatch(r'[0-9a-f]{64}:[0-9a-f]{64}\n', result.stdout):
+        raise RuntimeError('expected just the common pair of plan fingerprints')
+    return result.stdout.strip()
 
 
 def example(agent, env):
@@ -31,6 +40,7 @@ def example(agent, env):
 
 
 def check_planner(request, env):
+    call(PLANNER + ['--compare', '--help'], env)  # existing cross-NIC abbreviation
     first, second = request['workers']
     for worker, focus, port in [(first, True, '=mlx5_ib7:1'), (second, False, '=mlx5_ib6:1')]:
         job = env | target(worker)
@@ -45,20 +55,36 @@ def check_planner(request, env):
         if other['instance'] in result.stdout or 'private-leaf' in result.stdout:
             raise RuntimeError('plan exposed another worker or the fabric map')
         reversed_request = request | {'workers': [second, first]}
-        reordered = json.loads(call(SELECT + ['candidate'], job, data=reversed_request).stdout)
-        if any(reordered[k] != plan[k] for k in ('pairing', 'target', 'hcaFilter', 'placement', 'gpus', 'nics')):
-            raise RuntimeError('worker order or arm changed an endpoint grant')
+        reordered = json.loads(call(SELECT + ['control'], job, data=reversed_request).stdout)
+        if any(reordered[k] != plan[k] for k in plan if k != 'cohort'):
+            raise RuntimeError('worker order changed the selection')
+        paired = json.loads(call(SELECT + ['candidate'], job, data=request).stdout)
+        if paired != plan | {'mode': 'pairing-candidate'}:
+            raise RuntimeError('the paired arm changed an endpoint grant')
     print('PASS: opposite local HCA orders, same rail, one selected worker')
 
-    def rejected(data, changes=None):
+    def rejected(data, changes=None, *, status='unknown', reason=None):
         result = call(SELECT + ['control'], env | target(first) | (changes or {}), 1, data)
-        if result.stdout or result.stderr != 'pairing plan withheld\n':
+        report = json.loads(result.stderr)
+        if (result.stdout or report.keys() != {'status', 'reason'} or report['status'] != status
+                or not re.fullmatch('[a-z_]+', report['reason']) or reason and report['reason'] != reason):
             raise RuntimeError('unexpected public rejection output')
 
+    rejected(request | {'fabric': 'other'}, status='ineligible', reason='outside_fabric')
+    old = deepcopy(request)
+    old['workers'][0]['observedAt'] = '2020-01-01T00:00:00Z'
+    rejected(old, reason='stale_capture')
+    down = deepcopy(request)
+    down['workers'][0]['pciMap']['devices']['0107:00:00.0']['ports'][0]['state'] = '1: DOWN'
+    rejected(down, status='ineligible', reason='required_port_down')
+    withheld = call(LAUNCH + ['candidate'], env, 1, down)
+    if withheld.stdout or json.loads(withheld.stderr)['status'] != 'ineligible':
+        raise RuntimeError('launch ID issued despite an unavailable rail')
+    call(PLANNER + ['--suggest-hcas', '--launch-id', 'control'], env, 2, request)
     for name in ('NCCL_CROSS_NIC', 'NCCL_IB_HCA', 'NCCL_TESTS_DEVICE'):
         rejected(request, {name: ''})
     for option in (['--worker-filter', 'candidate'], [], ['--worker-plan', 'control', '--require-reduction']):
-        call(PLANNER + ['--compare-pairing', *option], env | target(first), 2, request)
+        call(PLANNER + ['--fixed-port-pairing', *option], env | target(first), 2, request)
     rejected(request | {'pairing': request['pairing'] | {'rail': 'r2'}})
     rejected(request | {'pairing': request['pairing'] | {'focusPodUID': 'missing'}})
     for change in ({'authorized': False}, {'generation': 'other'}, {'podUID': 'retired'}, {'hcaFilterUnset': False},
@@ -85,7 +111,7 @@ def check_planner(request, env):
         different = deepcopy(request)
         port = next(p for p in different['workers'][1]['evidence']['ports'] if p['rail'] == 'r1')
         port[key] = 'different'
-        rejected(different)
+        rejected(different, status='different' if key == 'leaf' else 'unknown')
     # These are otherwise valid complete assignments, but only r2 shares
     # the same XML CPU as r0. r4 also changes the CPU domain of the GPU.
     for rail, gpu, nic in [('r2', '000a', '0106'), ('r4', '0008', '0104')]:
@@ -132,11 +158,25 @@ if ordinal == 1 and os.getenv('DENIED'):
 print(os.getenv('RESPONSE', 'agco-access-v1 ok'))
 ''')
     cmd = ['pairing-control', '--plan', plan, '--output', root / 'preflight', '--agent', agent, '--binary', binary]
+    shared = launch_id(request, env, 'control')
+    cmd.extend(['--launch-id', shared])
     check = TRIAL + ['check', *cmd, '--access-probe', probe]
     call(check, job)
     if not all((root / f'checked-{ordinal}').exists() for ordinal in (0, 1)):
         raise RuntimeError('preflight must verify both ordinal and device pairs inside this worker')
     call(TRIAL + ['check', *cmd], job, 1)
+    call(TRIAL + ['check', *cmd[:-2], '--access-probe', probe], job, 1)
+    # Both plans are individually valid for this target and attempt. Only
+    # one can be used for the common choice that the launcher distributed.
+    for choice in ({'rail': 'r1'}, {'focusPodUID': 'pod-worker-2'}):
+        other = request | {'pairing': request['pairing'] | choice}
+        plan.write_text(call(SELECT + ['control'], job, data=other).stdout)
+        for action in ('check', 'run'):
+            bad = call(TRIAL + [action, *cmd, '--access-probe', probe], job, 1)
+            if bad.stdout or bad.stderr != 'benchmark withheld: wrong_pairing_launch\n':
+                raise RuntimeError('wrong common launch not withheld before the benchmark')
+    plan.write_text(call(SELECT + ['control'], job, data=request).stdout)
+    print('PASS: two otherwise valid plans for different rails or roles cannot share a launch')
     for change in ({'NCCL_TESTS_DEVICE': ''}, {'NCCL_NET_GDR_LEVEL': 'SYS'}, {'NCCL_GRAPH_FILE': 'private'},
                    {'NCCL_CROSS_NIC': '2'}, {'NCCL_IB_HCA': ''}, {'CUDA_VISIBLE_DEVICES': '6,7'},
                    {'DENIED': 'true'}, {'RESPONSE': 'private-failure'}, {'OMPI_COMM_WORLD_LOCAL_SIZE': '2'}):
@@ -157,6 +197,30 @@ print(os.getenv('RESPONSE', 'agco-access-v1 ok'))
         raise RuntimeError('preflight or a denied worker launched a benchmark')
     print('PASS: both assigned pairs checked before launch in the original CUDA view')
 
+    # This stand-in emits no benchmark result. Exercise only the recorded
+    # launch setup; the block replay separately rejects a changed digest.
+    def setup(name, launch):
+        dest = root / name
+        options = cmd.copy()
+        options[options.index('--output') + 1] = dest
+        call(TRIAL + ['run', *options, '--access-probe', probe], launch)
+        return json.loads((dest / 'rank-0/record.json').read_text())['setupSha256']
+
+    original_setup = setup('ordinary', job)
+    if setup('another-loader', job | {'LD_LIBRARY_PATH': str(root / 'unused')}) == original_setup:
+        raise RuntimeError('changed loader environment was invisible to replay')
+    affinity = os.sched_getaffinity(0)
+    if len(affinity) > 1:
+        try:
+            os.sched_setaffinity(0, {min(affinity)})
+            if setup('one-cpu', job) == original_setup:
+                raise RuntimeError('changed CPU affinity was invisible to replay')
+        finally:
+            os.sched_setaffinity(0, affinity)
+        print('PASS: changed loader environment and CPU mask change the pairing setup digest')
+    else:
+        print('SKIP: only one CPU available for the affinity control')
+
 
 def capture_run(root, number, template, env, rail, arm, scale, fixture):
     # The two hosts expose opposite network orders for the same two rails.
@@ -173,6 +237,7 @@ def capture_run(root, number, template, env, rail, arm, scale, fixture):
     if number % 2:
         request['workers'] = workers[::-1]
     (trial_dir / 'cohort.json').write_text(json.dumps(request))
+    shared = launch_id(request, env, arm)
     ports = [7 - rail, 6 + rail]
     cuda = [rail if arm == 'candidate' else 1 - rail, 1 - rail]
     gpus = [['000c:00:00.0', '000b:00:00.0'][i] for i in cuda]
@@ -224,7 +289,7 @@ print(json.dumps(snapshot))
         log = log.replace('cudaDev 0 nvmlDev 0', f'cudaDev {cuda[rank]} nvmlDev {7 - cuda[rank]}')
         log = log.replace('commId 0xabc', f'commId 0xabc{number}')
         binary = trial['stand_in'](folder, rank, log, reported if rank == 0 else '', expected, device=str(cuda[rank]))
-        jobs.append((TRIAL + ['run', 'pairing-' + arm, '--plan', plan, '--agent', agent, '--binary', binary,
+        jobs.append((TRIAL + ['run', 'pairing-' + arm, '--plan', plan, '--launch-id', shared, '--agent', agent, '--binary', binary,
                               '--access-probe', probe, '--output', result], job))
     trial['concurrent'](jobs)
     for rank in (0, 1):
@@ -288,12 +353,24 @@ def check_negatives(block, env):
     rec = b / 'record.json'
     original = json.loads(rec.read_text())
     for change, failure in [({'setupSha256': 'c' * 64}, 'changed_setup'),
+                            ({'launchId': 'private-wrong'}, 'unmatched_pairing_plan'),
                             ({'plan': original['plan'] | {'hcaFilter': '=mlx5_ib6:1'}}, 'unmatched_pairing_plan'),
                             ({'exitCode': 1}, 'inconclusive_pairing')]:
         with edited({rec: original | change}):
             replay(block, env, failure)
     path = a / 'nccl.log'
     text = path.read_text()
+    # Keep the physical device right and make both producers agree on the
+    # wrong ordinal. A join between stdout and the log alone is insufficient.
+    stdout = a / 'stdout.txt'
+    with edited({path: text.replace('[1] NCCL INFO', '[0] NCCL INFO').replace('cudaDev 1', 'cudaDev 0'),
+                 stdout: stdout.read_text().replace('device  1', 'device  0', 1)}):
+        replay(block, env, 'rank_gpu_mismatch')
+    winner = 'worker-000:1000:123 [1] NCCL INFO Pattern 4, crossNic {}, nChannels 1, bw 1/1\n'
+    with edited({path: winner.format(0) + text}):
+        replay(block, env)
+    with edited({path: winner.format(1) + text}):
+        replay(block, env, 'uncontrolled_graph')
     for replacement, reason in [
         (text.replace('busId b00000', 'busId c00000'), 'rank_gpu_mismatch'),
         (text.replace('mlx5_ib7:1/IB', 'mlx5_ib6:1/IB'), 'invalid_rank_log'),
@@ -309,7 +386,6 @@ def check_negatives(block, env):
         log = directory / 'nccl.log'
         with edited({log: log.read_text().replace('/GDRDMA', '', 1)}):
             replay(block, env, reason)
-    stdout = a / 'stdout.txt'
     with edited({stdout: stdout.read_text().replace('0 OK', '1 FAILED')}):
         replay(block, env, 'inconclusive_pairing')
     after = b / 'after.json'
@@ -339,7 +415,7 @@ def check_negatives(block, env):
     for rank, worker in enumerate(refreshed['workers']):
         plan = json.loads(call(SELECT + ['candidate'], env | target(worker), data=refreshed).stdout)
         record = block / 'run-4' / ('left' if rank == 0 else 'right') / f'rank-{rank}/record.json'
-        changes[record] = json.loads(record.read_text()) | {'plan': plan}
+        changes[record] = json.loads(record.read_text()) | {'plan': plan, 'launchId': launch_id(refreshed, env, 'candidate')}
     with edited(changes):
         replay(block, env, 'changed_placement')
     logs = list((block / 'run-4').glob('*/rank-*/nccl.log'))

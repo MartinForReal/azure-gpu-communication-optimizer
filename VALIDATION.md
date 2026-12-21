@@ -75,7 +75,9 @@ These additional offline checks use the same synthetic host inventory:
 - `python3 -B test/verify-pairing.py bin/agent` runs the [four-run crossover](docs/pairing-trial.md).
   It deliberately swaps HCA order on the second worker. It verifies the
   benchmark child's exact GPU ordinal, unchanged visibility and fixed port,
-  and checks both endpoint logs and isolated counters. The [native probe
+  and checks both endpoint logs and isolated counters. Two otherwise valid
+  plans from different rails must not pass the common launch check. A changed
+  CPU mask or loader setting changes the setup digest. The [native probe
   rehearsal](#worker-access) repeats this with synthetic driver calls.
 
 ### Native benchmark startup
@@ -270,6 +272,12 @@ AGCO never supplies both. The test checks the parser and loaded library
 identity, not which [prefix a NIXL build requests](docs/user-guide.md#nixl-or-vllm-experimental).
 It creates no UCX endpoint and transfers no KV data. Verify the loaded
 backend, selected data port, correctness and latency on the target workers.
+
+In a disposable CPU-only kind 1.36.4 cluster, a Helm upgrade with
+`--reuse-values` from the previous chart (no `allowUCX` key) kept direct
+UCX off. Enabling and then disabling it added and removed the agent flag.
+No DaemonSet agent was scheduled on the CPU node. The separate CDI check
+below verifies the resulting process settings with a local test agent.
 
 ## Containerd CDI ordering
 

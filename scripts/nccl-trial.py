@@ -28,6 +28,7 @@ def main():
         worker.add_argument('--output', type=Path, required=True, help='private, fresh directory for this attempt')
         worker.add_argument('--agent', type=Path, required=True, help='trusted AGCO binary with --pci-map')
         worker.add_argument('--access-probe', type=Path, help='trusted agco-access-probe for pairing trials only')
+        worker.add_argument('--launch-id', action='append', help='one common launcher value for both pairing ranks')
         worker.add_argument('--binary', type=Path, required=True, help='trusted MPI all_reduce_perf executable')
     report = actions.add_parser('inspect', help='inspect one or two private worker captures offline')
     report.add_argument('workers', nargs='+', type=Path, help='one directory per worker in this run')
@@ -42,9 +43,12 @@ def main():
     offline = args.action in ('inspect', 'pair', 'placement', 'pairing')
     try:
         if offline:
-            if args.action in ('placement', 'pairing'):
-                from placement_block import pairing, placement
-                result = pairing(args.block) if args.action == 'pairing' else placement(args.block)
+            if args.action == 'placement':
+                from placement_block import placement
+                result = placement(args.block)
+            elif args.action == 'pairing':
+                from pairing_block import pairing
+                result = pairing(args.block)
             else:
                 from trial_report import inspect, pair
                 result = inspect(args.workers) if args.action == 'inspect' else pair(args.control, args.candidate)
