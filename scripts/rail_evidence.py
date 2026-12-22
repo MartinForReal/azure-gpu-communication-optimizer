@@ -180,7 +180,6 @@ def compare_at(request, now, *, placement=False, allow_rail_only=False):
                 return unknown('stale_capture')
             deadlines.append(capture_limit)
             deadlines.append(interval(worker['observedAt'], report['expiresAt'], now))
-            deadlines.append(interval(evidence['observedAt'], evidence['expiresAt'], now))
         except (TypeError, ValueError):
             return unknown('invalid_window')
     if any(w['pciMap']['fabric'] != request['fabric'] for w in workers):
@@ -191,19 +190,28 @@ def compare_at(request, now, *, placement=False, allow_rail_only=False):
     except (KeyError, ValueError):
         return unknown('invalid_port_identity')
     states = [ports[r][1].get('state') for ports in inventories for r in rails if r in ports]
+    # Only a fresh, scoped guest inventory can establish an exclusion. A
+    # bad independent switch observation cannot erase that link state.
+    down = {'status': 'ineligible', 'reason': 'required_port_down'} if '1: DOWN' in states else None
+    try:
+        for worker in workers:
+            evidence = worker['evidence']
+            deadlines.append(interval(evidence['observedAt'], evidence['expiresAt'], now))
+    except (TypeError, ValueError):
+        problem = unknown('invalid_window')
+        return down | {'evidence': problem} if down else problem
     evidence_error = None
     try:
         rows = [leaf_row(w['evidence'], ports, rails) for w, ports in zip(workers, inventories)]
         if not all(valid_id(leaf) for row in rows for leaf in row):
             evidence_error = unknown('missing_leaf')
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, TypeError) as error:
+        # A malformed leaf list is still an input error without a confirmed exclusion.
+        if isinstance(error, TypeError) and not down:
+            raise
         evidence_error = unknown('invalid_evidence_join')
-    if '1: DOWN' in states:
-        # A definite exclusion still stands if another worker lacks a map.
-        down = {'status': 'ineligible', 'reason': 'required_port_down'}
-        if evidence_error:
-            down['evidence'] = evidence_error
-        return down
+    if down:
+        return down | {'evidence': evidence_error} if evidence_error else down
     if len(states) != len(workers) * len(rails) or any(s != '4: ACTIVE' for s in states):
         return unknown('unverified_required_port')
     if evidence_error:

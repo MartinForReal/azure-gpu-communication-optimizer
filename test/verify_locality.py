@@ -337,7 +337,7 @@ def check_comparison(report, other_report, example):
     past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
     future = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
     for field, value in [('generation', 'old'), ('authority', 'other'), ('instance', 'replaced'),
-                         ('observedAt', future), ('expiresAt', past), ('fabric', 'other')]:
+                         ('observedAt', future), ('fabric', 'other')]:
         stale = deepcopy(b)
         stale['evidence'][field] = value
         compare('unknown', workers=[a, stale])
@@ -370,7 +370,8 @@ def check_comparison(report, other_report, example):
     compare('unknown', workers=[a, duplicate])
     down = deepcopy(b)
     ib_port(down)['state'] = '1: DOWN'
-    if compare('ineligible', workers=[a, down]) != {'status': 'ineligible', 'reason': 'required_port_down'}:
+    down_verdict = {'status': 'ineligible', 'reason': 'required_port_down'}
+    if compare('ineligible', workers=[a, down]) != down_verdict:
         raise RuntimeError('down link with complete evidence changed the ordinary report')
     compare('match', workers=[a, down], requiredRails=['r1'])
     incomplete = compare('ineligible', workers=[a, c, down])
@@ -389,6 +390,29 @@ def check_comparison(report, other_report, example):
         result = subprocess.run(COMMAND, input=raw, capture_output=True, text=True, timeout=10)
         if result.returncode != 2 or result.stdout or result.stderr != 'invalid comparison input\n':
             raise RuntimeError('malformed input was accepted or leaked diagnostics')
+
+    # The leaf failure can be on the down worker itself or on a peer.
+    withheld = {'status': 'withheld', 'reason': 'no_verified_match'}
+    expired = deepcopy(b)
+    expired['evidence']['expiresAt'] = past
+    if compare('unknown', suggest=True, workers=[a, expired]) != {
+            'status': 'unknown', 'reason': 'invalid_window', 'trial': withheld}:
+        raise RuntimeError('expired leaves with active ports must not authorize a trial')
+    ib_port(expired)['state'] = '1: DOWN'
+    for pair, reason in [([malformed['workers'][0], down], 'invalid_evidence_join'),
+                         ([a, expired], 'invalid_window')]:
+        result = compare('ineligible', suggest=True, workers=pair)
+        if result != down_verdict | {'evidence': {'status': 'unknown', 'reason': reason}, 'trial': withheld}:
+            raise RuntimeError(f'{reason} changed a known down link or allowed a filter')
+
+    # A DOWN bit alone is not proof: both guest clocks and the port identity matter.
+    expired_map = deepcopy(down)
+    expired_map['pciMap']['expiresAt'] = past
+    bad_port = deepcopy(down)
+    ib_port(bad_port)['guid'] = '0' * 16
+    for peer in (down | {'observedAt': old}, expired_map, bad_port):
+        if compare('unknown', suggest=True, workers=[a, peer])['trial'] != withheld:
+            raise RuntimeError('unverified guest port allowed a filter')
     compare('unknown', requiredRails='r0')
     for field, value in [('layer', 'Ethernet'), ('number', True), ('guid', '0' * 16),
                          ('adapter', 'mlx5_ib6'), ('rail', 'r1')]:

@@ -106,10 +106,13 @@ check consistency, not authenticity. Use synchronized clocks.
   above the initial value between samples cannot be detected here.
 
 Exit 0 means a report, **not** a match. Inspect `status`, `reason` when present,
-`differentRailIndexes` (zero-based) and `expiresAt`. A required port that is
-down remains `ineligible`; if the port-to-leaf join also fails, `evidence`
-reports that independent `unknown` and its reason. Malformed input exits 2
-without echoing it. Keep the independent fabric gate even if evidence is absent.
+`differentRailIndexes` (zero-based) and `expiresAt`. A fresh guest inventory
+with matching scope and identities can establish `ineligible` / `required_port_down`
+even when the separate switch observation has expired or its port list is
+malformed. In that case `evidence` reports `unknown` and a second reason.
+A stale guest capture cannot establish a down port. With active ports, expired
+leaf data gives `unknown` and a malformed port list exits 2 without echoing
+the input. None of these cases supplies a filter. Keep the fabric gate separate.
 
 ## Compare worker placement
 
