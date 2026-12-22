@@ -58,6 +58,9 @@ the cleanup failures. Confirm that the ordinary probe still starts without
 the newer DMA-BUF interfaces. A registration result is not a transfer test.
 For device constraints, run the [gate-off and gate-on scheduler cases](../VALIDATION.md#scheduler-validation);
 test each request alone so the other selector cannot mask a missing guard.
+For the full-node request, keep seven eligible IB endpoints plus a shareable
+device and an alias. Confirm the original worker waits for the eighth, then
+check disjoint assignments in the separate split-worker run.
 
 When changing NFD hints, run `python3 -B test/verify-leaf-group.py bin/agent`
 with the fresh Linux build. For [peer preference changes](peer-placement.md),

@@ -3,8 +3,10 @@
 **Question:** Can a stock GPU worker get the same NCCL behavior as an explicitly
 configured MPIJob, without carrying Azure-specific volumes, command flags or
 environment variables in the job? [Kevin Cho's H200 report](hardware-validation-ndv5-h200.md)
-records the first run on `v0.1.0-alpha.4`. It used a different rank layout for
-the no-XML comparison. For a new three-way comparison, hold the layout fixed.
+records the first run on `v0.1.0-alpha.4`. That run used shared RDMA and a
+different rank layout for the no-XML comparison. For a new multi-NIC run,
+use [dedicated IB devices](operations.md#dedicated-ib-on-multi-nic-nodes).
+Keep the allocation method and rank layout fixed across all three arms.
 
 Use `gpu-topology.aks.azure.com/inject: "true"` on the GPU worker Pod template
 for `v0.1.0` or `v0.1.0-beta.1`. With the published `v0.1.0-alpha.4` agent use the
@@ -30,6 +32,22 @@ match this repository byte-for-byte. Git blob IDs:
 | NDv4 | `dde6f06d1a6c39ade87a06c79550662d815b3457` |
 | NDv5 | `fce65815a40cadb6e7edea633a5985d74d5f19b2` |
 
+**Self-managed allocation:** use the sample's [SR-IOV GPU scenario](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/test.sh#L118-L164)
+as a reference. The wrapper derives the NIC count from the GPU count. Verify
+each independently. With eight full GPUs and eight dedicated `rdma/ib`
+devices, the **worker** container for the full-node run can use:
+
+```yaml
+resources:
+  requests: {nvidia.com/gpu: 8, rdma/ib: 8}
+  limits:   {nvidia.com/gpu: 8, rdma/ib: 8}
+```
+
+Check both maps after rendering. Remove shared RDMA keys, including any
+inherited values. For managed DRANET use a [network claim instead](dra-scheduling.md#reserve-all-eight-ndv5-adapters)
+of `rdma/ib`. In either case verify the full set in the worker. Do not use
+the eight-device request for a split worker or a one-pair test.
+
 **Reuse the pattern, not the unmodified job.** The [sample image](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/containers/nccl-tests/Dockerfile#L43-L65)
 builds nccl-tests at `da0b547` and uses SSH port 2222 on both ends. For the
 [source trial](nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus),
@@ -40,8 +58,9 @@ sweep and unchecked command. Retain private results before the MPI operator
 
 ## Prepare two replicated workers
 
-Start with one full GPU per worker on two distinct authorized hosts. Scale
-up only after the [rank preflight](nccl-trial.md#check-the-environment-that-reaches-each-rank)
+Start with one full GPU and one verified local IB device per worker on two
+distinct authorized hosts. Scale up only after the
+[rank preflight](nccl-trial.md#check-the-environment-that-reaches-each-rank)
 and a correct two-rank run. For a Kubeflow MPIJob with Open MPI:
 
 1. Set two Worker replicas, `slotsPerWorker: 1` and `runLauncherAsWorker: false`.

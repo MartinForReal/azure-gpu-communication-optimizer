@@ -5,6 +5,9 @@ Linux GPU VMs. AGCO supplies Azure's description of which GPU and InfiniBand
 adapter share a PCIe path. The runtime agent does **not** enable RDMA, change scheduling, or
 allocate a network device. A successful adjustment is not a bandwidth result.
 
+**Several InfiniBand NICs per node?** [Reserve dedicated adapters](operations.md#dedicated-ib-on-multi-nic-nodes)
+for each worker. Do not use shared RDMA slots for the multi-NIC trial.
+
 **Wrong device assigned?** Check [native DRA pairing](dra-scheduling.md).
 Keep an existing correct claim. Do not add another request to enable AGCO.
 

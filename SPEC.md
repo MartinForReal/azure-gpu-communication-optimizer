@@ -178,6 +178,15 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
 
 ## Ownership and roadmap
 
+**Multi-NIC trial policy:** reserve distinct, dedicated guest IB functions
+per worker Pod. Do not use the RDMA Shared Device Plugin for those nodes.
+Check the [allocation path](docs/operations.md#dedicated-ib-on-multi-nic-nodes)
+and disjoint worker grants before tuning. This is a workload prerequisite,
+not a new NRI policy: device paths alone cannot establish exclusivity. The
+optional [NDv5 network claim](examples/ndv5-dedicated-ib.json) requests all
+eight profile addresses without DRA device sharing. This does not identify
+physical rails or force a GPU-to-port mapping.
+
 1. Keep existing workload allocations when correct. For new pairing requirements,
    [use native DRA](docs/dra-scheduling.md). The workload owns the template;
    Kubernetes owns claim generation and allocation. Drivers own inventory and

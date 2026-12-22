@@ -6,9 +6,10 @@ without AGCO. The H200 results below measure XML delivery, not DRA scheduling.
 ## Local diagnostics
 
 After the [Linux build](README.md#build-and-inspect), run
-`python3 test/verify-diagnostics.py bin/agent`. The test compares both example
-selectors with the embedded profile. Synthetic sysfs tests distinguish a wrong
-allocation from a wrong observed port, check unavailable ports and counter
+`python3 test/verify-diagnostics.py bin/agent`. The test compares the two
+pairing examples and the dedicated eight-NIC request with the embedded
+profile. Synthetic sysfs tests distinguish a wrong allocation from a wrong
+observed port, check unavailable ports and counter
 overflow, reject malformed input and check the retired CLI flags.
 
 Run `python3 test/verify-reporting.py bin/agent` for synthetic same-NUMA
@@ -313,6 +314,25 @@ Run `python3 test/verify-dra.py` with Python 3.10+, Docker, kind and kubectl.
 The [harness](test/verify-dra.py) creates and deletes two disposable clusters
 in sequence using private kubeconfigs. It installs neither AGCO nor real device
 drivers. It checks the API server and scheduler flags for each run.
+
+**Multi-NIC allocation.** The local Kubernetes v1.37.0 test starts with a
+count-only control in a separate synthetic pool. It requires seven ordinary
+results and one with a `shareID`. No real device plugin supplies these devices.
+The [NDv5 network request](examples/ndv5-dedicated-ib.json) instead produced:
+
+```text
+7 eligible PCI functions + shareable, alias and invalid candidates → Pending
+Next inventory generation supplies all 8 → same Pod allocated all 8
+Another Pod asks for 1                   → Pending
+Separate run, 2 Pods asking for 4 each   → disjoint sets covering all 8
+```
+
+The invalid alternatives included Ethernet, a non-RDMA device and an
+out-of-profile address. The test checks driver, pool and device IDs, resolves
+each to its PCI address and compares sets, not order. DRA device sharing is
+separate from the classic RDMA Shared Device Plugin. Neither that plugin nor the SR-IOV
+plugin ran here. These are synthetic network allocations, not evidence of
+GPU locality, exclusive physical uplinks, working IB or a performance change.
 
 With `DRADerivedAttributes` off and on, the [direct example](examples/pcie-root.json)
 requires a valid shared PCIe root and native IB attributes. The gate-off test

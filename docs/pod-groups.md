@@ -24,6 +24,11 @@ have the same four ports. A node label alone cannot detect the swap. A
 mismatch does not prove a communication failure: a different path may exist.
 Two one-rail Pods can use two rails in aggregate, not two per Pod.
 
+Use [dedicated devices](operations.md#dedicated-ib-on-multi-nic-nodes), not
+shared RDMA slots. Compare actual PCI sets **on each node**. The same address
+can recur on another VM, but it must not belong to both Pods on one VM.
+Four devices per Pod can still be the wrong four for the assigned GPUs.
+
 Keep tightly coupled ranks together. For one communicator across Pods on a
 host, check local transport explicitly. In [NCCL 2.32.7](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/paths.cc#L320-L365),
 different host hashes or `/dev/shm` device IDs can rule out ordinary GPU

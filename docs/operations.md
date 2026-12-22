@@ -24,7 +24,7 @@ Worker     open adapter → test GPU memory registration separately → measure 
    claims. Do not run overlapping Network Operator components there.
 2. **Self-managed networking.** NVIDIA Network Operator can install the IB
    kernel driver. The [Azure sample policy](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/configs/nicclusterpolicy/base/nic.yaml#L6-L22)
-   requests DOCA-OFED through `spec.ofedDriver`. Its [shared plugin overlay](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/configs/nicclusterpolicy/rdma-shared-device-plugin/kustomization.yaml)
+   requests DOCA-OFED through `spec.ofedDriver`. Its [SR-IOV overlay](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/configs/nicclusterpolicy/sriov-device-plugin/kustomization.yaml)
    keeps that base. Other installations can use [an existing host driver](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-rdma.html).
    The sample is not an AKS default or a support matrix.
 
@@ -34,7 +34,7 @@ to the worker node. Check the cluster policy and, where supported, the
 whose selector matches that node. The driver may be in the node policy only.
 
 ```sh
-cols='NAME:.metadata.name,STATE:.status.state,DRIVER:.spec.ofedDriver.image,SHARED:.spec.rdmaSharedDevicePlugin.image'
+cols='NAME:.metadata.name,STATE:.status.state,DRIVER:.spec.ofedDriver.image,SRIOV:.spec.sriovDevicePlugin.image,SHARED:.spec.rdmaSharedDevicePlugin.image'
 kubectl --context "${CTX:?}" get nicclusterpolicies.mellanox.com -o "custom-columns=$cols"
 # Only when the NicNodePolicy API is installed:
 kubectl --context "$CTX" get nicnodepolicies.mellanox.com -o "custom-columns=$cols,SELECTOR:.spec.nodeSelector"
@@ -57,11 +57,44 @@ existing container's environment. Recheck assignments after a reload.
 
 **In the worker**, use the normal job user. Set `HCA` to the intended adapter
 name in that container. If available, run `ibv_devinfo -d "${HCA:?}" -i 1`
-and check for `PORT_ACTIVE` and `link_layer: InfiniBand`. In the
-[shared plugin example](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/website/docs/configurations/01-network-operator.md#L101-L109),
-`rdma/shared_ib: 1` is one share, not one exclusive adapter or rail. Check the worker's
-visible set and [measure under isolated load](diagnostics.md#3-check-traffic-separately).
-Use the [split-Pod checker](worker-access.md) only with verified exclusive pairs.
+and check for `PORT_ACTIVE` and `link_layer: InfiniBand` on every assigned port.
+
+## Dedicated IB on multi-NIC nodes
+
+**Use dedicated IB devices for new multi-NIC trials. Do not deploy the RDMA
+Shared Device Plugin on those nodes.** This is the trial policy, not an AKS
+limitation. A [shared slot](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/website/docs/configurations/01-network-operator.md#L101-L129)
+can expose the same set of adapters to multiple Pods. An NCCL filter limits
+selection inside one process; it does not reserve a device.
+
+```text
+Eight verified IB functions on one worker node (example)
+Whole node   Pod A ← 1 2 3 4 5 6 7 8
+Split node   Pod A ← 1 2 3 4          Pod B ← 5 6 7 8
+```
+
+Numbers stand for distinct guest PCI functions, not adapter names or rails.
+Two ranks in one Pod can use the same assigned NIC. Different worker Pods
+on that node must have disjoint assignments. Choose one allocation path:
+
+- **Self-managed:** use the [SR-IOV Network Device Plugin](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/configs/nicclusterpolicy/sriov-device-plugin/sriov.yaml#L7-L26)
+  with RDMA enabled if it discovers the intended IB functions. The Azure
+  sample advertises `rdma/ib`. Request the [verified device count](aks-infiniband-pilot.md#reuse-the-upstream-control),
+  not `rdma/shared_ib`. Keep GPU and NIC quantities independent.
+- **Managed DRANET:** request [dedicated devices per worker](dra-scheduling.md#reserve-all-eight-ndv5-adapters)
+  with a network claim. Do not add a second device plugin or request the
+  same NICs as extended resources.
+
+Before a trial, check the effective policies, device publishers and rendered
+worker requests. Confirm that `rdmaSharedDevicePlugin` does not target these
+nodes and that no other resource exposes the same functions.
+If migrating, move or stop affected consumers under the pool owner's change
+process first. Changing a request does not revoke existing device access.
+Check [allocated IDs](user-guide.md#inspect-gpu-and-ib-device-identity)
+against the worker's usable adapters. A count alone cannot guarantee GPU
+locality. If identity, exclusivity or native IB is unverified, stop the trial
+rather than falling back to shared slots. [Measure actual traffic](diagnostics.md#3-check-traffic-separately)
+separately: even distinct guest functions can share physical infrastructure.
 
 ## Where did the worker stop?
 

@@ -198,7 +198,9 @@ attempt identity and supply each worker's independent `grant` record. See
   every peer if the cohort changes, even within one workload attempt.
 - `authorized`, `reachable` and `capacityVerified` set to true only after
   independently confirming fabric authorization, peer connectivity and the
-  necessary exclusive capacity for the job. Confirm `hostNamesVerified` (same
+  necessary exclusive capacity for the job. For a [multi-NIC node](operations.md#dedicated-ib-on-multi-nic-nodes),
+  a shared plugin slot or a process-level HCA filter cannot justify
+  `capacityVerified`. Confirm `hostNamesVerified` (same
   HCA names inside the worker) and `hcaFilterUnset` (no HCA override in either
   environment or NCCL config). The tool checks attestations, not live state.
   Leave them unset when uncertain. Recheck immediately before launch.

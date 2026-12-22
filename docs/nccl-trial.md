@@ -94,7 +94,8 @@ Do not run this negative control inside an existing MPI allocation.
 
 - Use one, then two matching `Standard_ND96isr_H100_v5` or
   `Standard_ND96isr_H200_v5` Linux VMs. Confirm distinct hosts, exclusive full
-  GPUs, the intended IB allocation, peer connectivity and fabric authorization.
+  GPUs and, for IB runs, [dedicated adapters](operations.md#dedicated-ib-on-multi-nic-nodes),
+  peer connectivity and fabric authorization.
   No MIG, time slicing, fused adapters, port renaming or external **NCCL
   network plugins**. This restriction does not exclude [NVIDIA Network
   Operator](operations.md#who-supplies-infiniband-on-aks) managing the node's IB driver.

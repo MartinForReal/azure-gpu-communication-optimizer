@@ -21,6 +21,7 @@ Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
                                           AGCO supplies XML
 ```
 
+- Running a multi-NIC IB trial? [Reserve dedicated adapters](docs/operations.md#dedicated-ib-on-multi-nic-nodes), not shared slots.
 - Wrong GPU or NIC assigned? Check the [workload's DRA rules](docs/dra-scheduling.md).
   These examples work without AGCO.
 - Several Pods share a node? [Check access and compare rail assignments by peer](docs/pod-groups.md).
@@ -55,7 +56,9 @@ In a **separate** two-rank test with eight GPUs per rank, 1 GiB in-place bus
 bandwidth was 459.52 GB/s with AGCO versus 153.30 GB/s with no XML. The roughly
 3× difference is relative to missing topology, **not** the manual ConfigMap.
 
-Kevin tested `v0.1.0-alpha.4` in native opt-in mode on December 15, 2026.
+Kevin tested `v0.1.0-alpha.4` in native opt-in mode with the shared RDMA
+device plugin on December 15, 2026. This was an XML delivery test, not a
+comparison of shared and dedicated devices.
 These measurements are not a rerun of v0.1.0 or a qualification of other
 SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 
