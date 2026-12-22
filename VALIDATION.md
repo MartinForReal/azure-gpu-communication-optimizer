@@ -219,6 +219,18 @@ link a GPU runtime or load your NCCL configuration. Use only the synthetic
 input generator. Do not feed it guest captures or reuse its mock NVML table in
 a worker. The hardware kit does not depend on this test.
 
+### Late InfiniBand driver
+
+`go test -race -run '^TestLateIBDriver$' .` advances the normal inventory
+refresh loop in virtual time against synthetic NDv5 PCI devices. After NRI
+synchronization, `/readyz` stayed at 200 and new GPU containers got an XML
+proposal even before the IB driver exposed a port or a verbs device. The
+opt-in NIXL hint appeared after both matched, disappeared after detachment
+and returned only for the new device after renumbering. These observations
+are **after refresh**, not guarantees during a reload. The test calls the
+NRI callbacks directly. It does not install a driver or start a real worker.
+See [AKS driver ownership](docs/operations.md#who-supplies-infiniband-on-aks).
+
 ## Worker access
 
 Test [the opt-in checker](docs/worker-access.md) in three steps. Use a fresh

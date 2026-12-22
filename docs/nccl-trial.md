@@ -95,7 +95,9 @@ Do not run this negative control inside an existing MPI allocation.
 - Use one, then two matching `Standard_ND96isr_H100_v5` or
   `Standard_ND96isr_H200_v5` Linux VMs. Confirm distinct hosts, exclusive full
   GPUs, the intended IB allocation, peer connectivity and fabric authorization.
-  No MIG, time slicing, fused adapters, port renaming or network plugins.
+  No MIG, time slicing, fused adapters, port renaming or external **NCCL
+  network plugins**. This restriction does not exclude [NVIDIA Network
+  Operator](operations.md#who-supplies-infiniband-on-aks) managing the node's IB driver.
 - Pin the same image and driver on both workers. Use Open MPI, Python 3.10+,
   [NCCL 2.32.7-1](https://github.com/NVIDIA/nccl/tree/351f33fd087e0c4d0cfb99f1c61dc13da7996c28)
   and [the checked MPI benchmark](#build-and-check-the-real-benchmark-before-allocating-gpus).
@@ -212,8 +214,8 @@ not just an interactive container shell.
   looks for MPI, the CUDA runtime and `libnccl.so.2`. On
   `benchmark_libraries_unavailable`, check the worker image and the search
   path seen by each rank. Prefer installed paths. Do not copy arbitrary
-  launcher paths to workers. This does not check a driver, late-loaded
-  providers, exact library versions or that the GPU works.
+  launcher paths to workers. This does not check GPU access, the kernel
+  driver, the worker's verbs provider or exact library versions.
 - `--expect-xml` is optional and for `baseline` only. `unexpected_xml_input`
   means the source or digest does not match. Use one method per attempt. Do
   not import graphs or write topology or graph dumps in these runs. Retain

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/containerd/nri/pkg/adaptation"
@@ -19,12 +20,82 @@ import (
 )
 
 func workload() (*api.PodSandbox, *api.Container) {
+	return workloadWithVerbs("uverbs6", 6)
+}
+
+func workloadWithVerbs(verbs string, minor int64) (*api.PodSandbox, *api.Container) {
 	pod := &api.PodSandbox{Id: "pod-1", Namespace: "training", Labels: map[string]string{domain + "default-inject": "true"}, Annotations: map[string]string{domain + "inference": "nixl"}}
 	c := &api.Container{Id: "ctr-1", PodSandboxId: pod.Id, Name: "trainer", Linux: &api.LinuxContainer{Devices: []*api.LinuxDevice{
 		{Type: "c", Major: 195, Minor: 3, Path: "/dev/nvidia3"},
-		{Type: "c", Major: 231, Minor: 6, Path: "/dev/infiniband/uverbs6"},
+		{Type: "c", Major: 231, Minor: minor, Path: "/dev/infiniband/" + verbs},
 	}}}
 	return pod, c
+}
+
+// A node driver can bind after PCI discovery and change names on reload.
+// Advance the real refresh loop in virtual time, not the container callback.
+func TestLateIBDriver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		o := node(t)
+		hca := o.sys + "/bus/pci/devices/0104:00:00.0/"
+		rename := func(from, to string) {
+			t.Helper()
+			if err := os.Rename(hca+from, hca+to); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rename("infiniband", "pending-port")
+		rename("infiniband_verbs", "pending-verbs")
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p := &injector{mode: "native", inference: true}
+		if _, err := p.Synchronize(ctx, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		go refresh(ctx, o, p)
+		checkWorker := func(stage, verbs string, minor int64, wantNIXLPort string) {
+			t.Helper()
+			synctest.Wait()
+			w := httptest.NewRecorder()
+			p.ServeHTTP(w, httptest.NewRequest("GET", "/readyz", nil))
+			if w.Code != 200 {
+				t.Fatalf("%s: topology not ready: %d", stage, w.Code)
+			}
+			pod, c := workloadWithVerbs(verbs, minor)
+			c.Id = stage
+			a, updates, err := p.CreateContainer(ctx, pod, c)
+			if err != nil || len(updates) != 0 || len(a.GetMounts()) != 1 || a.Mounts[0].Destination != nativePath {
+				t.Fatalf("%s: adjustment %v, updates %v, error %v", stage, a, updates, err)
+			}
+			env := a.GetEnv()
+			if wantNIXLPort == "" && len(env) == 0 {
+				return
+			}
+			if wantNIXLPort == "" || len(env) != 1 || env[0].Key != "NIXL_UCX_NET_DEVICES" || env[0].Value != wantNIXLPort {
+				t.Fatalf("%s: expected port %q, got %v", stage, wantNIXLPort, env)
+			}
+		}
+
+		const oldPath, newPath = "uverbs6", "uverbs9"
+		checkWorker("pci-only", oldPath, 6, "")
+		rename("pending-port", "infiniband")
+		time.Sleep(time.Minute)
+		checkWorker("active-without-verbs", oldPath, 6, "")
+		rename("pending-verbs", "infiniband_verbs")
+		time.Sleep(time.Minute)
+		checkWorker("bound", oldPath, 6, "mlx5_7:1")
+		rename("infiniband_verbs/"+oldPath, "detached")
+		time.Sleep(time.Minute)
+		checkWorker("unbound", oldPath, 6, "")
+		rename("infiniband/mlx5_7", "infiniband/mlx5_ib2")
+		write(t, hca+"infiniband_verbs/"+newPath+"/dev", "231:9\n")
+		time.Sleep(time.Minute)
+		checkWorker("stale-grant", oldPath, 6, "")
+		checkWorker("stale-minor", newPath, 6, "")
+		checkWorker("stale-path", oldPath, 9, "")
+		checkWorker("rebound", newPath, 9, "mlx5_ib2:1")
+	})
 }
 
 func TestDirectUCXCLI(t *testing.T) {

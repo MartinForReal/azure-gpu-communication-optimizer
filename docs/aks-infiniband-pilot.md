@@ -62,8 +62,9 @@ and a correct two-rank run. For a Kubeflow MPIJob with Open MPI:
 
 ## First run: two matching NDv5 nodes
 
-Use an isolated, approved GPU pool. Record driver, image digest, NCCL, NRI,
-containerd and networking versions. Confirm the GPU devices are visible to NRI
+Use an isolated, approved GPU pool. Record the [IB driver owner](operations.md#who-supplies-infiniband-on-aks),
+GPU and IB driver versions, device allocation method, worker image digest,
+NCCL, NRI and containerd versions. Confirm the GPU devices are visible to NRI
 and no other provider owns the fallback path. Keep inference hints off. Use
 the same eight GPUs per node, IB devices, rank layout, workload image and
 message sizes across arms. Verify actual placement on distinct nodes.
@@ -90,7 +91,10 @@ for B vs C. Its timings cover the collective, not startup or injection latency.
 
 Verify explicit overrides and CPU sidecars stay unchanged. Repeat with one GPU,
 non-contiguous GPU subsets, restricted HCA assignments and after node replacement.
-Check coexistence with DRANET and NVIDIA plugins. For inference run a separate
+If testing both managed DRANET and self-managed Network Operator, use separate
+pools. Verify that no overlapping Network Operator driver or device plugin
+targets the managed nodes. Pool names alone do not enforce this. Keep the IB
+stack fixed across arms. For inference run a separate
 prefill/decode comparison: default vs explicit vs injected worker bindings,
 KV correctness, remote transfer failures, TTFT and p95 transfer latency. Do not
 extrapolate collective results to NIXL.

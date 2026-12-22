@@ -33,7 +33,9 @@ SKU both match. A toleration does not constrain placement. Do not test on a
 shared production pool. There is no AMD GPU, Windows, MIG or time-slicing
 qualification. The [catalog](../chart/profiles.json) pins XML digests.
 
-Before installation, confirm these requirements with the node-image owner:
+Before installation, confirm these requirements with the node pool and driver
+owners. On AKS, [check who supplies InfiniBand](operations.md#who-supplies-infiniband-on-aks)
+before treating the node image as the source of the driver.
 
 - A working NVIDIA driver and device allocation path. At container creation,
   NRI must see `/dev/nvidiaN` character devices with matching major/minor

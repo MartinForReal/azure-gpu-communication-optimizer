@@ -5,6 +5,64 @@ the `agco` release in `agco-system` and an explicit validation context `CTX`.
 Do not run the host service alongside the DaemonSet. The agent is optional:
 containers created while it is absent may start without any adjustment.
 
+## Who supplies InfiniBand on AKS?
+
+**Check the worker's node pool first.** A driver on the VM, an adapter assigned
+to a container and a working RDMA connection are different results.
+
+```text
+Node       AKS managed DRANET or self-managed IB (Network Operator or host)
+   ↓
+Container  DRA network claim or device plugin → allowed verbs devices
+   ↓
+Worker     open adapter → test GPU memory registration separately → measure traffic
+```
+
+1. **Managed pool.** Check `networkProfile.dranet.mode` and provisioning
+   state [on this pool](https://learn.microsoft.com/en-us/azure/aks/managed-support-for-dranet#verify-managed-support-for-dranet).
+   With `Managed`, AKS manages compatible network drivers. Use DRA network
+   claims. Do not run overlapping Network Operator components there.
+2. **Self-managed networking.** NVIDIA Network Operator can install the IB
+   kernel driver. The [Azure sample policy](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/configs/nicclusterpolicy/base/nic.yaml#L6-L22)
+   requests DOCA-OFED through `spec.ofedDriver`. Its [shared plugin overlay](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/configs/nicclusterpolicy/rdma-shared-device-plugin/kustomization.yaml)
+   keeps that base. Other installations can use [an existing host driver](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-rdma.html).
+   The sample is not an AKS default or a support matrix.
+
+For Network Operator, set `OP_NS` to the driver workload namespace and `NODE`
+to the worker node. Check the cluster policy and, where supported, the
+[node policy](https://docs.nvidia.com/networking/network-operator/v26.4.0/customizations/nic-node-policy)
+whose selector matches that node. The driver may be in the node policy only.
+
+```sh
+cols='NAME:.metadata.name,STATE:.status.state,DRIVER:.spec.ofedDriver.image,SHARED:.spec.rdmaSharedDevicePlugin.image'
+kubectl --context "${CTX:?}" get nicclusterpolicies.mellanox.com -o "custom-columns=$cols"
+# Only when the NicNodePolicy API is installed:
+kubectl --context "$CTX" get nicnodepolicies.mellanox.com -o "custom-columns=$cols,SELECTOR:.spec.nodeSelector"
+kubectl --context "$CTX" -n "${OP_NS:?}" get pods --field-selector "spec.nodeName=${NODE:?}"
+```
+
+Check the effective policy and the driver Pod on that node with the pool
+owner. A shared plugin without a driver entry does not identify the loaded
+driver: the host may use Linux inbox modules or separately installed OFED.
+A failed query leaves ownership unknown. Check the [GPU driver](https://learn.microsoft.com/en-us/azure/aks/use-nvidia-gpu)
+separately. Use the [registration method](memory-registration.md) supported
+by the whole stack, not one inferred from the presence of Network Operator.
+
+**Before starting an IB trial**, wait for driver rollout and device publication.
+AGCO `/readyz` can return 200 with the expected PCI devices but no usable
+verbs interface. [Inventory refresh](../main.go) runs roughly once a minute;
+it can lag a driver reload. For optional NIC hints, verify fresh port and
+`uverbs` identities before creating workers. The agent does not repair an
+existing container's environment. Recheck assignments after a reload.
+
+**In the worker**, use the normal job user. Set `HCA` to the intended adapter
+name in that container. If available, run `ibv_devinfo -d "${HCA:?}" -i 1`
+and check for `PORT_ACTIVE` and `link_layer: InfiniBand`. In the
+[shared plugin example](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/website/docs/configurations/01-network-operator.md#L101-L109),
+`rdma/shared_ib: 1` is one share, not one exclusive adapter or rail. Check the worker's
+visible set and [measure under isolated load](diagnostics.md#3-check-traffic-separately).
+Use the [split-Pod checker](worker-access.md) only with verified exclusive pairs.
+
 ## Where did the worker stop?
 
 For a [paired DRA workload](dra-scheduling.md), start with the **first missing

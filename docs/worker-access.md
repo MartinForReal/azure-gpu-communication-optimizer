@@ -14,8 +14,8 @@ step below. The benchmark wrapper calls the same native probe for both GPUs;
 it uses a different plan, not this split-Pod `--grant` command.
 
 ```text
-Trusted operator                  One worker Pod
-----------------                  -----------------------------------------
+Trusted trial operator            One worker Pod
+----------------------            -----------------------------------------
                                   Init: install two tools in an emptyDir
                                                | read-only in worker
                                                v
@@ -30,10 +30,16 @@ One expiring file per Pod ------> Launcher runs agco-access once per rank
 This requires a change to the **worker Pod template and launcher**, not the
 training image. Create new trial Pods; the kit does not update running Pods.
 The checker does not need Python, a shell, Kubernetes credentials, host mounts
-or the NRI socket in the worker. It does need a compatible Linux x86-64 user
-space, the NVIDIA driver library, libibverbs and the adapter's provider. An
-init container cannot supply working drivers or the training process's device
-permissions. Test with the worker's normal UID, groups and CUDA environment.
+or the NRI socket in the worker. It does need compatible Linux x86-64 user
+space. Even when [Network Operator installs the node driver](operations.md#who-supplies-infiniband-on-aks),
+the **worker process** must resolve `libcuda.so.1`, `libibverbs.so.1` and the
+[adapter provider](https://github.com/linux-rdma/rdma-core/blob/v50.0/README.md)
+(usually `mlx5`). The init copies only the two tools. If the image and runtime
+do not supply compatible libraries, use a compatible worker image. Do not
+bind-mount host libraries. Test with the worker's normal UID, groups and CUDA
+environment. A shared RDMA resource count alone cannot supply this trial's
+exclusive GPU and adapter assignments. The trusted trial operator, not
+NVIDIA Network Operator, verifies the assignments and issues the check files.
 
 ## 1. Build and stage the tools
 
@@ -52,9 +58,9 @@ docker build --network=none -f worker/Dockerfile -t agco-access-stager:trial bin
 
 Use only those three payload files as build context. The [init image](../worker/Dockerfile)
 contains a static checker, a small native probe and the license, not the node
-agent, a training program or drivers. `libcuda.so.1` and `libibverbs.so.1`
-resolve in the worker. Do not ship link-time stubs. Build against a compatible
-libc and provider stack. Verify provenance and the emitted checksums.
+agent, a training program or drivers. Do not ship link-time stubs. Build
+against a compatible libc and provider stack. Verify provenance and the emitted
+checksums.
 
 Merge [the Pod spec fragment](../examples/worker-access.json) into each GPU
 worker template, not into the launcher or a Service. Replace the placeholder
@@ -238,8 +244,11 @@ computes its own local index from host identities.
   `nic_pci_unverified` means the expected endpoint could not be checked.
   An empty or unusable GID is `unknown`, not proof of a different port.
   `ineligible` means the port was not active native IB. `unknown` includes
-  expired or malformed inputs, missing libraries or helpers, timeouts, and
-  missing evidence. The child is bounded by 20 seconds or the remaining grant
+  expired or malformed inputs, timeouts and missing evidence. For
+  `probe_unavailable`, check the helper and its library dependencies. For
+  `adapter_not_visible`, check the provider, the worker's device namespace
+  and the assigned name. Neither result identifies a missing node driver.
+  The child is bounded by 20 seconds or the remaining grant
   lifetime, whichever is shorter. Exit 2 means invalid command syntax.
 
 Check every expected rank in every role before proceeding. Keep the original
