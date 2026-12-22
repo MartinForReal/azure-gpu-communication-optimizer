@@ -194,10 +194,23 @@ func fail(reason string) int {
 	return 1
 }
 
-func (g grant) targetsWorker() bool {
-	return g.Workload == os.Getenv("AGCO_TRIAL_WORKLOAD") &&
-		g.Instance == os.Getenv("AGCO_TRIAL_INSTANCE") &&
-		g.PodUID == os.Getenv("AGCO_TRIAL_POD_UID")
+func (g grant) targetsWorker(dir string) bool {
+	// Remote MPI ranks may not inherit the container's environment. Use
+	// the same independent per-worker files as the benchmark if requested.
+	matches := func(variable, file, expected string) bool {
+		value, present := os.LookupEnv(variable)
+		if present && value != expected {
+			return false
+		}
+		if dir == "" {
+			return present
+		}
+		data, err := readRegular(filepath.Join(dir, file), 129) // 128-byte ID and optional LF
+		return err == nil && strings.TrimSuffix(string(data), "\n") == expected
+	}
+	return matches("AGCO_TRIAL_WORKLOAD", "workload", g.Workload) &&
+		matches("AGCO_TRIAL_INSTANCE", "instance", g.Instance) &&
+		matches("AGCO_TRIAL_POD_UID", "podUID", g.PodUID)
 }
 
 // One shared CUDA view per Pod. A launcher-local rank predicts which ordinal
@@ -227,8 +240,13 @@ func run(args []string) int {
 		fmt.Println("agco-access v1")
 		return 0
 	}
+	var identityDir string
+	if len(args) == 4 && args[2] == "--identity-dir" && args[3] != "" {
+		identityDir = args[3]
+		args = args[:2]
+	}
 	if len(args) != 2 || args[0] != "--grant" {
-		fmt.Fprintln(os.Stderr, "usage: agco-access --grant FILE | --version")
+		fmt.Fprintln(os.Stderr, "usage: agco-access --grant FILE [--identity-dir DIR] | --version")
 		return 2
 	}
 	var g grant
@@ -241,7 +259,7 @@ func run(args []string) int {
 	if err != nil || !bytes.Equal(data, canonical) {
 		return fail("invalid_grant")
 	}
-	if !g.targetsWorker() {
+	if !g.targetsWorker(identityDir) {
 		return fail("wrong_target")
 	}
 	now := time.Now().UnixMilli()

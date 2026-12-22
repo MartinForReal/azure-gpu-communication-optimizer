@@ -86,8 +86,11 @@ def check_projection(request, root):
     return path
 
 
-def invoke(binary, grant, env, expected, code=0):
-    result = subprocess.run([binary, '--grant', grant], env=env, capture_output=True, timeout=30, text=True)
+def invoke(binary, grant, env, expected, code=0, *, identity=None):
+    argv = [binary, '--grant', grant]
+    if identity is not None:
+        argv.extend(['--identity-dir', identity])
+    result = subprocess.run(argv, env=env, capture_output=True, timeout=30, text=True)
     if result.returncode != code or result.stderr or json.loads(result.stdout) != expected:
         raise RuntimeError(f'wrong or non-private rank report: expected {expected}, exit {result.returncode}')
 
@@ -174,6 +177,31 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
     # nor tells us which XML file NCCL actually used.
     success = {'status': 'accessible', 'scope': 'local_devices', 'localRank': 1, 'topologyFile': 'matches_grant'}
     invoke(binary, grant, env, success)
+    # An SSH-launched rank may not inherit its Pod's identity variables.
+    remote = {k: v for k, v in env.items() if k not in TARGET}
+    wrong = {'status': 'unknown', 'reason': 'wrong_target'}
+    invoke(binary, grant, remote, wrong, 1)
+    ids = root / 'trial-id'
+    ids.mkdir()
+    (ids / 'workload').write_text('job-a\n')
+    (ids / 'instance').write_text('worker-1')
+    (ids / 'podUID').write_text('first-worker-1')
+    invoke(binary, grant, remote, success, identity=ids)
+    invoke(binary, grant, env, success, identity=ids)
+    for key, name in (('AGCO_TRIAL_WORKLOAD', 'workload'), ('AGCO_TRIAL_INSTANCE', 'instance'),
+                      ('AGCO_TRIAL_POD_UID', 'podUID')):
+        # An inherited conflict (even a present empty value) cannot be
+        # hidden by the files, nor a missing or stale file by the environment.
+        for bad in ('private-retired', ''):
+            invoke(binary, grant, remote | {key: bad}, wrong, 1, identity=ids)
+        path = ids / name
+        path.unlink()
+        invoke(binary, grant, env, wrong, 1, identity=ids)
+        for bad in ('private-retired', TARGET[key] + '\n\n', 'x' * 130):
+            path.write_text(bad)
+            invoke(binary, grant, env, wrong, 1, identity=ids)
+        path.write_text(TARGET[key])
+    print('PASS: private worker identity files, no launcher-wide identity, mismatches withheld')
     torch = {k: v for k, v in env.items() if not k.startswith('OMPI_')}
     torch.update(LOCAL_RANK='0', LOCAL_WORLD_SIZE='2', FIXTURE_ORDINAL='0')
     invoke(binary, grant, torch, success | {'localRank': 0})
@@ -214,11 +242,13 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
                                   'NCCL_TOPO_FILE': str(ROOT / 'profiles/ndv5-topo.xml')}
         launch = ['mpirun', '--host', 'localhost:2', '-np', '2', '--bind-to', 'none',
                   '--map-by', 'ppr:2:node:oversubscribe', '--timeout', '30', binary, '--grant', grant]
-        result = subprocess.run(launch, capture_output=True, text=True, env=env, timeout=45, check=True)
-        reports = [json.loads(line) for line in result.stdout.splitlines()]
-        if sorted(reports, key=lambda x: x['localRank']) != [success | {'localRank': 0}, success]:
-            raise RuntimeError('the launcher must check each local rank exactly once')
-        print('PASS: real two-process Open MPI launcher, simulated hardware')
+        remote = {k: v for k, v in env.items() if k not in TARGET}
+        for cmd, variables in ((launch, env), (launch + ['--identity-dir', ids], remote)):
+            result = subprocess.run(cmd, capture_output=True, text=True, env=variables, timeout=45, check=True)
+            reports = [json.loads(line) for line in result.stdout.splitlines()]
+            if sorted(reports, key=lambda x: x['localRank']) != [success | {'localRank': 0}, success]:
+                raise RuntimeError('the launcher must check each local rank exactly once')
+        print('PASS: real two-process Open MPI launcher with and without inherited identity, simulated hardware')
 
 
 if __name__ == '__main__':

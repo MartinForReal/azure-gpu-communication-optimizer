@@ -119,11 +119,24 @@ paste a fixed Secret name into a replicated template.
 
 ### Check the target and deadline
 
-Use the worker's **independent** identity, not values read from the grant. The
-fragment supplies `AGCO_TRIAL_POD_UID` from `metadata.uid`. Provide the other
-two variables through your launcher. Check SSH forwarding per worker. A node
-name or rank is not a machine incarnation. Identity checks detect stale or
-mixed files, not forgery. Only accept inputs from a trusted source.
+Use the worker's **independent** identity, not values read from the grant.
+Choose how each rank receives it:
+
+- **Environment:** the fragment supplies `AGCO_TRIAL_POD_UID` from `metadata.uid`.
+  Also provide `AGCO_TRIAL_WORKLOAD` and `AGCO_TRIAL_INSTANCE` to each rank.
+  Verify the actual rank environment, not just the Pod spec.
+- **Files:** if SSH does not preserve these variables, use the benchmark's
+  [identity directory](nccl-trial.md#keep-identity-and-captures-private).
+  Mount `/run/trial/id` read-only in each worker. Use a [projected volume](https://kubernetes.io/docs/concepts/storage/projected-volumes/)
+  with `podUID` from the Downward API (`metadata.uid`) and `workload` and
+  `instance` from the job owner's independent per-worker input. Each file
+  holds one ID with at most one trailing LF. With `--identity-dir`, all
+  three files are required. Any inherited variables must agree. A missing
+  file or a conflict returns `wrong_target` before the native probe runs.
+  If a source depends on placement, let the worker start before supplying it.
+
+A node name or rank is not a machine incarnation. Identity checks detect
+stale or mixed files, not forgery. Only accept inputs from a trusted source.
 
 Keep clocks synchronized. The file expires at the earliest validated inventory
 or grant deadline across the whole group, at most three minutes. Avoid slow
@@ -134,8 +147,9 @@ can retain both the Pod UID and the volume; change the attempt identifier.
 
 ## 3. Invoke inside the worker
 
-Run this argv once per local rank after the launcher sets GPU visibility,
+Run this command once per local rank after the launcher sets GPU visibility,
 **before** the timed job. There is no automatic execution or entrypoint change.
+With the environment method:
 
 ```sh
 /opt/agco-access/agco-access --grant /run/assignment/access.json
@@ -144,15 +158,24 @@ Run this argv once per local rank after the launcher sets GPU visibility,
 With an existing Open MPI launcher, use that executable and its arguments in
 place of the benchmark for a separate check step. Keep the same hostfile,
 placement, GPU order and rank count. Example for two Pods in one role on
-different nodes, two GPUs each. Run it from the launcher, not the init:
+different nodes, two GPUs each. This example uses the file method. Run it
+from the launcher, not the init container:
 
 ```sh
-mpirun --hostfile "$hosts" -np 4 --map-by ppr:2:node --bind-to none --timeout 60 \
-  /opt/agco-access/agco-access --grant /run/assignment/access.json || exit 1
+mpirun --hostfile "$hosts" -np 4 --map-by ppr:2:node --bind-to none \
+  --wdir / --tag-output --timeout 60 \
+  /opt/agco-access/agco-access --grant /run/assignment/access.json \
+  --identity-dir /run/trial/id || exit 1
 ```
 
-The same input path must resolve to **different files in the two Pods**.
-Never use launcher-wide exports for the instance or Pod UID. The checker
+The same input paths must resolve to **each Pod's own files**. The staging
+fragment does not create the assignment or identity mounts. A launcher that
+only stages the tools has not run the check. Use the same training user and
+check remote launcher and library paths. The launcher needs no copy of the
+tools if it hosts no ranks. The [Open MPI output tag](https://www.open-mpi.org/doc/v4.1/man1/mpirun.1.php)
+prefixes the JSON with the global rank. Match each tag to the launcher's
+worker mapping: local rank 0 occurs in **both** Pods. Never use launcher-wide
+exports for the instance, Pod UID or worker-specific GPU masks. The checker
 accepts [Open MPI](https://docs.open-mpi.org/en/main/tuning-apps/environment-var.html)
 `OMPI_COMM_WORLD_LOCAL_RANK` and `OMPI_COMM_WORLD_LOCAL_SIZE`, or
 [torchrun](https://docs.pytorch.org/docs/stable/elastic/run.html) `LOCAL_RANK`

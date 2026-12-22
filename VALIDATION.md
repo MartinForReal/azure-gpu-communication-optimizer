@@ -199,7 +199,9 @@ python3 -B test/verify-worker-access.py bin/agent bin/agco-access
 1. **Assignment and invocation.** The command above exports one Pod's
    expected pairs from a synthetic split allocation. It checks target, expiry,
    visibility, rank order, bounded replies and error reporting with a substitute
-   probe. No CUDA or InfiniBand (IB) libraries are required.
+   probe. Exercise both rank environment and `--identity-dir`. Missing files,
+   stale identities and conflicts fail before device checks. No CUDA or
+   InfiniBand (IB) libraries are required.
 2. **Native probe.** [Build the payload](docs/worker-access.md#1-build-and-stage-the-tools),
    then run `sh test/verify-access-probe.sh bin/agent bin/access-payload/agco-access --mpi`
    from this checkout. This links the real probe against the development
@@ -207,7 +209,8 @@ python3 -B test/verify-worker-access.py bin/agent bin/agco-access
    It checks identity and cleanup failures, then exercises the operator,
    checker and native probe together. An unresolvable NIC endpoint is
    `unknown`; a different observed PCI address is a `mismatch`. `--mpi`
-   adds two real local Open MPI processes with simulated devices. Omit it
+   adds two real local Open MPI processes with simulated devices, first with
+   inherited identity and then with only the three files. Omit it
    if Open MPI is not installed.
 3. **Delivery.** Build the staging image as in step 2. With local Docker,
    kind, kubectl and the [pinned kind and Ubuntu images](test/verify-worker-delivery.py)
@@ -219,8 +222,10 @@ python3 -B test/verify-worker-access.py bin/agent bin/agco-access
    Each test launcher waits for a synthetic assignment bound to its actual
    Pod UID, then runs `--grant`. Check both outcomes: the native probe with
    confirmed missing libraries must report `unknown` / `probe_unavailable`;
-   a test-only responder staged in the control Pod must pass. The responder
-   is not included in the build or the worker image.
+   a test-only responder staged in the control Pod must pass with no inherited
+   identity. That Pod uses its actual UID projected alongside two synthetic
+   identity files, separately from the later grant. The responder is not
+   included in the build or the worker image.
 
 These checks did not exercise device allocation, GPU memory registration,
 peer connectivity, NCCL or performance. Repeat in the actual worker image

@@ -98,12 +98,24 @@ def start_rank(kubectl, pod, simulated):
     # checker. This shell belongs to the test, not the worker access kit.
     worker['command'] = ['/bin/sh', '-ec', 'until [ -s "$3" ]; do sleep 1; done; exec "$@"',
                          'fixture-launcher', CLI, '--grant', '/run/assignment/access.json']
-    worker['env'].extend({'name': k, 'value': v} for k, v in {
-        'LOCAL_RANK': '0', 'LOCAL_WORLD_SIZE': '1', 'AGCO_TRIAL_WORKLOAD': 'test-attempt',
-        'AGCO_TRIAL_INSTANCE': 'cpu-test'}.items())
+    worker['env'].extend([{'name': 'LOCAL_RANK', 'value': '0'}, {'name': 'LOCAL_WORLD_SIZE', 'value': '1'}])
     worker['volumeMounts'].append({'name': 'input', 'mountPath': '/run/assignment', 'readOnly': True})
     spec['volumes'].append({'name': 'input', 'secret': {'secretName': name, 'optional': True, 'defaultMode': 0o440}})
-    if simulated:
+    if not simulated:
+        worker['env'].extend([{'name': 'AGCO_TRIAL_WORKLOAD', 'value': 'test-attempt'},
+                              {'name': 'AGCO_TRIAL_INSTANCE', 'value': 'cpu-test'}])
+    else:
+        # Exercise the launcher path with no inherited AGCO identity.
+        # The Pod UID is projected by kubelet, never copied from the grant.
+        worker['env'] = [e for e in worker['env'] if not e['name'].startswith('AGCO_TRIAL_')]
+        worker['command'].extend(['--identity-dir', '/run/trial/id'])
+        identity = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name + '-id'}, 'immutable': True,
+                    'stringData': {'instance': 'cpu-test', 'workload': 'test-attempt'}}
+        kubectl('create', '-f', '-', stdin=json.dumps(identity))
+        uid = {'path': 'podUID', 'fieldRef': {'fieldPath': 'metadata.uid'}}
+        sources = [{'downwardAPI': {'items': [uid]}}, {'secret': {'name': name + '-id'}}]
+        spec['volumes'].append({'name': 'identity', 'projected': {'sources': sources, 'defaultMode': 0o440}})
+        worker['volumeMounts'].append({'name': 'identity', 'mountPath': '/run/trial/id', 'readOnly': True})
         # The same init copies a test-only protocol responder instead of the
         # native file. No substitute in the stager image or the negative arm.
         responder = '''#!/bin/sh
@@ -163,6 +175,7 @@ def check_invocation(kubectl, pod):
         if json.loads(kubectl('logs', name, '-c', 'worker')) != report:
             raise RuntimeError('unexpected worker report')
     print('PASS: native probe with missing libraries withheld access; only the simulated responder passed')
+    print('PASS: checker used the projected Pod UID without inherited worker identity variables')
 
 
 def run_cluster(kind, stager):

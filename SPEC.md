@@ -112,7 +112,9 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   comparison, an operator may export one expiring private assignment for a
   specific attempt, machine and Pod. No peer data or launch instructions.
   Copy executables in an opt-in init container and invoke them as the normal
-  worker user after rank assignment. Compare actual CUDA and verbs identities
+  worker user after rank assignment. Match an independent per-worker identity
+  from the rank environment or the benchmark's mounted identity directory.
+  Require agreement when both are present. Compare actual CUDA and verbs identities
   and local access. No NRI callback work, worker-image changes, permission
   grants or application launches. A local pass does not prove GPUDirect RDMA.
 - [Benchmark kit](docs/nccl-trial.md) for an operator-managed NDv5 allocation:
