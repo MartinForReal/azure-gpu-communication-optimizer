@@ -47,6 +47,8 @@ static bool verified_port, sync_memops, have_pd, have_mr, released_mr;
 static int exported = -1;
 static struct ibv_pd pd;
 static struct ibv_mr mr;
+static const uintptr_t expected_address = 0x100010000ULL;
+static const size_t expected_region = 65536;
 
 static bool registration(const char *method)
 {
@@ -65,6 +67,11 @@ static CUdeviceptr allocation(void)
     if (scenario("overflow"))
         return UINTPTR_MAX - 127;
     return testing_mr() ? 0x100000123ULL : 123;
+}
+
+static size_t allocation_size(void)
+{
+    return testing_mr() ? 131072 : sizeof(memory);
 }
 
 static void check_resources(void)
@@ -158,7 +165,7 @@ CUresult cuMemAlloc(CUdeviceptr *ptr, size_t size)
 {
     if (testing_mr() && (!verified_port || !opened))
         _Exit(99);
-    if (!pushed || size != (testing_mr() ? 131072 : sizeof(memory)) || scenario("alloc"))
+    if (!pushed || size != allocation_size() || scenario("alloc"))
         return CUDA_ERROR_OUT_OF_MEMORY;
     allocated = true;
     *ptr = allocation();
@@ -167,7 +174,7 @@ CUresult cuMemAlloc(CUdeviceptr *ptr, size_t size)
 
 CUresult cuMemsetD8(CUdeviceptr ptr, unsigned char value, size_t size)
 {
-    if (!allocated || ptr != allocation() || size != (testing_mr() ? 131072 : sizeof(memory)) || scenario("fill"))
+    if (!allocated || ptr != allocation() || size != allocation_size() || scenario("fill"))
         return CUDA_ERROR_INVALID_VALUE;
     memory = value;
     return CUDA_SUCCESS;
@@ -242,7 +249,8 @@ struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
 
 static struct ibv_mr *register_region(struct ibv_pd *domain, uintptr_t address, size_t bytes, int access)
 {
-    if (!have_pd || domain != &pd || !pushed || !allocated || address != 0x100010000ULL || bytes != 65536 || have_mr ||
+    if (!have_pd || domain != &pd || !pushed || !allocated || have_mr ||
+        address != expected_address || bytes != expected_region ||
         access != (IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC))
         _Exit(99);
     if (scenario("mr") || scenario("mr-denied")) {
@@ -283,7 +291,7 @@ CUresult cuMemGetHandleForAddressRange(void *out, CUdeviceptr ptr, size_t bytes,
                                        CUmemRangeHandleType type, unsigned long long flags)
 {
     if (!registration("dmabuf") || !allocated || !pushed || !have_pd || exported >= 0 ||
-        ptr != 0x100010000ULL || bytes != 65536 || type != CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD || flags)
+        ptr != expected_address || bytes != expected_region || type != CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD || flags)
         _Exit(99);
     if (scenario("export-failed"))
         return CUDA_ERROR_NOT_SUPPORTED;

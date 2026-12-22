@@ -86,10 +86,9 @@ def check(kubectl, pod):
     print("init UID 65532 -> read-only helpers; worker UID 10001 -> agco-access v1; control unmodified")
 
 
-def start_rank(kubectl, pod, simulated, *, registration=False):
+def start_rank(kubectl, pod, scenario):
     rank = deepcopy(pod)
-    suffix = 'registration' if registration else 'simulated' if simulated else 'native'
-    name = rank['metadata']['name'] + '-' + suffix
+    name = rank['metadata']['name'] + '-' + scenario
     rank['metadata']['name'] = name
     spec = rank['spec']
     spec['activeDeadlineSeconds'] = 240
@@ -102,7 +101,7 @@ def start_rank(kubectl, pod, simulated, *, registration=False):
     worker['env'].extend([{'name': 'LOCAL_RANK', 'value': '0'}, {'name': 'LOCAL_WORLD_SIZE', 'value': '1'}])
     worker['volumeMounts'].append({'name': 'input', 'mountPath': '/run/assignment', 'readOnly': True})
     spec['volumes'].append({'name': 'input', 'secret': {'secretName': name, 'optional': True, 'defaultMode': 0o440}})
-    if not simulated:
+    if scenario == 'native':
         worker['env'].extend([{'name': 'AGCO_TRIAL_WORKLOAD', 'value': 'test-attempt'},
                               {'name': 'AGCO_TRIAL_INSTANCE', 'value': 'cpu-test'}])
     else:
@@ -110,7 +109,7 @@ def start_rank(kubectl, pod, simulated, *, registration=False):
         # The Pod UID is projected by kubelet, never copied from the grant.
         worker['env'] = [e for e in worker['env'] if not e['name'].startswith('AGCO_TRIAL_')]
         worker['command'].extend(['--identity-dir', '/run/trial/id'])
-        if registration:
+        if scenario == 'registration':
             worker['command'].extend(['--registration', 'dmabuf'])
         identity = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name + '-id'}, 'immutable': True,
                     'stringData': {'instance': 'cpu-test', 'workload': 'test-attempt'}}
@@ -143,7 +142,7 @@ fi
     # Requiring the grant merely to start a worker would be a dependency cycle.
     kubectl('wait', 'pod/' + name, '--for=condition=Ready', '--timeout=60s')
     kubectl('exec', name, '-c', 'worker', '--', '/usr/bin/test', '!', '-e', '/run/assignment/access.json')
-    if not simulated:
+    if scenario == 'native':
         deps = kubectl('exec', name, '-c', 'worker', '--', '/usr/bin/ldd', PROBE)
         if not all(lib + ' => not found' in deps for lib in ('libcuda.so.1', 'libibverbs.so.1')):
             raise RuntimeError('the native negative control needs both runtime libraries absent')
@@ -167,8 +166,7 @@ def deliver(kubectl, name, uid, *, registration=False):
 
 
 def check_invocation(kubectl, pod):
-    native, simulated = [start_rank(kubectl, pod, mock) for mock in (False, True)]
-    scoped = start_rank(kubectl, pod, True, registration=True)
+    native, simulated, scoped = [start_rank(kubectl, pod, kind) for kind in ('native', 'simulated', 'registration')]
     print('PASS: all three workers running before their assignments exist')
     for name, uid in (native, simulated):
         deliver(kubectl, name, uid)

@@ -238,7 +238,9 @@ region inside an unaligned allocation above 4 GiB, verifies the requested
 access mask, and rejects denied imports, wrong endpoints, missing capabilities,
 failed cleanup and policies that could mask errors. CUDA 12.8 and 12.9
 development builds on Ubuntu 24.04 with rdma-core 50 used only `IBVERBS_1.1`
-as a mandatory verbs ABI. These builds and tests used no physical devices.
+as a mandatory verbs ABI. The highest required glibc symbol version stayed
+at `GLIBC_2.34`. Removing the DMA-BUF declaration in a local build selected
+the compatibility mode. These checks do not test every older worker image.
 
 These checks used local Open MPI and simulated torchrun rank variables, not
 remote MPI launch over SSH or a live torchrun job. They did not exercise

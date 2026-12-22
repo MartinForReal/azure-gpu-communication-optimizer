@@ -10,6 +10,11 @@ build() {
 }
 build -L"$CUDA_HOME/lib64/stubs" -lcuda -libverbs -ldl -o "$work/agco-access-probe"
 nm -D -u "$work/agco-access-probe" >"$work/linked"
+newest=$(sed -n 's/.*@GLIBC_\([0-9.]*\)$/\1/p' "$work/linked" | sort -V | tail -1)
+if [ -z "$newest" ] || ! printf '%s\n' "$newest" 2.34 | sort -V -C; then
+    echo 'The access probe now requires a newer glibc than 2.34' >&2
+    exit 1
+fi
 if grep -Eq 'cuMemGetHandleForAddressRange|ibv_reg_dmabuf_mr|ibv_reg_mr_iova|ibv_create_qp|ibv_post_' "$work/linked"; then
     echo 'unexpected mandatory registration or peer transport dependency' >&2
     exit 1
@@ -48,8 +53,25 @@ check() {
     checks=$((checks + 1))
 }
 
+# A build without DMA-BUF declarations must still support v1 and the
+# ordinary pointer method. Hide the optional declarations, not any device.
+mkdir -p "$work/old/infiniband"
+cat >"$work/old/infiniband/verbs.h" <<'EOF'
+#define ibv_reg_dmabuf_mr test_missing_dmabuf
+#include_next <infiniband/verbs.h>
+#undef ibv_reg_dmabuf_mr
+EOF
+build -DAGCO_NO_DMABUF -I"$work/old" test/access-probe/devices.c -Wl,--wrap=realpath -o "$work/fixture"
+check matching 0
+check pointer 0 "$grant\n" --registration cuda-pointer
+check no-headers 28 "$grant\n" --registration dmabuf
 provider 'IBVERBS_1.11 { global: ibv_reg_dmabuf_mr; };'
 check no-verbs-version 28 "$grant\n" --registration dmabuf
+check matching 0
+check pointer 0 "$grant\n" --registration cuda-pointer
+provider 'NO_DMABUF { local: cuMemGetHandleForAddressRange; ibv_reg_dmabuf_mr; };'
+check neither-symbol 28 "$grant\n" --registration dmabuf
+check matching 0
 check pointer 0 "$grant\n" --registration cuda-pointer
 provider 'IBVERBS_1.12 { global: ibv_reg_dmabuf_mr; local: cuMemGetHandleForAddressRange; };'
 check no-export-symbol 28 "$grant\n" --registration dmabuf
@@ -72,6 +94,9 @@ check bad-pci 10 "2 1 0001:ab:00.8 ${grant#*00.0 }\n"
 check short-uuid 10 "${grant% GPU-*} GPU-00112233 ${grant#*eeff }\n"
 check mig 10 "${grant% GPU-*} MIG-${grant#*GPU-}\n"
 check zero-uuid 10 "${grant% GPU-*} GPU-00000000-0000-0000-0000-000000000000 ${grant#*eeff }\n"
+check odd-uuid 10 "${grant% GPU-*} GPU-00112233-4455-6677-8899-aabbccddeef ${grant#*eeff }\n"
+check bad-hex-uuid 10 "${grant% GPU-*} GPU-00112233-4455-6677-8899-aabbccddeegf ${grant#*eeff }\n"
+check mixed-uuid 0 "${grant% GPU-*} GPU-00112233-4455-6677-8899-AabBCCddeEfF ${grant#*eeff }\n"
 check path 10 "${grant% mlx*} ../mlx5_7 1 0123456789abcdef\n"
 check long-name 10 "${grant% mlx*} abcdefghijklmnop 1 0123456789abcdef\n"
 check bad-port 10 "${grant% 1 *} 257 0123456789abcdef\n"

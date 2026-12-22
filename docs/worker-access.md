@@ -37,12 +37,15 @@ permissions. Test with the worker's normal UID, groups and CUDA environment.
 
 ## 1. Build and stage the tools
 
-From this checkout on Linux x86-64 with Go 1.25+, GCC, binutils, glibc and
-development headers for libibverbs and CUDA with DMA-BUF declarations and
-CUDA driver stubs (tested with rdma-core 50 and CUDA 12.8 and 12.9), set
-`CUDA_HOME` to the toolkit root. Use a fresh directory:
+From this checkout on Linux x86-64 with Go 1.25+, GCC, binutils, glibc,
+libibverbs development files and CUDA headers with driver stubs, set
+`CUDA_HOME` to the toolkit root. For DMA-BUF, both sets of headers need
+the optional declarations (tested with rdma-core 50 and CUDA 12.8 and 12.9).
+The builder warns and omits DMA-BUF when those declarations are absent.
+Use a fresh output directory:
 
 ```sh
+mkdir -p bin
 sh scripts/build-worker-access.sh bin/access-payload
 docker build --network=none -f worker/Dockerfile -t agco-access-stager:trial bin/access-payload
 ```

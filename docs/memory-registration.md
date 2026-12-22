@@ -75,8 +75,10 @@ old assignment or treat a method mismatch as a pass.
 - **Stop on any nonzero exit.** `unverified_cleanup_policy` means either
   `RDMAV_ALLOW_DISASSOC_DESTROY` or `MLX4_DEVICE_FATAL_CLEANUP` was present.
   [Some settings can hide destruction errors](https://github.com/linux-rdma/rdma-core/blob/v50.0/libibverbs/cmd_write.h#L323-L338).
-  On `cleanup_failed` or timeout, do not assume successful release. Investigate
-  before another trial. The checker never changes these settings.
+  `invalid_window` rejects an expired grant or late success. A registration
+  interrupted at the deadline returns `probe_timeout`. On `cleanup_failed`
+  or timeout, do not assume successful release. Investigate before another
+  trial. The checker never changes these settings.
 
 ## What the probe does
 

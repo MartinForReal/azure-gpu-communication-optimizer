@@ -48,9 +48,15 @@ static bool identity(const char *s, unsigned char *out, int bytes)
     for (int i = 0; i < bytes; i++, s += 2) {
         if (bytes == 16 && (i == 4 || i == 6 || i == 8 || i == 10) && *s++ != '-')
             return false;
-        if (!isxdigit((unsigned char)s[0]) || !isxdigit((unsigned char)s[1]) ||
-            sscanf(s, "%2hhx", &out[i]) != 1)
+        // Under _GNU_SOURCE glibc can bind sscanf to a newer C23 ABI.
+        // These are exactly two ASCII hex digits, not a general number.
+        if (!s[0] || !s[1])
             return false;
+        const char *hi = strchr(hex, tolower((unsigned char)s[0]));
+        const char *lo = strchr(hex, tolower((unsigned char)s[1]));
+        if (!hi || !lo)
+            return false;
+        out[i] = (unsigned char)((hi - hex) * 16 + (lo - hex));
         nonzero |= out[i] != 0;
     }
     return nonzero && !*s;
@@ -100,6 +106,13 @@ struct region {
 
 static int register_dmabuf(struct ibv_pd *pd, CUdevice dev, uintptr_t address, struct region *region)
 {
+#ifdef AGCO_NO_DMABUF
+    (void)pd;
+    (void)dev;
+    (void)address;
+    (void)region;
+    return DMABUF_UNAVAILABLE;
+#else
     // Do not make the newer symbols load-time dependencies for ordinary
     // access or pointer registration. Use the providers already in this process.
     __typeof__(&cuMemGetHandleForAddressRange) export_fd = dlsym(RTLD_DEFAULT, "cuMemGetHandleForAddressRange");
@@ -116,6 +129,7 @@ static int register_dmabuf(struct ibv_pd *pd, CUdevice dev, uintptr_t address, s
     errno = 0;
     region->mr = reg(pd, 0, REGION, address, fd, MR_ACCESS);
     return region->mr ? 0 : verbs_error(errno, MR_FAILED);
+#endif
 }
 
 static int register_buffer(struct ibv_context *ctx, CUdevice dev, CUdeviceptr base, enum method method)

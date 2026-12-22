@@ -13,7 +13,22 @@ trap 'rm -rf -- "$work"' EXIT
 cd "$(dirname "$0")/.."
 CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off go build -mod=readonly -trimpath -buildvcs=false \
     -ldflags='-s -w' -o "$work/agco-access" ./cmd/agco-access
-gcc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$CUDA_HOME/include" worker/probe.c \
+set --
+if ! gcc -std=gnu11 -I"$CUDA_HOME/include" -x c -fsyntax-only - 2>/dev/null <<'EOF'
+#include <cuda.h>
+#include <infiniband/verbs.h>
+void check(void) {
+    (void)&cuMemGetHandleForAddressRange;
+    (void)CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD;
+    (void)CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED;
+    (void)&ibv_reg_dmabuf_mr;
+}
+EOF
+then
+    echo 'No DMA-BUF development interface. Building for access and CUDA pointer tests only.' >&2
+    set -- -DAGCO_NO_DMABUF
+fi
+gcc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$CUDA_HOME/include" "$@" worker/probe.c \
     -L"$CUDA_HOME/lib64/stubs" -lcuda -libverbs -ldl -o "$work/agco-access-probe"
 readelf -l "$work/agco-access" > "$work/controller"
 if grep -Eq 'INTERP|DYNAMIC' "$work/controller"; then fail 'The controller must be static.'; fi

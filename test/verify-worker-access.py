@@ -35,6 +35,10 @@ def select(request, path, target=TARGET, *, code=0, registration=None):
     return report
 
 
+def registration_grants(root):
+    return {method: root / (method + '.json') for method in ('cuda-pointer', 'dmabuf')}
+
+
 def check_projection(request, root):
     path = root / 'private-grant.json'
     if select(request, path)['status'] != 'aligned' or path.stat().st_mode & 0o777 != 0o600:
@@ -56,8 +60,7 @@ def check_projection(request, root):
     if select(request, path, code=1)['reason'] != 'access_file_unavailable' or json.loads(path.read_text()) != packet:
         raise RuntimeError('operator could overwrite an old grant')
     # A registration request needs a separate, explicit operator opt-in.
-    for method in ('cuda-pointer', 'dmabuf'):
-        scoped = root / (method + '.json')
+    for method, scoped in registration_grants(root).items():
         if select(request, scoped, registration=method)['status'] != 'aligned':
             raise RuntimeError('registration input lost alignment')
         authorized = json.loads(scoped.read_text())
@@ -177,6 +180,14 @@ def check_failures(binary, grant, env, root):
     packet = json.loads(grant.read_text()) | {'expiresMs': deadline}
     expiring.write_text(json.dumps(packet, sort_keys=True, separators=(',', ':')))
     invoke(binary, expiring, env | {'FIXTURE_DELAY': '1'}, {'status': 'unknown', 'reason': 'invalid_window'}, 1)
+    # A registration timeout may interrupt teardown. It must not look like
+    # the pre-launch rejection of an already expired file.
+    packet = json.loads(registration_grants(root)['dmabuf'].read_text())
+    packet['expiresMs'] = int(time.time() * 1000) + 600
+    expiring.write_text(json.dumps(packet, sort_keys=True, separators=(',', ':')))
+    job = env | {'EXPECT_REGISTRATION': 'dmabuf', 'FIXTURE_RESPONSE': 'agco-mr-v1 dmabuf ok', 'FIXTURE_DELAY': '2'}
+    invoke(binary, expiring, job, {'status': 'unknown', 'reason': 'probe_timeout'}, 1, registration='dmabuf')
+    invoke(binary, expiring, job, {'status': 'unknown', 'reason': 'invalid_window'}, 1, registration='dmabuf')
     print('PASS: device failures, late results, driver output and unavailable libraries do not qualify')
 
 
@@ -236,8 +247,7 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
             invoke(binary, grant, env, wrong, 1, identity=ids)
         path.write_text(TARGET[key])
     print('PASS: private worker identity files, no launcher-wide identity, mismatches withheld')
-    for method in ('cuda-pointer', 'dmabuf'):
-        scoped = root / (method + '.json')
+    for method, scoped in registration_grants(root).items():
         response = {'FIXTURE_RESPONSE': f'agco-mr-v1 {method} ok', 'EXPECT_REGISTRATION': method}
         registered = registration_report(method, 1)
         invoke(binary, scoped, remote | response, registered, identity=ids, registration=method)
@@ -292,8 +302,7 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
         ]:
             invoke(binary, grant, torch | drivers | {'SCENARIO': fault}, {'status': status, 'reason': reason}, 1)
         print('PASS: operator to checker to native probe; missing evidence, mismatch and denied access differ')
-        for method in ('dmabuf', 'cuda-pointer'):
-            scoped = root / (method + '.json')
+        for method, scoped in registration_grants(root).items():
             job = remote | drivers | {'EXPECT_METHOD': method}
             invoke(binary, scoped, job, registration_report(method, 1), identity=ids, registration=method)
             invoke(binary, scoped, job | {'RDMAV_ALLOW_DISASSOC_DESTROY': '1'},
@@ -327,8 +336,8 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
         launch_pair([grant, '--identity-dir', ids], remote, expected)
         print('PASS: real two-process Open MPI launcher with and without inherited identity, simulated hardware')
         if driver_fixture:
-            for method in ('dmabuf', 'cuda-pointer'):
-                launch_pair([root / (method + '.json'), '--identity-dir', ids, '--registration', method],
+            for method, scoped in registration_grants(root).items():
+                launch_pair([scoped, '--identity-dir', ids, '--registration', method],
                             remote | {'EXPECT_METHOD': method}, [registration_report(method, i) for i in (0, 1)])
             print('PASS: both registration methods on both local MPI ranks with simulated CUDA and verbs')
 

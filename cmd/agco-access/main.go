@@ -126,28 +126,30 @@ func topologyFile(digest string) string {
 // Never relay provider diagnostics, identifiers or a driver environment dump.
 type failure struct{ status, reason string }
 
+const cleanupExit = 22
+
 var probeErrors = map[int]failure{
-	10: {"unknown", "invalid_probe_request"},
-	11: {"unknown", "cuda_unavailable"},
-	12: {"mismatch", "gpu_count"},
-	13: {"mismatch", "gpu_identity"},
-	14: {"unknown", "cuda_access_failed"},
-	15: {"unknown", "verbs_unavailable"},
-	16: {"unknown", "adapter_not_visible"},
-	17: {"denied", "verbs_permission"},
-	18: {"unknown", "verbs_query_failed"},
-	19: {"ineligible", "not_active_ib"},
-	20: {"mismatch", "port_identity"},
-	21: {"unknown", "nic_pci_unverified"},
-	22: {"unknown", "cleanup_failed"},
-	23: {"unknown", "port_identity_unverified"},
-	24: {"mismatch", "nic_pci"},
-	25: {"unknown", "protection_domain_failed"},
-	26: {"unknown", "memory_registration_failed"},
-	27: {"unknown", "sync_memops_failed"},
-	28: {"unknown", "dmabuf_unavailable"},
-	29: {"unknown", "dmabuf_export_failed"},
-	30: {"unknown", "unverified_cleanup_policy"},
+	10:          {"unknown", "invalid_probe_request"},
+	11:          {"unknown", "cuda_unavailable"},
+	12:          {"mismatch", "gpu_count"},
+	13:          {"mismatch", "gpu_identity"},
+	14:          {"unknown", "cuda_access_failed"},
+	15:          {"unknown", "verbs_unavailable"},
+	16:          {"unknown", "adapter_not_visible"},
+	17:          {"denied", "verbs_permission"},
+	18:          {"unknown", "verbs_query_failed"},
+	19:          {"ineligible", "not_active_ib"},
+	20:          {"mismatch", "port_identity"},
+	21:          {"unknown", "nic_pci_unverified"},
+	cleanupExit: {"unknown", "cleanup_failed"},
+	23:          {"unknown", "port_identity_unverified"},
+	24:          {"mismatch", "nic_pci"},
+	25:          {"unknown", "protection_domain_failed"},
+	26:          {"unknown", "memory_registration_failed"},
+	27:          {"unknown", "sync_memops_failed"},
+	28:          {"unknown", "dmabuf_unavailable"},
+	29:          {"unknown", "dmabuf_export_failed"},
+	30:          {"unknown", "unverified_cleanup_policy"},
 }
 
 // Do not embed bytes.Buffer: its promoted ReadFrom would bypass Write's cap.
@@ -189,19 +191,19 @@ func probe(g grant, ordinal int) failure {
 	cmd.Stdout = &output
 	cmd.WaitDelay = time.Second
 	err = cmd.Run()
-	if ctx.Err() != nil {
+	var exit *exec.ExitError
+	timedOut := ctx.Err() != nil
+	// If the child explicitly reported incomplete teardown, preserve it
+	// even when the deadline elapsed while waiting for its output.
+	if errors.As(err, &exit) && (!timedOut || (g.Registration != "" && exit.ExitCode() == cleanupExit)) {
+		if reason, ok := probeErrors[exit.ExitCode()]; ok {
+			return reason
+		}
+	}
+	if timedOut {
 		return failure{"unknown", "probe_timeout"}
 	}
-	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			if reason, ok := probeErrors[exit.ExitCode()]; ok {
-				return reason
-			}
-		}
-		return unavailable
-	}
-	if output.data.String() != want {
+	if err != nil || output.data.String() != want {
 		return unavailable
 	}
 	return failure{}
@@ -296,13 +298,18 @@ func run(args []string) int {
 		return fail("invalid_rank")
 	}
 	outcome := probe(g, ordinal)
+	if outcome.status != "" {
+		// A v2 timeout can interrupt registration or release. Do not mask
+		// that risk as an expired input. Preserve v1 expiry precedence.
+		if method == "" && time.Now().UnixMilli() >= g.Expires {
+			return fail("invalid_window")
+		}
+		fmt.Printf("{\"status\":%q,\"reason\":%q}\n", outcome.status, outcome.reason)
+		return 1
+	}
 	topologyStatus := topologyFile(g.Profile)
 	if time.Now().UnixMilli() >= g.Expires {
 		return fail("invalid_window")
-	}
-	if outcome.status != "" {
-		fmt.Printf("{\"status\":%q,\"reason\":%q}\n", outcome.status, outcome.reason)
-		return 1
 	}
 	if method != "" {
 		fmt.Printf("{\"status\":\"registered\",\"scope\":\"local_memory_region\",\"method\":%q,\"localRank\":%d,\"topologyFile\":%q}\n", method, ordinal, topologyStatus)
