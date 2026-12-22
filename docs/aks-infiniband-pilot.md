@@ -30,6 +30,14 @@ match this repository byte-for-byte. Git blob IDs:
 | NDv4 | `dde6f06d1a6c39ade87a06c79550662d815b3457` |
 | NDv5 | `fce65815a40cadb6e7edea633a5985d74d5f19b2` |
 
+**Reuse the pattern, not the unmodified job.** The [sample image](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/containers/nccl-tests/Dockerfile#L43-L65)
+builds nccl-tests at `da0b547` and uses SSH port 2222 on both ends. For the
+[source trial](nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus),
+use the pinned build and wrapper instead. Match the launcher's SSH client to
+the workers' server configuration. Replace the sample's debug exports, size
+sweep and unchecked command. Retain private results before the MPI operator
+[cleans up running workers](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/k8s/templates/mpi-job.yaml#L7-L16).
+
 ## First run: two matching NDv5 nodes
 
 Use an isolated, approved GPU pool. Record driver, image digest, NCCL, NRI,

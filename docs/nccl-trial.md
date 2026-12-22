@@ -99,8 +99,8 @@ Do not run this negative control inside an existing MPI allocation.
   and [the checked MPI benchmark](#build-and-check-the-real-benchmark-before-allocating-gpus).
   Its [version header](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/Makefile)
   must identify the pinned commit, not `unknown` or a dirty build. Other log
-  formats need separate qualification. The [upstream MPIJob](https://github.com/Azure/aks-rdma-infiniband/blob/94b59125afce4ad876aea23a74a73c3d293a20fa/tests/scenarios/k8s/templates/mpi-job.yaml#L35-L60)
-  is a launch pattern, not this image or command. Replace its unchecked test.
+  formats need separate qualification. If starting from the Azure MPIJob,
+  [adapt the build, launcher and result retention](aks-infiniband-pilot.md#reuse-the-upstream-control).
 - Provide `scripts/`, `chart/profiles.json`, `profiles/ndv5-topo.xml` and
   `bin/agent` at `/opt/agco` in each worker. Verify the binary and test image
   independently. The wrapper runs the supplied executables, not a shell string.

@@ -95,6 +95,10 @@ launcher, not a different value to each worker. The two fingerprints bind
 both exact plans, including the common inventory, active rail and arm. They
 detect mixed files; they do not authorize a job or authenticate an operator.
 
+Earlier experimental captures (for example, `be10d5d`) have no `launchId`.
+Inspect those with the revision that produced them. Do not add an ID after
+the run: only a new launch can establish that both ranks checked the same ID.
+
 ```bash
 set -euo pipefail
 umask 077
