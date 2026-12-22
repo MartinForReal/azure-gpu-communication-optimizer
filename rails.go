@@ -210,15 +210,19 @@ func (inv railInventory) leafGroup(t *topology) (string, error) {
 	if len(set.LeavesByGUID) != len(inv.Ports) {
 		return "", errors.New("leaf set must cover exactly the local IB ports")
 	}
-	seen := map[string]bool{}
+	leaves := map[string]bool{}
 	var pairs []string
 	for _, port := range inv.Ports {
 		leaf := set.LeavesByGUID[port.GUID]
-		if !validLeafID(port.Rail) || !validLeafID(leaf) || seen[leaf] {
-			return "", errors.New("leaf set requires a distinct leaf per rail")
+		if !validLeafID(port.Rail) || !validLeafID(leaf) {
+			return "", errors.New("invalid rail or leaf ID")
 		}
-		seen[leaf] = true
+		leaves[leaf] = true
 		pairs = append(pairs, port.Rail+" "+leaf)
+	}
+	// Even a shared first switch needs a verified attachment on every rail.
+	if len(leaves) != 1 && len(leaves) != len(inv.Ports) {
+		return "", errors.New("leaf set requires one shared leaf or a distinct leaf per rail")
 	}
 	slices.Sort(pairs)
 	h := sha256.New()

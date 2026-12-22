@@ -147,8 +147,19 @@ func TestLeafGroupRefresh(t *testing.T) {
 			t.Fatalf("lost independent local fact: %s", fact)
 		}
 	}
-	write(t, o.railInventory, strings.Replace(input, "GPU-abc00000-0000-4000-8000-000000000001", replacement, 1))
+	input = strings.Replace(input, "GPU-abc00000-0000-4000-8000-000000000001", replacement, 1)
+	write(t, o.railInventory, input)
 	if report() != initial {
 		t.Fatal("refreshing GPU identity did not restore the same hints")
+	}
+
+	// Move one rail at a time to the first leaf. Only the last move gives
+	// an unambiguous shared-leaf layout.
+	for i := 2; i <= 8; i++ {
+		input = strings.Replace(input, fmt.Sprintf("private-L%d", i), "private-L1", 1)
+		write(t, o.railInventory, input)
+		if got := strings.Contains(report(), "agco-leaf-group="); got != (i == 8) {
+			t.Fatalf("%d of 8 rails share one leaf: hint present=%t", i, got)
+		}
 	}
 }

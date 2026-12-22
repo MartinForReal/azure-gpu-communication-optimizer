@@ -82,7 +82,7 @@ def check_gpus(report, verified, group, root):
     info.write_text(original)
 
 
-def check_peers(report, verified, group, layout, peer):
+def check_group_scope(report, verified, group):
     ports, leaves = verified['ports'], verified['leafSet']
     by_guid = leaves['leavesByGUID']
     reordered = dict(leaves, leavesByGUID=dict(reversed(by_guid.items())))
@@ -101,6 +101,9 @@ def check_peers(report, verified, group, layout, peer):
         if report(verified | updates)['leafGroup'] == group:
             raise RuntimeError(f'leaf group ignored {change}')
 
+
+def check_peers(report, verified, group, layout, peer):
+    ports, leaves = verified['ports'], verified['leafSet']
     # A peer has fresh evidence, different device IDs and adapter names, and the
     # opposite PCI-to-rail layout. The leaf on each rail stays the same.
     reporting['fixture'](peer)
@@ -117,7 +120,7 @@ def check_peers(report, verified, group, layout, peer):
         (device / 'ports/1/gids/0').write_text(f'fe80::a{i}')
         guid = f'00000000000000a{i}'
         other_ports.append(dict(original, pci=pci, guid=guid))
-        other_leaves[guid] = by_guid[original['guid']]
+        other_leaves[guid] = leaves['leavesByGUID'][original['guid']]
     now = datetime.now(timezone.utc)
     renewed = dict(leaves, gpuUUIDsByPCI=peer_gpus, leavesByGUID=other_leaves,
                    observedAt=(now - timedelta(minutes=5)).isoformat())
@@ -170,22 +173,34 @@ def check(agent, root, export):
     report(rails | {'lEaFsEt': leaves}, 'noncanonical opt-in')
     verified = rails | {'leafSet': leaves}
     report(verified | {'LEAFSET': None}, 'mixed-case override of a leaf set')
-    joined = report(verified)
-    group = joined.pop('leafGroup', '')
-    if not re.fullmatch('[0-9a-f]{32}', group) or joined != legacy or 'leafGroup' in legacy:
-        raise RuntimeError('leaf opt-in must add only an opaque group to the verified rail map')
 
+    def check_hint(inventory):
+        joined = report(inventory)
+        group = joined.pop('leafGroup', '')
+        if not re.fullmatch('[0-9a-f]{32}', group) or joined != legacy or 'leafGroup' in legacy:
+            raise RuntimeError('leaf opt-in must add only an opaque group to the verified rail map')
+        data = feature_file(command(inventory), root)
+        without = feature_file(command(rails), root, data)
+        if sorted(data.splitlines()) != sorted([*without.splitlines(), PREFIX + 'leaf-group=' + group]):
+            raise RuntimeError('expected only one additional NFD leaf group matching --pci-map')
+        expiry = datetime.fromisoformat(data.splitlines()[0].split('=')[1].replace('Z', '+00:00'))
+        if expiry != datetime.fromisoformat(rails['expiresAt']).replace(microsecond=0):
+            raise RuntimeError('leaf group outlived or shortened the inventory window')
+        return group, data
+
+    group, data = check_hint(verified)
     check_gpus(report, verified, group, root)
+    check_group_scope(report, verified, group)
     check_peers(report, verified, group, legacy['railProfile'], root / 'peer')
-    data = feature_file(command(verified), root)
-    without = feature_file(command(rails), root, data)
-    if sorted(data.splitlines()) != sorted([*without.splitlines(), PREFIX + 'leaf-group=' + group]):
-        raise RuntimeError('expected only one additional NFD leaf group matching --pci-map')
-    expiry = datetime.fromisoformat(data.splitlines()[0].split('=')[1].replace('Z', '+00:00'))
-    if expiry != datetime.fromisoformat(rails['expiresAt']).replace(microsecond=0):
-        raise RuntimeError('leaf group outlived or shortened the inventory window')
 
     by_guid = leaves['leavesByGUID']
+    shared = dict.fromkeys(by_guid, 'private-shared')
+    shared_inventory = dict(verified, leafSet=dict(leaves, leavesByGUID=shared))
+    shared_group, shared_data = check_hint(shared_inventory)
+    if shared_group == group:
+        raise RuntimeError('a shared first leaf matched eight distinct leaves')
+    check_peers(report, shared_inventory, shared_group, legacy['railProfile'], root / 'shared-peer')
+
     missing = dict(by_guid)
     first = missing.pop(ports[0]['guid'])
     report(dict(verified, sku='Standard_ND96amsr_A100_v4'), 'non-NDv5 profile')
@@ -198,11 +213,11 @@ def check(agent, root, export):
             ('foreign GUID', missing | {'0000000000000009': first}),
             ('zero GUID', missing | {'0000000000000000': first}),
             ('extra GUID', by_guid | {'0000000000000009': 'private-extra'}),
-            ('shared leaf', by_guid | {ports[-1]['guid']: first})]:
+            ('partly shared leaves', by_guid | {ports[-1]['guid']: first})]:
         report(rails | {'leafSet': dict(leaves, leavesByGUID=mapping)}, defect)
 
-    def check_withdrawal(bad):
-        refreshed = feature_file(command(bad), root, data)
+    def check_withdrawal(bad, previous=data):
+        refreshed = feature_file(command(bad), root, previous)
         if PREFIX + 'topology-matched=true' not in refreshed or any(
                 PREFIX + key in refreshed for key in ('rail-profile', 'fabric-group', 'leaf-group')):
             raise RuntimeError('invalid evidence must withdraw external hints but keep local inventory')
@@ -215,6 +230,7 @@ def check(agent, root, export):
         raise RuntimeError('link state changed the legacy rail layout')
     report(verified, 'down IB port', classification='ineligible:')
     check_withdrawal(verified)
+    check_withdrawal(shared_inventory, shared_data)
 
     (port / 'state').write_text('4: ACTIVE')
     for field, bad in [('link_layer', 'Ethernet'), ('state', ''), ('state', '4: UNKNOWN'),

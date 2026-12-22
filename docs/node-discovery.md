@@ -140,8 +140,12 @@ in each required map):
   at the same address invalidates the old snapshot. Do not copy the example.
 - Require a complete NDv5 match and one native InfiniBand port (port 1,
   `4: ACTIVE`) on each single-port HCA. Map exactly the eight local nonzero
-  GUIDs to eight distinct leaf IDs, one per rail. Use unique, case-sensitive
-  JSON keys throughout the opted-in file. Missing, extra, duplicate or null
+  GUIDs to either eight distinct leaf IDs or **one verified shared leaf**.
+  In both layouts supply all eight rail IDs and all eight attachments. Do
+  not copy a single observation to the other ports. Partially shared layouts
+  get no hint. The separate [four-worker comparison](rail-comparison.md#compare-worker-placement)
+  still needs distinct leaves per rail. Use unique, case-sensitive JSON keys
+  throughout the opted-in file. Missing, extra, duplicate or null
   fields are invalid. Rail-only files still accept legacy key casing; spelling
   `leafSet` differently or setting it to null is **not** an opt-out.
 - Use opaque authority, generation and leaf IDs: 1–128 ASCII letters, digits,

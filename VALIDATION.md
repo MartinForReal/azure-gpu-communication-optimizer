@@ -20,8 +20,10 @@ NFD master reconciliation, physical rails or production host mounts.
 Use `python3 -B test/verify-leaf-group.py bin/agent` for the additional
 [opt-in leaf hint](docs/node-discovery.md#optional-leaf-group-for-peer-pods).
 It compares two synthetic hosts with different local wiring and the same
-required first switches. Changing one assignment must change the group.
-Missing, expired or ambiguous evidence must not publish the group.
+required first switches. Eight distinct leaves and one fully shared leaf
+produce different groups. Replacing one distinct leaf with another new leaf
+changes the group. A partly shared layout, a down port, or missing, expired
+or ambiguous evidence must not publish a group.
 `--export PATH` saves a short-lived synthetic feature file for a standalone
 NFD reader. In a separate offline NFD v0.20.1 run, the local source saw
 seven labels including the leaf group, and none from the expired control.
