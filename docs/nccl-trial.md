@@ -294,13 +294,34 @@ connection is not itself a NET send proxy.
 - **2:** invalid invocation. Use `--help`. Offline reports omit raw identities;
   review even aggregate results before sharing.
 
-`pair` compares separate attempts on the same machines and rank-local devices.
-It compares the executable and recorded NCCL/CUDA settings, not the driver,
-actual load or queue policy. For XML it also compares the observed HCA filters
-and discovered native IB port sets. In filtered modes, a matching filter string
-with the wrong discovered IB ports gives `hca_set_mismatch`.
-For pruning and rail IDs it requires the same authority, fabric, generation and
-leaf assignments on all requested rails. A placement change is a separate test. Percent changes use `(B/A - 1) × 100` on **out-of-place** time and
+### Can I compare these runs?
+
+`inspect` can explain a partial observation. `pair` needs two controlled runs.
+Keep the same machines, rank-local devices, executable and recorded NCCL/CUDA
+settings. Check the driver, actual load and queue policy independently.
+
+- Run A then B or B then A, never concurrently. Use different attempts and
+  communicators. From first rank start through last exit, neither run may
+  overlap the other or extend into the future. Synchronize clocks first.
+- For network tests, each compared port must report the same valid link rate
+  and mode before and after both runs. A change from 400 to 200 Gb/sec, or
+  missing rates in both captures, withholds the comparison (`link_changed`).
+  A one-worker GPU control does not need IB.
+- **XML:** keep the same effective HCA filters and discovered native IB port
+  sets. All visible IB ports need both snapshots. No rail map is required.
+- **Pruning, rail IDs or cross-NIC:** keep the same authority, fabric,
+  generation and leaf assignments. Verify sends **and** receives on every
+  required rail on both workers. An absent direction withholds timing rows
+  (`incomplete_rail_traffic`), even if the other rails carried traffic.
+- **Pruning:** the unfiltered ranks on each worker must agree on a set of
+  granted IB ports that includes every required port. The candidate must
+  discover exactly the planned subset. At least one worker must lose an
+  eligible port (`no_observed_hca_reduction` otherwise). An extra grant alone
+  is not evidence of pruning. A smaller list need not change the ports used.
+  `hca_set_mismatch` flags an inconsistent or unexpected discovery list.
+
+A placement change is a separate test. Percent changes use
+`(B/A - 1) × 100` on **out-of-place** time and
 bus bandwidth at each size. Negative time change is faster. `rankPortsChanged`
 compares observed local port sets per direction, not physical routes. A known
 bad path in A can still show diagnostic deltas with exit 1. Incorrect results,

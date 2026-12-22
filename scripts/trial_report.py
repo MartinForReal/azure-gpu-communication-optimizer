@@ -1,6 +1,6 @@
 """Join private benchmark evidence without returning host or device identifiers."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 from pathlib import Path
@@ -12,7 +12,7 @@ from nccl_local import local_setup
 from nccl_results import parse_results
 from trial_input import read_input
 from trial_profile import (MODES, PROFILE, Withheld, check_granted_devices, check_plan,
-                           counter_delta, pairing_gpu, require, timestamp, valid_id)
+                           counter_delta, pairing_gpu, require, timestamp, valid_id, valid_rate)
 from trial_worker import check_snapshot, evidence_bytes, load
 
 
@@ -32,8 +32,9 @@ class Endpoint(NamedTuple):
 class Analysis(NamedTuple):
     report: dict
     workload: str
-    communicator: str
+    communicator: int
     inputs: dict
+    link_rates: dict  # Per machine and port, never emitted in the report.
     connectors: dict | None
     groups: dict
     nvlink_samples: dict  # Private absolute samples for cross-run checks only.
@@ -94,7 +95,8 @@ def read_rank(folder, record, reasons, placement):
     plan = record['plan']
     try:
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
-        log = parse_rank(raw, require_plain_ib=placement is not None, routes=True,
+        unfiltered = placement is not None or record['mode'] == 'prune-control'
+        log = parse_rank(raw, require_plain_ib=unfiltered, routes=True,
                          fixed_hca=plan['hcaFilter'] if policy.fixed_port else None)
     except (OSError, ValueError):
         raise Withheld('invalid_rank_log') from None
@@ -135,7 +137,7 @@ def read_rank(folder, record, reasons, placement):
         require(log['filter'] == plan['hcaFilter'], 'wrong_effective_filter')
         if policy.filtered and not policy.fixed_port:
             expected_ports = {n['port'] for n in plan['nics'].values() if n['rail'] is not None}
-            if log['ibPorts'] != expected_ports:
+            if log['ibPorts'] != expected_ports or any(link != 'IB' for _, _, _, link in log['netDevices'].values()):
                 reasons.add('hca_set_mismatch')
         # A compiled default may be silent; an explicit or contradictory
         # setting may not. The ENV line is the policy, not the winning graph.
@@ -171,13 +173,13 @@ def inventory(folder, record, seen, used_gpus, placement):
                 observed, = snapshot['devices'][pci]['ports']
                 require(observed.get('rate') == nic['rate'] and
                         observed.get('rail', nic['railName']) == nic['railName'], 'link_changed')
-    if placement is not None or fixed_port:
-        # A worker may see only the grant, but every visible NIC needs both
-        # counter samples. An extra disappearing NIC cannot be assumed idle.
+    if fixed_port or (plan is None and not local_only):
+        # Baselines (including placement) and fixed-port trials check all
+        # visible NICs. A disappearing port cannot be assumed idle.
         visible = [{pci for pci, dev in view['devices'].items() if dev['kind'] == 'ib'}
                    for view in (before, after)]
         require(visible[0] == visible[1], 'changed_visible_ports')
-    ports, gpus, identities = {}, {}, {}
+    ports, gpus, identities, rates = {}, {}, {}, {}
     nics = mapped_nics(record, placement)
     for pci, device in after['devices'].items():
         prior = before['devices'][pci]
@@ -198,6 +200,10 @@ def inventory(folder, record, seen, used_gpus, placement):
         require(name not in ports and guid and guid not in seen, 'ambiguous_port')
         seen.add(guid)
         identities[pci] = (guid, name)
+        # Old or partial snapshots can still explain a path in inspect.
+        # Only pair requires a valid, stable rate on every compared link.
+        rate = port.get('rate')
+        rates[record['target']['instance'], pci] = rate if prior['ports'][0].get('rate') == rate else None
         # A fixed one-port filter cannot select an ungranted adapter. A
         # consistently down outsider still needs valid, idle counters.
         down = MODES[record['mode']].pxn and pci not in nics and port['state'] == '1: DOWN'
@@ -212,7 +218,7 @@ def inventory(folder, record, seen, used_gpus, placement):
             ports[name]['heldOut'] = True
         if delta is not None:
             ports[name].update(delta)
-    return gpus, ports, identities
+    return gpus, ports, identities, rates
 
 
 def relay_setups(proxies, edges, ranks, logs, inventories):
@@ -369,8 +375,30 @@ def rail_traffic(ranks, edges, workers):
             for _, row in sorted(grouped.items())]
 
 
-def analyze(roots):
-    return analyze_ranks(roster(roots))
+def capture_interval(ranks):
+    """Bound a completed run by all ranks, not just their common overlap."""
+    start = min(timestamp(r.record['startedAt']) for r in ranks.values())
+    end = max(timestamp(r.record['endedAt']) for r in ranks.values())
+    require(end <= datetime.now(timezone.utc), 'invalid_run_order')
+    return start, end
+
+
+def check_pruning_control(ranks, logs, reasons):
+    # A grant is not a discovery record. A pruning comparison needs an
+    # extra eligible port, not necessarily a change to a selected path.
+    discovery = {}
+    narrowed = False
+    for rank, capture in ranks.items():
+        nics = capture.record['plan']['nics'].values()
+        local = {n['port'] for n in nics if n['rail'] is not None}
+        found = logs[rank]['ibPorts']
+        if (not local <= found <= {n['port'] for n in nics}
+                or discovery.setdefault(capture.worker, found) != found):
+            reasons.add('hca_set_mismatch')
+            return
+        narrowed |= local < found
+    if not narrowed:
+        reasons.add('no_observed_hca_reduction')
 
 
 def analyze_ranks(ranks, *, placement_grants=None):
@@ -387,7 +415,7 @@ def analyze_ranks(ranks, *, placement_grants=None):
     reasons = set()
     logs, inventories, seen = {}, [], set()
     activity, nvlink_samples = [], {}
-    targets, inputs, groups = [], {}, {}
+    targets, inputs, groups, link_rates = [], {}, {}, {}
     for i in range(worker_count):
         local = [(folder, rec) for w, folder, rec in ranks.values() if w == i]
         leader, first = next((folder, rec) for folder, rec in local if rec['localRank'] == 0)
@@ -402,7 +430,8 @@ def analyze_ranks(ranks, *, placement_grants=None):
                     'mixed_cohort')
         used_gpus = {result['gpus'][rec['rank']] for _, rec in local}
         placement = placement_grants[target['instance']] if placement_grants is not None else None
-        gpus, ports, identities = inventory(leader, first, seen, used_gpus, placement)
+        gpus, ports, identities, rates = inventory(leader, first, seen, used_gpus, placement)
+        link_rates.update(rates)
         inventories.append((gpus, ports))
         used, pids = set(), set()
         host = result['processes'][first['rank']].host
@@ -455,6 +484,8 @@ def analyze_ranks(ranks, *, placement_grants=None):
             reasons.add('conflicting_rail_groups')
         groups[target['instance']] = observed.pop() if len(observed) == 1 else None
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
+    if mode == 'prune-control':
+        check_pruning_control(ranks, logs, reasons)
     if MODES[mode].fixed_port:
         from pairing_trial import pairing_launch_id
         plans = {r.worker: r.record['plan'] for r in ranks.values()}
@@ -484,11 +515,12 @@ def analyze_ranks(ranks, *, placement_grants=None):
     if MODES[mode].pxn:
         require(len(activity) in (0, len(ranks)), 'nvlink_capture_mismatch')
         report['nvlinkActivity'] = sorted(activity, key=lambda sample: sample['rank']) if activity else None
-    return Analysis(report, base['target']['workload'], logs[0]['comm'], inputs, edges, groups, nvlink_samples)
+    return Analysis(report, base['target']['workload'], int(logs[0]['comm'], 16), inputs, link_rates,
+                    edges, groups, nvlink_samples)
 
 
 def inspect(roots):
-    return analyze(roots).report
+    return analyze_ranks(roster(roots)).report
 
 
 def connector_delta(a, b):
@@ -521,7 +553,8 @@ def paired_traffic(control, candidate):
 
 
 def pair(control, candidate):
-    before, after = analyze(control), analyze(candidate)
+    rosters = roster(control), roster(candidate)
+    before, after = map(analyze_ranks, rosters)
     require(before.workload != after.workload and before.communicator != after.communicator,
             'reused_attempt')
     a, b = before.report, after.report
@@ -534,7 +567,11 @@ def pair(control, candidate):
     else:
         matched = (control_mode.arm, candidate_mode.arm) == ('control', 'candidate')
     require(matched and mode == candidate_mode.experiment and a['ranks'] == b['ranks'], 'unmatched_arms')
+    earlier, later = sorted(map(capture_interval, rosters))
+    require(earlier[1] <= later[0], 'invalid_run_order')
     require(before.inputs == after.inputs, 'unmatched_inputs')
+    require(before.link_rates == after.link_rates and all(map(valid_rate, before.link_rates.values())),
+            'link_changed')
     grouping_changed = None
     if None not in before.groups.values() and None not in after.groups.values():
         grouping_changed = before.groups != after.groups
@@ -543,12 +580,24 @@ def pair(control, candidate):
     def rank_ports(run):
         return {path['rank']: path for worker in run['workers'] for path in worker['paths']}
 
-    reasons = sorted(set(a['reasons'] + b['reasons']))
+    def comparison_reasons(run):
+        # inspect can show a partial observation. Comparing planned rails
+        # requires both directions on each required port, even when both
+        # records of a missing connector disappeared together. Extra grants
+        # in a pruning control and unmapped XML tests are not required rails.
+        issues = set(run['reasons'])
+        if mode != 'xml' and any(not p['send'] or not p['receive']
+                                 for w in run['workers'] for p in w['ports'] if p['railIndex'] is not None):
+            issues.add('incomplete_rail_traffic')
+        return issues
+
+    control_reasons, candidate_reasons = comparison_reasons(a), comparison_reasons(b)
+    reasons = sorted(control_reasons | candidate_reasons)
     # A measured bad path is a useful control, unlike missing or unsafe evidence.
     # Keep the nonzero exit even when there is enough information to show a delta.
     rows = []
-    known_control = {'non_gdr_channel', 'nonlocal_port', 'different_rail_endpoints', 'unused_required_rail'}
-    if not b['reasons'] and set(a['reasons']) <= known_control:
+    known_control = {'non_gdr_channel', 'nonlocal_port', 'different_rail_endpoints'}
+    if not candidate_reasons and control_reasons <= known_control:
         for left, right in zip(a['rows'], b['rows'], strict=True):
             rows.append(dict(bytes=left['bytes'],
                              timeChangePct=round(100 * (right['timeUs'] / left['timeUs'] - 1), 3),
@@ -558,4 +607,4 @@ def pair(control, candidate):
                 railGroupingChanged=grouping_changed, connectorDelta=connector_delta(before.edges, after.edges),
                 railTraffic=paired_traffic(a, b),
                 control=a['channels'], candidate=b['channels'],
-                controlReasons=a['reasons'], candidateReasons=b['reasons'])
+                controlReasons=sorted(control_reasons), candidateReasons=sorted(candidate_reasons))

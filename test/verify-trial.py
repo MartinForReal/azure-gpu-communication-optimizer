@@ -162,8 +162,13 @@ print(json.dumps(snapshot))
         order = [7, 6] if not index or aligned else [6, 7]
         names = [f'mlx5_ib{number}:1' + (f':{rail}' if tags else '') for rail, number in enumerate(order)]
         expected = None if baseline or mode == 'prune-control' else '=' + ','.join(names)
+        # The unfiltered control sees an extra adapter before the two
+        # endpoints in the NET list. Keep using the same physical ports.
+        discovered = sorted(names)
+        if mode == 'prune-control':
+            discovered.insert(0, 'mlx5_ib0:1')
         for local in range(2):
-            rank, peer, net = index * 2 + local, (1 - index) * 2 + local, order[local] - 6
+            rank, peer, net = index * 2 + local, (1 - index) * 2 + local, discovered.index(names[local])
             job = env | rank_env(worker, rank)
             if mode == 'xml-control':
                 del job['NCCL_TOPO_FILE']
@@ -174,7 +179,7 @@ print(json.dumps(snapshot))
                     opens.append(filled_record(f'mlx5_ib{name}', effective, supplied))
             if cross is not None:
                 opens.append(f'NCCL_CROSS_NIC set by environment to {cross}.')
-            log = sample_log(rank, 4, gpu[rank], expected, sorted(names), opens + [
+            log = sample_log(rank, 4, gpu[rank], expected, discovered, opens + [
                 f'Channel 00/0 : {rank}[0] -> {peer}[0] [send] via NET/IB/{net}/GDRDMA',
                 f'Channel 00/0 : {peer}[0] -> {rank}[0] [receive] via NET/IB/{net}/GDRDMA/flush=Always',
             ])
@@ -204,6 +209,7 @@ def check_local(root, worker, env):
             device.pop('uuid', None)
         if device['kind'] == 'ib':
             device['ports'][0]['state'] = '1: DOWN'
+            del device['ports'][0]['rate']
     (root / 'snapshot.json').write_text(json.dumps(snapshot))
     jobs = []
     for rank in range(2):
@@ -222,6 +228,23 @@ def check_local(root, worker, env):
         raise RuntimeError('GPU-only control asserted fabric evidence')
     if summary['workers'][0]['localTransport']['status'] != 'unknown':
         raise RuntimeError('GPU-only timing established a local transport without setup records')
+    # Re-run locally with the XML. Unavailable IB rates must not block a
+    # GPU-only comparison or create a multi-rail claim.
+    candidate = root / 'local-xml'
+    candidate.mkdir()
+    jobs = []
+    for rank in range(2):
+        job = env | rank_env(worker, rank, 2) | {'AGCO_TRIAL_WORKLOAD': 'local-xml'}
+        log = sample_log(rank, 2, gpu[rank], None, [], ['Loading topology file ' + job['NCCL_TOPO_FILE']])
+        log, results = rank_evidence(gpu, rank, log.replace('commId 0xabc', 'commId 0x123'))
+        bench = stand_in(candidate, rank, log, results)
+        run = TRIAL + ['run', *baseline_args(root, worker, candidate, bench)]
+        jobs.append((run, job | {'FIXTURE_WORLD': str(candidate)}))
+    concurrent(jobs)
+    pair = TRIAL + ['pair', '--control', root / 'gpu-only', '--candidate', candidate]
+    comparison = json.loads(call(pair, env).stdout)
+    if comparison['railTraffic'] is not None or len(comparison['rows']) != 4:
+        raise RuntimeError('GPU-only XML comparison depended on IB')
     path = root / 'gpu-only/rank-0/nccl.log'
     msg = 'worker-000:1000:123 [0] NCCL INFO Channel 01 : 0[7] -> 1[6] via SHM/direct\n'
     with edited({path: path.read_text() + msg}):
@@ -780,6 +803,28 @@ def check_inspection(root, workers, env):
     print('PASS: bad paths, mixed evidence, idle/reset ports, stale and incorrect results withheld')
 
 
+def withheld_pair(cmd, env, reason):
+    result = call(cmd, env, 1)
+    report = json.loads(result.stdout)
+    if (result.stderr or reason not in report['reasons'] or report.get('rows')
+            or report.get('railTraffic') is not None or report['status'] == 'observed'):
+        raise RuntimeError(f'{reason} did not withhold the timing comparison')
+
+
+def link_samples(worker, rate):
+    samples = {}
+    for name in ('before.json', 'after.json'):
+        path = worker / 'rank-0' / name
+        snapshot = json.loads(path.read_text())
+        port, = snapshot['devices']['0108:00:00.0']['ports']
+        if rate is None:
+            del port['rate']
+        else:
+            port['rate'] = rate
+        samples[path] = snapshot
+    return samples
+
+
 def check_pairs(root, workers, bundle, env):
     control = rehearse(root, bundle, env, 'rail-control')
     pair = TRIAL + ['pair', '--control', *control[::-1], '--candidate', *workers]
@@ -796,6 +841,17 @@ def check_pairs(root, workers, bundle, env):
     if (not traffic or traffic['control'] != traffic['candidate'] or len(traffic['control']) != 4
             or traffic['control'][0]['sendRanks'] != [0] or traffic['control'][0]['fromWorker'] != 0):
         raise RuntimeError('paired traffic is missing or follows directory order')
+    # Drop both records of one direction. An opposite-direction connector
+    # on that rail and valid traffic on both workers must not hide the loss.
+    for arm in (control, workers):
+        without_edge = {p: ''.join(line for line in p.read_text().splitlines(keepends=True)
+                                   if '3[7] -> 1[6]' not in line)
+                        for w in arm for p in w.glob('rank-*/nccl.log')}
+        with edited(without_edge):
+            withheld_pair(pair, env, 'incomplete_rail_traffic')
+    # Same identities and endpoints but a different negotiated link mode.
+    with edited(link_samples(workers[0], '200 Gb/sec (4X HDR)')):
+        withheld_pair(pair, env, 'link_changed')
     with shared_graph_id(control[0]):
         grouped = json.loads(call(pair, env).stdout)
         if grouped['railGroupingChanged'] is not True or grouped['rankPortsChanged']:
@@ -803,6 +859,9 @@ def check_pairs(root, workers, bundle, env):
     call(TRIAL + ['pair', '--control', *workers, '--candidate', *control], env, 1)
     if 'reused_attempt' not in call(TRIAL + ['pair', '--control', *workers, '--candidate', *workers], env, 1).stdout:
         raise RuntimeError('repeated attempt was not diagnosed')
+    with edited({p: p.read_text().replace('commId 0xdef', 'commId 0x0ABC')
+                 for w in control for p in w.glob('rank-*/nccl.log')}):
+        withheld_pair(pair, env, 'reused_attempt')
     changed = deepcopy(bundle)
     for worker in changed['workers']:
         worker['evidence']['generation'] = changed['generation'] = 'next'
@@ -836,15 +895,51 @@ def check_pairs(root, workers, bundle, env):
         fixture_file(path, json.dumps(fields))
     if json.loads(call(pair, env, 1).stdout)['reasons'] != ['unmatched_inputs']:
         raise RuntimeError('replacement worker was not rejected')
+    check_pruning_pair(root, bundle, env)
+    check_xml_pair(root, bundle, env)
+    print('PASS: matched A/B diagnostics without a speedup claim')
+
+
+def check_pruning_pair(root, bundle, env):
     left = rehearse(root, bundle, env | {'NCCL_ALGO': 'Ring'}, 'prune-control')
     right = rehearse(root, bundle, env, 'prune-candidate')
     mismatched = call(TRIAL + ['pair', '--control', *left, '--candidate', *right], env, 1)
     if json.loads(mismatched.stdout)['reasons'] != ['unmatched_inputs']:
         raise RuntimeError('changed NCCL settings passed as a controlled comparison')
     matching = rehearse(root / 'match', bundle, env, 'prune-control')
-    valid = call(TRIAL + ['pair', '--control', *matching, '--candidate', *right], env)
-    if json.loads(valid.stdout)['experiment'] != 'prune':
+    pruning = TRIAL + ['pair', '--control', *matching, '--candidate', *right]
+    valid = json.loads(call(pruning, env).stdout)
+    if valid['experiment'] != 'prune' or valid['rankPortsChanged'] or not valid['railTraffic']:
         raise RuntimeError('matched default vs restricted set lost its pruning comparison')
+    # Simulate an unfiltered NCCL which never discovered the extra grant.
+    # Shift its NET indexes too, so the selected paths remain fully valid.
+    no_extra = {p: p.read_text().replace('[0]mlx5_ib0:1/IB ', '')
+                .replace('[1]mlx5_ib6', '[0]mlx5_ib6').replace('[2]mlx5_ib7', '[1]mlx5_ib7')
+                .replace('NET/IB/1/', 'NET/IB/0/').replace('NET/IB/2/', 'NET/IB/1/')
+                for w in matching for p in w.glob('rank-*/nccl.log')}
+    with edited(no_extra):
+        withheld_pair(pruning, env, 'no_observed_hca_reduction')
+    # One worker genuinely narrowing its set is enough. A single rank
+    # disagreeing with its local peers is not.
+    with edited({p: raw for p, raw in no_extra.items() if matching[0] in p.parents}):
+        call(pruning, env)
+    one = matching[0] / 'rank-0/nccl.log'
+    with edited({one: no_extra[one]}):
+        withheld_pair(pruning, env, 'hca_set_mismatch')
+    for other, reason in (('mlx5_ib5:1/IB', 'hca_set_mismatch'), ('mlx5_ib0:1:2/IB', 'invalid_rank_log'),
+                          ('mlx5_ib0:1/RoCE', 'invalid_rank_log')):
+        with edited({p: p.read_text().replace('mlx5_ib0:1/IB', other) for p in no_extra}):
+            withheld_pair(pruning, env, reason)
+    candidate = right[0] / 'rank-0/nccl.log'
+    with edited({candidate: candidate.read_text().replace(' [RO];', ' [2]mlx5_eth1:1/RoCE [RO];')}):
+        withheld_pair(pruning, env, 'hca_set_mismatch')
+    override = 'worker-000:2000:123 [0] NCCL INFO NCCL_IB_HCA set by environment to =private\n'
+    with edited({one: override + one.read_text()}):
+        withheld_pair(pruning, env, 'invalid_rank_log')
+    print('PASS: grant, discovered adapters and selected paths checked separately for pruning')
+
+
+def check_xml_pair(root, bundle, env):
     left = rehearse(root, bundle, env, 'xml-control')
     right = rehearse(root, bundle, env, 'xml-candidate')
     unmapped = json.loads(call(TRIAL + ['inspect', *right], env).stdout)
@@ -856,6 +951,35 @@ def check_pairs(root, workers, bundle, env):
             or comparison['railTraffic'] is not None
             or len(comparison['rows']) != 4):
         raise RuntimeError('unfiltered XML comparison asserted rail identity')
+    changed = link_samples(right[0], '200 Gb/sec (4X HDR)')
+    del changed[right[0] / 'rank-0/after.json']
+    with edited(changed):
+        withheld_pair(unfiltered, env, 'link_changed')
+    # An archived capture with no rate still has useful diagnostics. Two
+    # equally missing or invalid rates cannot qualify an XML comparison.
+    for rate in (None, 'unknown'):
+        with edited(link_samples(left[0], rate) | link_samples(right[0], rate)):
+            call(TRIAL + ['inspect', *right], env)
+            withheld_pair(unfiltered, env, 'link_changed')
+    # Use the whole attempt, not just rank zero. Only the last control
+    # rank's lifetime now overlaps the second run.
+    last = left[1] / 'rank-3/record.json'
+    end = json.loads((right[0] / 'rank-0/record.json').read_text())['endedAt']
+    with edited({last: json.loads(last.read_text()) | {'endedAt': end}}):
+        withheld_pair(unfiltered, env, 'invalid_run_order')
+    late = right[1] / 'rank-3/record.json'
+    future = (datetime.fromisoformat(end) + timedelta(days=1)).isoformat()
+    with edited({late: json.loads(late.read_text()) | {'endedAt': future}}):
+        withheld_pair(unfiltered, env, 'invalid_run_order')
+    # Both after-snapshots lose a visible port. Comparing only the surviving
+    # ports must not turn the unknown interval into evidence it was idle.
+    disappearing = {}
+    for arm in (left, right):
+        after = arm[0] / 'rank-0/after.json'
+        disappearing[after] = json.loads(after.read_text())
+        del disappearing[after]['devices']['0101:00:00.0']
+    with edited(disappearing):
+        withheld_pair(unfiltered, env, 'changed_visible_ports')
     log_file = right[0] / 'rank-0/nccl.log'
     initial = log_file.read_text()
     fixture_file(log_file, 'worker-000:1000:123 [0] NCCL INFO NCCL_IB_HCA set to =mlx5_ib7:1\n' + initial)
@@ -890,7 +1014,7 @@ def check_pairs(root, workers, bundle, env):
         fixture_file(path, json.dumps(guest))
     if json.loads(call(unfiltered, env, 1).stdout)['reasons'] != ['unmatched_inputs']:
         raise RuntimeError('replacement device passed as a matched XML pair')
-    print('PASS: matched A/B diagnostics without a speedup claim')
+    print('PASS: unmapped XML pair, complete time windows and stable IB link rates')
 
 
 if __name__ == '__main__':

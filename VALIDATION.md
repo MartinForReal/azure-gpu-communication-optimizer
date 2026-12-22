@@ -59,7 +59,11 @@ that it cannot count as NCCL evidence. The rehearsal checks concurrent rank
 lifetimes, process identity, both endpoint ordinals and file digests. It does
 **not** load CUDA or NCCL. The [directed rail check](docs/nccl-trial.md#did-nccl-actually-change-the-path)
 uses distinct per-port deltas, opposite local adapter order, repeated channels
-and a missing reverse direction. It verifies joins, not concurrent transfers.
+and a missing reverse direction. An incomplete direction, overlapping or
+future run, changed or missing rate and no observed reduction in the pruning
+test all withhold A/B timing rows. An XML comparison without a switch map
+and a genuine one-worker reduction in a two-worker job still pass. These
+checks verify joins, not concurrent transfers.
 Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
 
 These additional offline checks use the same synthetic host inventory:

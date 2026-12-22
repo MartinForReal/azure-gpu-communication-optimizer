@@ -1,11 +1,9 @@
 """Shared historical capture checks and the six-run worker placement comparison."""
 
-from datetime import datetime, timezone
-
 from nccl_channels import NCCL_VERSION
 from rail_evidence import compare_at, local_grant, placement_id
 from trial_profile import require, timestamp
-from trial_report import analyze_ranks, roster
+from trial_report import analyze_ranks, capture_interval, roster
 from trial_worker import load
 
 
@@ -70,10 +68,8 @@ def captures(root, count):
         require({p.name for p in folder.iterdir()} == {'cohort.json', 'left', 'right'}, 'incomplete_run')
         request = load(folder / 'cohort.json')
         ranks = roster([folder / 'left', folder / 'right'])
-        start = min(timestamp(r.record['startedAt']) for r in ranks.values())
-        end = max(timestamp(r.record['endedAt']) for r in ranks.values())
-        require((previous_end is None or previous_end <= start) and end <= datetime.now(timezone.utc),
-                'invalid_run_order')
+        start, end = capture_interval(ranks)
+        require(previous_end is None or previous_end <= start, 'invalid_run_order')
         if previous_end is not None:
             require(all(timestamp(observation['observedAt']) >= previous_end
                         for worker in request['workers'] for observation in (worker, worker['grant'])),
@@ -84,7 +80,7 @@ def captures(root, count):
 
 def analyze_once(ranks, seen, *, placement_grants=None):
     run = analyze_ranks(ranks, placement_grants=placement_grants)
-    keys = {('attempt', run.workload), ('communicator', int(run.communicator, 16))}
+    keys = {('attempt', run.workload), ('communicator', run.communicator)}
     require(seen.isdisjoint(keys), 'reused_attempt')
     seen.update(keys)
     return run

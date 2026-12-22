@@ -131,6 +131,10 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   `railTraffic` joins aligned directed endpoints to per-port deltas once per
   rail and direction. Unknown or inconclusive paths have no rail summary.
   It is not a per-rank byte count or evidence of concurrent transmission.
+  Ordinary A/B comparisons require distinct, completed, nonoverlapping runs
+  and stable rates for compared network ports. Planned rails need evidence
+  in both directions. Pruning must remove an observed eligible port on at
+  least one worker. An XML comparison does not require a rail map.
   The [placement replay](docs/nccl-trial.md#compare-six-worker-pairs) requires
   all six two-worker captures on the same four machines and retained Pods.
   Report both peer contrasts per anchor only with complete matching controls,
