@@ -110,10 +110,12 @@ def placement(root):
         if not runs:
             rank_layout = roles
             setup = ranks[0].record['setupSha256']
+            xml_input = report.get('xmlInput')
             groups = next(iter(run.groups.values()))
             edges = run.edges
         require(roles == rank_layout, 'changed_rank_layout')
-        require(all(r.record['setupSha256'] == setup for r in ranks.values()), 'changed_setup')
+        require(report.get('xmlInput') == xml_input and all(r.record['setupSha256'] == setup for r in ranks.values()),
+                'changed_setup')
         require(all(group == groups for group in run.groups.values()), 'changed_rail_groups')
         require(run.edges == edges, 'changed_connectors')
         pair = tuple(sorted(indexes[instance] for instance in owners.values()))

@@ -138,7 +138,9 @@ completed a 4 MiB Allreduce per rank with one and two ranks per worker.
 Every element matched. Separate worker captures were collected over SSH
 before cleanup and the recorded digests matched. `inspect` correctly rejected
 the CPU output. The explicit vs native `pair --delivery` tests use **synthetic**
-NCCL logs. No injection, GPU traffic or speedup was measured by this exercise.
+NCCL logs. A separate Windows replay accepted Linux-generated synthetic A/B
+captures with an absolute Linux XML path and reversed worker directory order.
+No injection, GPU traffic or speedup was measured by this exercise.
 
 ### Native NCCL path model
 

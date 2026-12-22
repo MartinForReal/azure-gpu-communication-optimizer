@@ -39,7 +39,9 @@ python3 -B test/verify-trial.py bin/agent --mpi
 
 The rehearsal uses synthetic PCI data, logs and results. `--mpi` also runs a
 real two-process **CPU** Allreduce on localhost. A CPU result must fail NCCL
-inspection. Neither command needs a cluster, GPU, RDMA device or live inventory.
+inspection. When GCC and x86-64 glibc are available, the test also links a
+temporary CPU executable and checks missing and resolved test dependencies.
+Neither command needs a cluster, GPU, RDMA device or live inventory.
 For source-level decisions rather than synthetic log handling, see the
 [optional native CPU model](../VALIDATION.md#native-nccl-path-model).
 
@@ -216,6 +218,8 @@ not just an interactive container shell.
   means the source or digest does not match. Use one method per attempt. Do
   not import graphs or write topology or graph dumps in these runs. Retain
   the same loader, CPU affinity and device settings across guarded attempts.
+  Logged `NCCL_CROSS_NIC` settings must agree across ranks and arms. It is
+  the requested policy, not the winning graph, that must stay fixed.
 
 Set `nodes=2`, `per=1` and use a new output directory and attempt for each
 of the [pilot arms](aks-infiniband-pilot.md#first-run-two-matching-ndv5-nodes).
@@ -471,7 +475,8 @@ private-block/                 One retained Pod per machine
 2. Run only one approved pair at a time, in randomized order. Use the
    two-worker [baseline](#1-establish-the-baseline) with reference XML on both
    workers, all and only the paired HCAs exposed to NCCL, **no** HCA filter,
-   tags or graph import. Use the same attested NCCL 2.32.7 settings. Set
+   tags or graph import. Keep the same XML input method in all six runs.
+   Use the same attested NCCL 2.32.7 settings. Set
    `grant.nccl.crossNicUnset` to true only for the untouched default (2);
    otherwise require a matching explicit 0 or 2 in the logs. The setup digest
    must match on every rank, including the benchmark binary, configuration

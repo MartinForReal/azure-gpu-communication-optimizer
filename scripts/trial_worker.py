@@ -46,26 +46,26 @@ NATIVE_XML = '/var/run/nvidia-topologyd/virtualTopology.xml'
 
 def xml_info(expected):
     configured = os.environ.get('NCCL_TOPO_FILE')
-    native = False
-    if configured is None or expected:
+    if expected:
         # An inaccessible file is not a verified no-XML control. Including
         # both inputs would also mask a lost launcher export in a manual run.
         try:
             os.lstat(NATIVE_XML)
             native = True
         except FileNotFoundError:
-            pass
-    if expected:
+            native = False
         kind = 'explicit' if configured is not None else 'native' if native else 'absent'
         require(kind == expected and (configured is None or (os.path.isabs(configured) and not native)),
                 'unexpected_xml_input')
-    if configured is None and not native:
-        return None, None
+        if kind == 'absent':
+            return None, None
+    elif configured is None and not Path(NATIVE_XML).exists():
+        return None, None  # Preserve legacy discovery, including a dangling fallback symlink.
     if configured is None:
         configured = NATIVE_XML
-    path = Path(configured)
-    require(path.is_file(), 'unreadable_topology')
-    with path.open('rb') as f:
+    # fopen in NCCL receives the original string, including any trailing '/'.
+    require(os.path.isfile(configured), 'unreadable_topology')
+    with open(configured, 'rb') as f:
         raw = f.read(1024 * 1024 + 1)
     require(len(raw) <= 1024 * 1024, 'topology_too_large')
     digest = hashlib.sha256(raw).hexdigest()
@@ -84,7 +84,8 @@ def check_libraries(binary, env):
     result = subprocess.run([loader, '--list', binary.absolute()], env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, timeout=10)
     require(result.returncode == 0 and not result.stderr and b'=> not found' not in result.stdout, code)
-    names = re.findall(rb'(?m)^[ \t]*([^ \t\n]+) => /', result.stdout)
+    # Relative search paths are resolved from the actual rank's cwd.
+    names = re.findall(rb'(?m)^[ \t]*(\S+) => .+ \(0x[0-9a-f]+\)$', result.stdout)
     for pattern in (rb'libmpi\.so(?:\.[0-9]+)*', rb'libcudart\.so(?:\.[0-9]+)*', rb'libnccl\.so\.2'):
         require(sum(bool(re.fullmatch(pattern, name)) for name in names) == 1, code)
 

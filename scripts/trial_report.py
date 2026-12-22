@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from typing import NamedTuple
 
@@ -109,7 +109,8 @@ def check_xml_input(record, graph):
     if source == 'absent':
         valid = path is None and digest is None and not graph['xmlSettings']
     elif source == 'explicit':
-        valid = (digest == PROFILE['sha256'] and Path(path).is_absolute() and path != NATIVE_XML
+        valid = (digest == PROFILE['sha256'] and PurePosixPath(path).is_absolute()
+                 and not path.endswith(('/', '/.', '/..')) and path != NATIVE_XML
                  and graph['xmlSettings'] == [f'NCCL_TOPO_FILE set by environment to {path}'])
     elif source == 'native':
         valid = digest == PROFILE['sha256'] and path == NATIVE_XML and not graph['xmlSettings']
@@ -141,6 +142,10 @@ def read_rank(folder, record, reasons, placement):
     require(graph['files'] == expected, 'topology_load_mismatch')
     if 'xmlInput' in record:
         check_xml_input(record, graph)
+        policies = graph['policies']
+        require(not policies or (len(policies) == 1 and re.fullmatch(r'set by environment to [012]\.', policies[0])),
+                'wrong_effective_cross_nic')
+        log['xmlCrossNic'] = tuple(policies)
     if placement is not None:
         require(log['gpu'] == placement['gpuOrder'][record['localRank']], 'rank_gpu_mismatch')
         require(log['ibPorts'] == {nic['port'] for nic in placement['nics'].values()}, 'hca_set_mismatch')
@@ -506,6 +511,10 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
                     activity.append(dict(rank=rank, gpuSlot=devices.gpus[gpu], **delta))
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
             selection = (log['filter'], log['ibPorts'])
+            if 'xmlInput' in record:
+                # Changing the requested policy is a different experiment.
+                # The graph's winning path, in contrast, is an outcome.
+                selection += (log['xmlCrossNic'],)
             if plan:
                 # Retain every input except the one deliberately varied in this pair.
                 fixed = plan['hcaFilter'] if MODES[mode].compare_cross_nic or MODES[mode].pxn else plan['crossNic']
@@ -521,6 +530,8 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
             reasons.add('conflicting_rail_groups')
         groups[target['instance']] = observed.pop() if len(observed) == 1 else None
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
+    if 'xmlInput' in base:
+        require(len({log['xmlCrossNic'] for log in logs.values()}) == 1, 'wrong_effective_cross_nic')
     if MODES[mode].pruning_control:
         check_pruning_control(ranks, logs, reasons, require_reduction=require_reduction)
     if MODES[mode].fixed_port:
@@ -605,7 +616,8 @@ def pair(control, candidate, *, delivery=False):
     if delivery:
         matched = mode == 'xml' and (a.get('xmlInput'), b.get('xmlInput')) == ('explicit', 'native')
     elif mode == 'xml':
-        matched = a['topology'] == 'absent' and b['topology'] == 'reference'
+        matched = (a['topology'] == 'absent' and b['topology'] == 'reference'
+                   and ('xmlInput' in a) == ('xmlInput' in b))
     else:
         matched = (control_mode.arm, candidate_mode.arm) == ('control', 'candidate')
     require(matched and mode == candidate_mode.experiment and a['ranks'] == b['ranks'], 'unmatched_arms')

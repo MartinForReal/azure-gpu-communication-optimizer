@@ -151,6 +151,33 @@ def check_cohort(block, env):
     print('PASS: retained quartet, ordered allocations, device identity and switch mapping')
 
 
+def check_delivery(block, env):
+    # Keep every XML byte and placement control unchanged. Simulate the
+    # explicit setting line on every rank of each guarded run.
+    manual, mixed, partial = {}, {}, {}
+    for path in block.glob('run-*/*/rank-*/record.json'):
+        rec = json.loads(path.read_text())
+        log = path.with_name('nccl.log')
+        raw = log.read_text()
+        selected = 'NCCL_TOPO_FILE set by environment to ' + rec['xmlPath']
+        manual[path] = rec | {'xmlInput': 'explicit'}
+        manual[log] = raw.replace('Loading topology file ', selected + '\n' + raw.split('NCCL INFO ', 1)[0]
+                                  + 'NCCL INFO Loading topology file ')
+        if path.parents[2].name in ('run-2', 'run-4'):
+            continue  # both matching-leaf runs keep the explicit setting
+        native = '/var/run/nvidia-topologyd/virtualTopology.xml'
+        mixed[path] = rec | {'xmlInput': 'native', 'xmlPath': native}
+        mixed[log] = raw.replace(rec['xmlPath'], native)
+        partial[path] = rec
+        partial[log] = raw
+    with edited(manual):
+        inspect(block, env)
+    for changed in (mixed, partial):
+        with edited(manual | changed):
+            inspect(block, env, 'changed_setup')
+    print('PASS: the XML input method stays fixed across all six placement runs')
+
+
 def check_paths(block, env):
     folder = block / 'run-2'
     rank = folder / 'left/rank-0'
@@ -337,6 +364,7 @@ def check(agent, root):
     check_rail_grants(block, env)
     check_visibility(block, env, summary)
     check_cohort(block, env)
+    check_delivery(block, env)
     check_paths(block, env)
     check_rank_layout(block, env)
     check_attempts(block, env)
