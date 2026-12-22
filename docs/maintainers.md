@@ -76,7 +76,10 @@ not a clean pair. For cross-NIC work, keep aligned and swapped layouts as
 separate controls. Check a channel permutation that preserves the rank's port
 set. For each [A/B exclusion](nccl-trial.md#can-i-compare-these-runs), test
 `pair` for a nonzero exit and no timing rows. Checking `inspect` for a null
-rail summary alone misses false comparisons. Changes to the graph model or
+rail summary alone misses false comparisons. For [XML delivery](nccl-trial.md#check-the-environment-that-reaches-each-rank),
+drop the launcher's XML export and a required library path independently.
+Check `check` and `run` on remote ranks; no capture may start in the wrong
+arm. Keep ordinary XML A/B separate from `pair --delivery`. Changes to the graph model or
 NCCL pin also need the [native CPU check](../VALIDATION.md#native-nccl-path-model).
 For build, MPI or result-header changes, run the [native startup check](../VALIDATION.md#native-benchmark-startup)
 on a CPU-only host. Test the [builder](../scripts/build-trial-benchmark.sh) and

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from nccl_channels import GDR_OVERRIDES, PXN_OVERRIDES
@@ -40,16 +41,52 @@ def capture(agent, sku):
     return json.loads(result.stdout)
 
 
-def xml_info():
-    default = '/var/run/nvidia-topologyd/virtualTopology.xml'
-    configured = os.environ.get('NCCL_TOPO_FILE', default)
-    path = Path(configured)
-    if 'NCCL_TOPO_FILE' not in os.environ and not path.exists():
+NATIVE_XML = '/var/run/nvidia-topologyd/virtualTopology.xml'
+
+
+def xml_info(expected):
+    configured = os.environ.get('NCCL_TOPO_FILE')
+    native = False
+    if configured is None or expected:
+        # An inaccessible file is not a verified no-XML control. Including
+        # both inputs would also mask a lost launcher export in a manual run.
+        try:
+            os.lstat(NATIVE_XML)
+            native = True
+        except FileNotFoundError:
+            pass
+    if expected:
+        kind = 'explicit' if configured is not None else 'native' if native else 'absent'
+        require(kind == expected and (configured is None or (os.path.isabs(configured) and not native)),
+                'unexpected_xml_input')
+    if configured is None and not native:
         return None, None
+    if configured is None:
+        configured = NATIVE_XML
+    path = Path(configured)
+    require(path.is_file(), 'unreadable_topology')
     with path.open('rb') as f:
         raw = f.read(1024 * 1024 + 1)
     require(len(raw) <= 1024 * 1024, 'topology_too_large')
-    return configured, hashlib.sha256(raw).hexdigest()
+    digest = hashlib.sha256(raw).hexdigest()
+    require(not expected or digest == PROFILE['sha256'], 'unexpected_xml_input')
+    return configured, digest
+
+
+def check_libraries(binary, env):
+    # List dependencies of an operator-trusted binary without entering the
+    # benchmark. The loader and its paths are private to this rank.
+    code = 'benchmark_libraries_unavailable'
+    loader = '/lib64/ld-linux-x86-64.so.2'
+    with binary.open('rb') as stream:
+        require(stream.read(7) == b'\x7fELF\x02\x01\x01', code)
+    require(os.access(loader, os.X_OK), code)
+    result = subprocess.run([loader, '--list', binary.absolute()], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=10)
+    require(result.returncode == 0 and not result.stderr and b'=> not found' not in result.stdout, code)
+    names = re.findall(rb'(?m)^[ \t]*([^ \t\n]+) => /', result.stdout)
+    for pattern in (rb'libmpi\.so(?:\.[0-9]+)*', rb'libcudart\.so(?:\.[0-9]+)*', rb'libnccl\.so\.2'):
+        require(sum(bool(re.fullmatch(pattern, name)) for name in names) == 1, code)
 
 
 def check_snapshot(snapshot, sku, local_only=False):
@@ -62,20 +99,20 @@ def check_snapshot(snapshot, sku, local_only=False):
                             for pci, device in devices.items()), 'wrong_profile')
 
 
-def environment(folder, plan):
+def environment(folder, plan, *, guarded_xml):
     env = os.environ.copy()
     debug = {'NCCL_DEBUG': 'INFO', 'NCCL_DEBUG_SUBSYS': 'INIT,NET,GRAPH,ENV',
              'NCCL_DEBUG_FILE': str(folder / 'nccl.log')}
     restricted = set(debug) | {'NCCL_TOPO_FILE'}
     policy = MODES[plan['mode']] if plan is not None else None
+    if guarded_xml or (policy is not None and (policy.compare_cross_nic or policy.fixed_port)):
+        # These tests need live search. Imports skip it and dump paths can
+        # collide across ranks or trigger a second XML load.
+        external = {'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'}
+        require(external.isdisjoint(env), 'graph_override')
+        restricted.update(external)
     if policy is not None:
         restricted.update(('NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE', 'NCCL_NET'))
-        if policy.compare_cross_nic or policy.fixed_port:
-            # This test needs live search. Imports skip it and dump paths can
-            # collide across ranks or trigger a second XML load.
-            external = {'NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'}
-            require(external.isdisjoint(env), 'graph_override')
-            restricted.update(external)
         if policy.fixed_port:
             overrides = GDR_OVERRIDES | {'NCCL_CROSS_NIC'}
             if policy.pxn:
@@ -117,7 +154,7 @@ def environment(folder, plan):
     settings = {k: v for k, v in os.environ.items() if k.startswith(('NCCL_', 'CUDA_'))
                 and k not in ('NCCL_TOPO_FILE', 'NCCL_CONF_FILE')}
     setup = hashlib.sha256(json.dumps([settings, config_files], sort_keys=True).encode())
-    if policy is not None and policy.fixed_port:
+    if guarded_xml or (policy is not None and policy.fixed_port):
         # These are the inputs at launch, not proof of the DSOs eventually
         # loaded or of a library's later CPU pinning. Store no raw values.
         loader = {k: v for k, v in os.environ.items() if k.startswith(('LD_', 'OMP_', 'NVIDIA_'))}
@@ -161,6 +198,7 @@ def confirm_pairing(probe, plan, local_rank):
 def run(args):
     policy = MODES[args.mode]
     require((args.mode == 'baseline') == (args.plan is None), 'wrong_input_for_mode')
+    require(not args.expect_xml or (len(args.expect_xml) == 1 and args.mode == 'baseline'), 'wrong_xml_mode')
     require(policy.fixed_port == (args.access_probe is not None), 'wrong_probe_for_mode')
     require(len(args.launch_id or []) == int(policy.fixed_port), 'wrong_pairing_launch')
     plan = load(args.plan) if args.plan else None
@@ -174,15 +212,21 @@ def run(args):
     require(0 <= rank < world and 0 <= local < size <= 8 and world >= 2
             and (world == 2 * size or (plan is None and world == size)), 'unsupported_layout')
     folder = args.output.resolve() / f'rank-{rank}'
-    require('%' not in str(folder) and not folder.exists(), 'invalid_capture_path')
+    require('%' not in str(folder) and not os.path.lexists(folder), 'invalid_capture_path')
+    # Check without writing from `check`. This cannot reserve space or
+    # protect against a later remount; run still creates the rank exclusively.
+    parent = next((p for p in folder.parents if p.exists()), None)
+    require(parent is not None and parent.is_dir() and os.access(parent, os.W_OK | os.X_OK), 'capture_not_writable')
     require(args.binary.name == 'all_reduce_perf' and args.binary.is_file()
             and os.access(args.binary, os.X_OK), 'invalid_binary')
     identity = target(args.identity_dir)
-    env, setup = environment(folder, plan)
+    env, setup = environment(folder, plan, guarded_xml=bool(args.expect_xml))
+    if args.check_libs:
+        check_libraries(args.binary, env)
     with args.binary.open('rb') as f:
         while chunk := f.read(1024 * 1024):
             setup.update(chunk)
-    xml_path, digest = xml_info()
+    xml_path, digest = xml_info(args.expect_xml[0] if args.expect_xml else None)
     require(plan is None or digest == PROFILE['sha256'], 'wrong_topology')
     agent = args.agent.resolve(strict=True)
     before = capture(agent, sku)
@@ -232,5 +276,7 @@ def run(args):
                   exitCode=result.returncode)
     if args.launch_id:
         record['launchId'] = args.launch_id[0]
+    if args.expect_xml:
+        record['xmlInput'] = args.expect_xml[0]
     (folder / 'record.json').write_text(json.dumps(record))
     return int(result.returncode != 0 or not captured)

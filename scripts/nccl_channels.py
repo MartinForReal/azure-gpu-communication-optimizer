@@ -113,7 +113,7 @@ _IMPLICIT_ID = 1 << 16
 
 def parse_graph(text, adapters, tagged):
     """Use only messages owned by this process, never text embedded in a log payload."""
-    filled, files, policies, pxn = [], [], [], []
+    filled, files, xml_settings, policies, pxn = [], [], [], [], []
     fallback = imported = False
     winners = set()
     for _, _, message in _messages(text):
@@ -121,6 +121,9 @@ def parse_graph(text, adapters, tagged):
             filled.append(message.removeprefix('ncclTopoPopulateNics : Filled '))
         elif message.startswith('Loading topology file '):
             files.append(message.removeprefix('Loading topology file '))
+        elif message.partition(' ')[0] == 'NCCL_TOPO_FILE':
+            # src/graph/topo.cc:2006-2012 logs only the explicit selection.
+            xml_settings.append(message)
         elif message.startswith('NCCL_CROSS_NIC '):
             policies.append(message.removeprefix('NCCL_CROSS_NIC '))
         elif message.partition(' ')[0] in PXN_OVERRIDES or message.startswith('PXN Disabled as plugin'):
@@ -133,7 +136,8 @@ def parse_graph(text, adapters, tagged):
         elif match := re.match(r'Pattern [0-9]+, crossNic ([0-9]+), nChannels [1-9][0-9]*,', message):
             winners.add(_number(match[1]))
     groups, conflict = _rail_groups(filled, adapters, tagged)
-    return dict(files=files, policies=policies, pxn=pxn, fallback=fallback, imported=imported, winners=winners,
+    return dict(files=files, xmlSettings=xml_settings, policies=policies, pxn=pxn, fallback=fallback,
+                imported=imported, winners=winners,
                 groups=groups, conflict=conflict)
 
 

@@ -25,6 +25,10 @@ def main():
         source.add_argument('--plan', type=Path, help='private short-lived worker plan')
         source.add_argument('--sku', help='explicit NDv5 SKU for baseline only')
         worker.add_argument('--identity-dir', type=Path, help='mounted workload, instance and podUID files')
+        worker.add_argument('--expect-xml', action='append', choices=('absent', 'explicit', 'native'),
+                            help='require the baseline XML input on each rank before launching')
+        worker.add_argument('--check-libs', action='store_true',
+                            help='check the trusted MPI benchmark dependencies with the x86-64 glibc loader')
         worker.add_argument('--output', type=Path, required=True, help='private, fresh directory for this attempt')
         worker.add_argument('--agent', type=Path, required=True, help='trusted AGCO binary with --pci-map')
         worker.add_argument('--access-probe', type=Path, help='trusted agco-access-probe for fixed-port trials')
@@ -34,6 +38,8 @@ def main():
     report = actions.add_parser('inspect', help='inspect one or two private worker captures offline')
     report.add_argument('workers', nargs='+', type=Path, help='one directory per worker in this run')
     comparison = actions.add_parser('pair', help='compare one matched control and candidate offline', allow_abbrev=False)
+    comparison.add_argument('--delivery', action='store_true',
+                            help='compare guarded explicit and native delivery of the same reference XML')
     for arm in ('control', 'candidate'):
         comparison.add_argument('--' + arm, type=Path, nargs='+', required=True, help='one directory per worker')
     for name, count, description in [('placement', 6, 'compare worker placement'),
@@ -56,7 +62,8 @@ def main():
                 result = pxn(args.block)
             else:
                 from trial_report import inspect, pair
-                result = inspect(args.workers) if args.action == 'inspect' else pair(args.control, args.candidate)
+                result = (inspect(args.workers) if args.action == 'inspect'
+                          else pair(args.control, args.candidate, delivery=args.delivery))
             print(json.dumps(result, allow_nan=False))
             return int(result['status'] != 'observed')
         return run(args)

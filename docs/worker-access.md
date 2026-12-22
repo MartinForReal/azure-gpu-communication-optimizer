@@ -188,6 +188,8 @@ worker mapping: local rank 0 occurs in **both** Pods. Never use launcher-wide
 exports for the instance, Pod UID or worker-specific GPU masks. If using
 [SSH launch](https://www.open-mpi.org/faq/?category=rsh), verify each required
 hop and the noninteractive environment before the short grant window.
+Check the XML and library paths [from an actual remote rank](nccl-trial.md#check-the-environment-that-reaches-each-rank).
+An `accessible` result can still report `topologyFile: absent`.
 
 ### torchrun: a separate local check on each worker
 

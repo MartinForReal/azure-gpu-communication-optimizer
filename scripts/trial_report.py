@@ -13,7 +13,7 @@ from nccl_results import parse_results
 from trial_input import read_input
 from trial_profile import (MODES, PROFILE, Withheld, check_granted_devices, check_plan,
                            counter_delta, pairing_gpu, require, timestamp, valid_id, valid_rate)
-from trial_worker import check_snapshot, evidence_bytes, load
+from trial_worker import NATIVE_XML, check_snapshot, evidence_bytes, load
 
 
 class RankCapture(NamedTuple):
@@ -101,6 +101,22 @@ def required_ports(plan):
     return {n['port']: n['rail'] for n in plan['nics'].values() if n['rail'] is not None}
 
 
+def check_xml_input(record, graph):
+    # For guarded trials the input observed before launch and NCCL's own
+    # selection must agree. A file digest alone cannot tell B from C.
+    source, path, digest = record['xmlInput'], record['xmlPath'], record['xmlSha256']
+    valid = False
+    if source == 'absent':
+        valid = path is None and digest is None and not graph['xmlSettings']
+    elif source == 'explicit':
+        valid = (digest == PROFILE['sha256'] and Path(path).is_absolute() and path != NATIVE_XML
+                 and graph['xmlSettings'] == [f'NCCL_TOPO_FILE set by environment to {path}'])
+    elif source == 'native':
+        valid = digest == PROFILE['sha256'] and path == NATIVE_XML and not graph['xmlSettings']
+    require(record['mode'] == 'baseline' and valid, 'xml_input_mismatch')
+    require(not graph['imported'], 'uncontrolled_graph')
+
+
 def read_rank(folder, record, reasons, placement):
     policy = MODES[record['mode']]
     plan = record['plan']
@@ -123,6 +139,8 @@ def read_rank(folder, record, reasons, placement):
         reasons.add('conflicting_rail_groups')
     expected = [] if record['xmlSha256'] is None else [record['xmlPath']]
     require(graph['files'] == expected, 'topology_load_mismatch')
+    if 'xmlInput' in record:
+        check_xml_input(record, graph)
     if placement is not None:
         require(log['gpu'] == placement['gpuOrder'][record['localRank']], 'rank_gpu_mismatch')
         require(log['ibPorts'] == {nic['port'] for nic in placement['nics'].values()}, 'hca_set_mismatch')
@@ -454,6 +472,7 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
         for folder, record in local:
             require(record['target'] == target and record['plan'] == first['plan'] and
                     all(record[key] == base[key] for key in ('mode', 'sku', 'xmlSha256')), 'mixed_attempt')
+            require(record.get('xmlInput') == base.get('xmlInput'), 'xml_input_mismatch')
             end = timestamp(record['endedAt'])
             if record['plan'] is not None and end >= timestamp(record['plan']['expiresAt']):
                 reasons.add('expired_during_run')
@@ -533,6 +552,8 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     if MODES[mode].pxn:
         require(len(activity) in (0, len(ranks)), 'nvlink_capture_mismatch')
         report['nvlinkActivity'] = sorted(activity, key=lambda sample: sample['rank']) if activity else None
+    if 'xmlInput' in base:
+        report['xmlInput'] = base['xmlInput']
     return Analysis(report, base['target']['workload'], int(logs[0]['comm'], 16), inputs, link_rates,
                     edges, groups, nvlink_samples)
 
@@ -570,7 +591,7 @@ def paired_traffic(control, candidate):
     return {'control': ordered(control), 'candidate': ordered(candidate)}
 
 
-def pair(control, candidate):
+def pair(control, candidate, *, delivery=False):
     rosters = roster(control), roster(candidate)
     before = analyze_ranks(rosters[0], require_reduction=True)
     after = analyze_ranks(rosters[1])
@@ -581,7 +602,9 @@ def pair(control, candidate):
     require(not (control_mode.pairing or candidate_mode.pairing), 'pairing_block_required')
     require(not (control_mode.pxn or candidate_mode.pxn), 'pxn_block_required')
     mode = control_mode.experiment
-    if mode == 'xml':
+    if delivery:
+        matched = mode == 'xml' and (a.get('xmlInput'), b.get('xmlInput')) == ('explicit', 'native')
+    elif mode == 'xml':
         matched = a['topology'] == 'absent' and b['topology'] == 'reference'
     else:
         matched = (control_mode.arm, candidate_mode.arm) == ('control', 'candidate')
@@ -621,7 +644,8 @@ def pair(control, candidate):
             rows.append(dict(bytes=left['bytes'],
                              timeChangePct=round(100 * (right['timeUs'] / left['timeUs'] - 1), 3),
                              busBwChangePct=round(100 * (right['busBw'] / left['busBw'] - 1), 3)))
-    return dict(kind='nccl_trial_pair', experiment=mode, rankPortsChanged=rank_ports(a) != rank_ports(b),
+    return dict(kind='nccl_trial_pair', experiment='xml-delivery' if delivery else mode,
+                rankPortsChanged=rank_ports(a) != rank_ports(b),
                 status='diagnostic_only' if reasons else 'observed', reasons=reasons, rows=rows,
                 railGroupingChanged=grouping_changed, connectorDelta=connector_delta(before.edges, after.edges),
                 railTraffic=paired_traffic(a, b),

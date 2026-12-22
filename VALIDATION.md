@@ -108,6 +108,38 @@ glibc 2.41 builder. The Ubuntu builder used glibc 2.39. A source-only header
 copy also lacked a required GPUNetIO header; use the full development package.
 These are observed build constraints, not a platform support matrix.
 
+### Two-worker SSH rehearsal
+
+**Check the remote rank's environment before spending a GPU window.** A
+separate local rehearsal used one launcher and two isolated worker containers
+on a private Docker network. Ubuntu 24.04, Open MPI 4.1.6, OpenSSH on port
+2222, non-root processes, synthetic device inventory. No published ports,
+cluster credentials, GPU or RDMA devices. This was not an AKS deployment.
+
+```text
+Worker container with explicit XML setting
+    → launch by SSH, no export      → 4/4 ranks saw no XML
+    → export the shared path        → 4/4 ranks matched the reference
+    → no export, native file only   → both baseline ranks found the file
+```
+
+The [access check](docs/worker-access.md#open-mpi-one-launch-across-the-workers)
+and both registration methods ran on two ranks per worker with synthetic
+drivers. Swapped per-worker files stopped the launcher with `wrong_target`.
+The original benchmark preflight accepted a read-only capture target and a
+worker missing CUDA and NCCL library search paths. The latter exited 127 at
+launch. With the [new checks](docs/nccl-trial.md#check-the-environment-that-reaches-each-rank),
+both `check` and `run` withheld these cases before creating captures. Restoring
+the worker library paths let the pinned benchmark reach the expected no-GPU
+failure on each worker, not an NCCL result.
+
+Using a CPU MPI program in place of the GPU benchmark, the rank wrapper
+completed a 4 MiB Allreduce per rank with one and two ranks per worker.
+Every element matched. Separate worker captures were collected over SSH
+before cleanup and the recorded digests matched. `inspect` correctly rejected
+the CPU output. The explicit vs native `pair --delivery` tests use **synthetic**
+NCCL logs. No injection, GPU traffic or speedup was measured by this exercise.
+
 ### Native NCCL path model
 
 **A local path can change even when vNUMA stays the same. Relabeling distinct
@@ -243,7 +275,8 @@ at `GLIBC_2.34`. Removing the DMA-BUF declaration in a local build selected
 the compatibility mode. These checks do not test every older worker image.
 
 These checks used local Open MPI and simulated torchrun rank variables, not
-remote MPI launch over SSH or a live torchrun job. They did not exercise
+a live torchrun job. See the separate [SSH rehearsal](#two-worker-ssh-rehearsal).
+They did not exercise
 device allocation, real GPU memory registration, peer connectivity, NCCL
 or performance. Repeat in the actual worker image
 with real grants. Verify the application's own rank bindings and [measure

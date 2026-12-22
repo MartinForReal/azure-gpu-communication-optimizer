@@ -130,7 +130,14 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   identical untagged HCA sets within each worker. Verify the effective policy
   on every rank; distinguish rail grouping from directed connector changes.
   `check` must not launch. Only `run` starts a fixed checked AllReduce in the
-  worker. An optional private, expiring `--worker-plan` binds
+  worker. Check that the capture destination has a writable ancestor before
+  launch. An optional `--check-libs` checks the trusted benchmark's startup
+  dependencies on the rank. A guarded XML baseline requires a single input
+  (`absent`, `explicit` or `native`) and matching NCCL evidence on every rank.
+  Only `pair --delivery` compares explicit and native delivery of identical
+  reference bytes. It cannot identify who mounted the file, measure container
+  startup or certify AGCO. Keep unguarded XML A/B available for old captures.
+  An optional private, expiring `--worker-plan` binds
   the workload, machine and Pod to a local grant. Preserve existing overrides.
   Keep raw captures private. Offline inspection must join every rank, the
   correct result, the loaded topology, both connector directions and traffic

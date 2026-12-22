@@ -111,7 +111,7 @@ def concurrent(jobs):
             proc.result()
 
 
-def rehearse(root, bundle, env, mode, *, placement_attempt=None):
+def rehearse(root, bundle, env, mode, *, placement_attempt=None, explicit_xml=False):
     """Create private captures through the public commands, with swapped or aligned wiring."""
     bundle = deepcopy(bundle)
     workers = bundle['workers']
@@ -139,6 +139,8 @@ def rehearse(root, bundle, env, mode, *, placement_attempt=None):
         arm = mode.split('-')[1]
         if baseline:
             source = ['baseline', '--sku', worker['pciMap']['sku']]
+            if explicit_xml:
+                source.extend(['--expect-xml', 'explicit'])
         else:
             flag = {'rail': '--suggest-rail-ids', 'prune': '--suggest-hcas',
                     'cross': '--compare-cross-nic'}[mode.split('-')[0]]
@@ -170,9 +172,12 @@ print(json.dumps(snapshot))
         for local in range(2):
             rank, peer, net = index * 2 + local, (1 - index) * 2 + local, discovered.index(names[local])
             job = env | rank_env(worker, rank)
-            if mode == 'xml-control':
+            if mode == 'xml-control' and not explicit_xml:
                 del job['NCCL_TOPO_FILE']
             opens = ['Loading topology file ' + job['NCCL_TOPO_FILE']] if 'NCCL_TOPO_FILE' in job else []
+            if explicit_xml:
+                # Pinned NCCL src/graph/topo.cc:2006-2012, before the open log.
+                opens.insert(0, 'NCCL_TOPO_FILE set by environment to ' + job['NCCL_TOPO_FILE'])
             if mode.startswith('rail-') or aligned:
                 for rail, name in enumerate(order):
                     effective, supplied = (rail, rail) if tags else (65536 + rail, -1)
@@ -269,7 +274,12 @@ def check_native(root, worker, env, binary):
     if 'LD_LIBRARY_PATH' in os.environ:
         launch['LD_LIBRARY_PATH'] = os.environ['LD_LIBRARY_PATH']
     output = root / 'native'
-    command = LOCAL_MPI + ['-x', 'CUDA_VISIBLE_DEVICES', *TRIAL, 'run', *baseline_args(root, worker, output, binary)]
+    options = [*baseline_args(root, worker, output, binary), '--check-libs']
+    command = LOCAL_MPI + ['-x', 'CUDA_VISIBLE_DEVICES', *TRIAL]
+    subprocess.run(command + ['check', *options], env=launch, check=True, timeout=45)
+    if output.exists():
+        raise RuntimeError('checking native dependencies created a capture')
+    command += ['run', *options]
     result = subprocess.run(command, env=launch, capture_output=True, timeout=45)
     if result.returncode != 1:
         raise RuntimeError('expected the two worker wrappers to reject missing CUDA devices')
@@ -592,10 +602,30 @@ print('private-results')
     conf.unlink()
     preflight = run.copy()
     preflight[3] = 'check'
+    call(preflight + ['--expect-xml', 'explicit'], job, 1)  # not an XML baseline
     # The new cross-NIC guard does not change legacy preflight acceptance.
     call(preflight, job | {'NCCL_GRAPH_FILE': '/operator/graph.xml'})
     if call(preflight, job).stdout or capture.exists():
         raise RuntimeError('preflight launched a benchmark')
+    # A missing output mount in a read-only worker can fail only after
+    # other workers have launched. Detect it without writing a test file.
+    private_parent = root / 'private-output'
+    private_parent.mkdir(mode=0o500)
+    destinations = [bench]
+    if not os.access(private_parent, os.W_OK):
+        destinations.append(private_parent)
+    for parent in destinations:
+        unwritable = preflight.copy()
+        unwritable[unwritable.index('--output') + 1] = parent / 'job' / 'attempt'
+        result = call(unwritable, job, 1)
+        if result.stdout or result.stderr != 'benchmark withheld: capture_not_writable\n':
+            raise RuntimeError('unwritable private output was not rejected cleanly')
+    private_parent.chmod(0o700)
+    writable = preflight.copy()
+    writable[writable.index('--output') + 1] = private_parent / 'job' / 'attempt'
+    call(writable, job)
+    if list(private_parent.iterdir()):
+        raise RuntimeError('check wrote a private capture')
     result = call(run, job)
     slot = capture / 'rank-2'
     if (result.stdout or result.stderr or (slot / 'nccl.log').read_text() != 'rank-private-log'
@@ -628,6 +658,14 @@ print('local baseline')
     del local['NCCL_TOPO_FILE']
     baseline = TRIAL + ['run', 'baseline', '--sku', second['pciMap']['sku'],
                         '--output', root / 'local', '--agent', probe, '--binary', bench]
+    for phase in ('check', 'run'):
+        guarded = baseline.copy()
+        guarded[3] = phase
+        rejected = call(guarded + ['--check-libs'], local, 1)
+        if (rejected.stdout or rejected.stderr != 'benchmark withheld: benchmark_libraries_unavailable\n'
+                or (root / 'local').exists()):
+            raise RuntimeError('library check ran an unsupported benchmark or exposed loader diagnostics')
+    check_xml_input(baseline, local, root)
     call(baseline, local)
     record = json.loads((root / 'local/rank-0/record.json').read_text())
     if record['plan'] is not None or record['mode'] != 'baseline' or record['xmlSha256'] is not None:
@@ -641,6 +679,31 @@ print('local baseline')
         check_mpi(root, second, env)
     check_local(root, second, env)
     print('PASS: synthetic benchmark handoff, preflight, private rank and unmodified local baseline')
+
+
+def check_xml_input(baseline, local, root):
+    check = baseline.copy()
+    check[3] = 'check'
+    manual = local | {'NCCL_TOPO_FILE': str(ROOT / 'profiles/ndv5-topo.xml')}
+    call(check + ['--expect-xml', 'absent'], local)
+    call(check + ['--expect-xml', 'explicit'], manual)
+    call(check + ['--expect-xml', 'explicit'] * 2, manual, 1)
+    for override in ('NCCL_GRAPH_FILE', 'NCCL_GRAPH_DUMP_FILE', 'NCCL_TOPO_DUMP_FILE'):
+        result = call(check + ['--expect-xml', 'explicit'], manual | {override: '/private/graph'}, 1)
+        if result.stdout or result.stderr != 'benchmark withheld: graph_override\n':
+            raise RuntimeError('a graph import or dump could interfere with the XML arm')
+    if (root / 'local').exists():
+        raise RuntimeError('an XML preflight wrote a capture')
+    # An SSH rank can lose an export even when its parent container had it.
+    wrong = manual | {'NCCL_TOPO_FILE': str(root / 'snapshot.json')}
+    for wanted, observed in [('explicit', local), ('native', local), ('native', manual),
+                             ('absent', manual), ('explicit', wrong)]:
+        for cmd in (check, baseline):
+            result = call(cmd + ['--expect-xml', wanted], observed, 1)
+            if (result.stdout or result.stderr != 'benchmark withheld: unexpected_xml_input\n'
+                    or (root / 'local').exists()):
+                raise RuntimeError('wrong XML arm reached a benchmark or disclosed its private input')
+    print('PASS: guard the expected XML source and digest before launch')
 
 
 def missing_direction(workers, *, both=False):
@@ -954,13 +1017,70 @@ def check_pruning_pair(root, bundle, env):
     print('PASS: grant, discovered adapters and selected paths checked separately for pruning')
 
 
+def check_delivery(root, bundle, env):
+    manual = rehearse(root, bundle, env, 'xml-control', explicit_xml=True)
+    inspected = json.loads(call(TRIAL + ['inspect', *manual], env).stdout)
+    if inspected.get('xmlInput') != 'explicit' or inspected['topology'] != 'reference':
+        raise RuntimeError('a checked manual XML load was not identified')
+    log = manual[0] / 'rank-1/nccl.log'
+    text = log.read_text()
+    for changed in (text.replace('NCCL_TOPO_FILE set', 'unrelated set'),
+                    text.replace('set by environment to /', 'set by environment to /wrong/')):
+        with edited({log: changed}):
+            result = call(TRIAL + ['inspect', *manual], env, 1)
+            if result.stderr or json.loads(result.stdout) != {'status': 'incomplete', 'reasons': ['xml_input_mismatch']}:
+                raise RuntimeError('a manual arm lost or contradicted its rank-local XML setting')
+    fallback = rehearse(root, bundle, env, 'xml-candidate', explicit_xml=True)
+    different_loader = rehearse(root / 'other-loader', bundle, env | {'LD_LIBRARY_PATH': '/different'},
+                                 'xml-control', explicit_xml=True)
+    compare = TRIAL + ['pair', '--control', *manual, '--candidate', *fallback[::-1]]
+    # The CI runner does not own /var/run. Model records produced with a
+    # mounted fallback on each Worker, including the absence of an ENV line.
+    native = '/var/run/nvidia-topologyd/virtualTopology.xml'
+    changes = {}
+    for worker in fallback:
+        for path in worker.glob('rank-*/record.json'):
+            rec = json.loads(path.read_text())
+            changes[path] = rec | {'xmlPath': native, 'xmlInput': 'native'}
+            log = path.with_name('nccl.log')
+            changes[log] = ''.join(line.replace(rec['xmlPath'], native) for line in log.read_text().splitlines(True)
+                                   if 'NCCL_TOPO_FILE set by environment' not in line)
+    with edited(changes):
+        # Comparing two reference inputs must never silently become XML A/B.
+        withheld_pair(compare, env, 'unmatched_arms')
+        delivery = compare + ['--delivery']
+        report = json.loads(call(delivery, env).stdout)
+        if (report['experiment'] != 'xml-delivery' or report['rankPortsChanged'] or len(report['rows']) != 4
+                or any(row['timeChangePct'] != 0 for row in report['rows'])):
+            raise RuntimeError('expected a separate explicit to native contrast with unchanged paths')
+        withheld_pair(TRIAL + ['pair', '--delivery', '--control', *fallback, '--candidate', *manual],
+                      env, 'unmatched_arms')
+        withheld_pair(TRIAL + ['pair', '--delivery', '--control', *different_loader, '--candidate', *fallback],
+                      env, 'unmatched_inputs')
+        path = fallback[1] / 'rank-3/record.json'
+        legacy = json.loads(path.read_text())
+        del legacy['xmlInput']
+        with edited({path: legacy}):
+            withheld_pair(delivery, env, 'xml_input_mismatch')
+        log = fallback[0] / 'rank-0/nccl.log'
+        with edited({log: log.read_text() + 'worker-000:1000:123 [0] NCCL INFO NCCL_TOPO_FILE set by environment to '
+                     + native + '\n'}):
+            withheld_pair(delivery, env, 'xml_input_mismatch')
+        with edited({log: log.read_text() + 'worker-000:1000:123 [0] NCCL INFO Search 0 : 8 channels loaded from XML graph\n'}):
+            withheld_pair(delivery, env, 'uncontrolled_graph')
+    withheld_pair(compare + ['--delivery'], env, 'unmatched_arms')  # two explicit inputs
+    print('PASS: explicit vs native XML requires matching worker observations and NCCL logs on every rank')
+
+
 def check_xml_pair(root, bundle, env):
+    check_delivery(root / 'delivery', bundle, env)
     left = rehearse(root, bundle, env, 'xml-control')
     right = rehearse(root, bundle, env, 'xml-candidate')
     unmapped = json.loads(call(TRIAL + ['inspect', *right], env).stdout)
     if unmapped['railTraffic'] is not None or not unmapped['channels']['ib']:
         raise RuntimeError('active IB ports without an operator mapping do not establish a rail')
     unfiltered = TRIAL + ['pair', '--control', *left, '--candidate', *right]
+    withheld_pair(unfiltered + ['--delivery'], env, 'unmatched_arms')  # historical XML A/B
     comparison = json.loads(call(unfiltered, env).stdout)
     if (comparison['experiment'] != 'xml' or comparison['candidate']['crossRail'] is not None
             or comparison['railTraffic'] is not None

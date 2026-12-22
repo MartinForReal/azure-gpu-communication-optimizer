@@ -132,7 +132,9 @@ SSH may not preserve the worker Pod environment. Conflicting values fail.
 Never forward one worker's identity or HCA selection to all ranks via `-x`.
 
 Provide a separate writable private directory on **each worker** for each
-attempt. Retain it before worker cleanup. Do not combine both workers' rank
+attempt. Retain it before worker cleanup. For a replicated MPIJob, see the
+[two-worker handoff](aks-infiniband-pilot.md#prepare-two-replicated-workers).
+Do not combine both workers' rank
 folders under one path. Never publish raw output, plans, PCI reports, process
 environments or logs. The wrapper captures text, not `-J` JSON, which
 [can include the environment](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/util.cu#L280-L356).
@@ -144,7 +146,9 @@ On the trusted **launcher**, use Bash. Point `hosts` at the existing approved
 For a one-worker run it must contain only that worker. Edit the SKU and paths
 as needed. `out` must be fresh on each worker; the example uses the same name
 on **separate** filesystems. First run `check` across the whole group. Do not
-start any rank if it fails.
+start the benchmark if any check fails. This example starts with automatic
+discovery: no explicit XML or native fallback file. Use only an operator-trusted
+benchmark and library search path.
 
 ```bash
 set -euo pipefail
@@ -153,20 +157,26 @@ hosts=/etc/mpi/hostfile
 nodes=1
 per=2
 out=/private/trial/local-01
-arm=(baseline --sku Standard_ND96isr_H100_v5)
+sku=Standard_ND96isr_H100_v5
+mpi_env=()
+arm=(baseline --sku "$sku" --expect-xml absent)
 
 trial() {
   mpirun --hostfile "$hosts" -np "$((nodes * per))" --map-by "ppr:${per}:node" \
-    --bind-to none --timeout 120 python3 -B /opt/agco/scripts/nccl-trial.py \
-    "$1" "${arm[@]}" --identity-dir /run/trial/id --output "$out" \
+    --bind-to none --wdir / --timeout 120 "${mpi_env[@]}" \
+    python3 -B /opt/agco/scripts/nccl-trial.py \
+    "$1" "${arm[@]}" --check-libs --identity-dir /run/trial/id --output "$out" \
     --agent /opt/agco/bin/agent --binary /opt/nccl_tests/build/all_reduce_perf
 }
 trial check
 trial run
 ```
 
-`check` verifies the rank layout, target, inputs and guest snapshot. It does not
-run the collective or test the transport. `run` repeats the checks and starts:
+`check` verifies this rank's layout, target, inputs and guest snapshot. A
+missing capture mount can leave a read-only parent. `capture_not_writable`
+means the nearest existing parent is not a usable directory. This check
+does not write, reserve space, join peers or test the transport. `run`
+repeats the checks and starts:
 
 ```text
 all_reduce_perf -b 16M -e 1G -f 4 -g 1 -t 1 -w 5 -n 20 -c 1 -d float -o sum
@@ -186,6 +196,52 @@ With **no rail inventory**, use `baseline` twice: A without any XML and B with
 the pinned reference XML, using [one delivery method](aks-infiniband-pilot.md).
 Keep both HCA settings identical. Verify the actual paths that NCCL opened.
 An A/B difference here measures topology configuration, not injection overhead.
+
+### Check the environment that reaches each rank
+
+**The worker container and a remote MPI rank can have different environments.**
+In a [two-worker SSH rehearsal](../VALIDATION.md#two-worker-ssh-rehearsal),
+all four ranks lost the worker's XML setting. The same benchmark also failed
+to load its libraries without the worker's search path. Test through `mpirun`,
+not just an interactive container shell.
+
+- `--check-libs` asks the Linux x86-64 [glibc loader](https://man7.org/linux/man-pages/man8/ld.so.8.html)
+  to list dependencies without running the benchmark's main function. It
+  looks for MPI, the CUDA runtime and `libnccl.so.2`. On
+  `benchmark_libraries_unavailable`, check the worker image and the search
+  path seen by each rank. Prefer installed paths. Do not copy arbitrary
+  launcher paths to workers. This does not check a driver, late-loaded
+  providers, exact library versions or that the GPU works.
+- `--expect-xml` is optional and for `baseline` only. `unexpected_xml_input`
+  means the source or digest does not match. Use one method per attempt. Do
+  not import graphs or write topology or graph dumps in these runs. Retain
+  the same loader, CPU affinity and device settings across guarded attempts.
+
+Set `nodes=2`, `per=1` and use a new output directory and attempt for each
+of the [pilot arms](aks-infiniband-pilot.md#first-run-two-matching-ndv5-nodes).
+Choose **one** configuration before `trial check` and `trial run`:
+
+```bash
+# A: discovery. No NCCL_TOPO_FILE and no native file.
+mpi_env=()
+arm=(baseline --sku "$sku" --expect-xml absent)
+
+# B: explicit. Mount the pinned reference at the same path on both
+# workers, with no native file. Export only the common path.
+mpi_env=(-x NCCL_TOPO_FILE=/opt/nvidia-topology/topo.xml)
+arm=(baseline --sku "$sku" --expect-xml explicit)
+
+# C: native. Only /var/run/nvidia-topologyd/virtualTopology.xml.
+mpi_env=()
+arm=(baseline --sku "$sku" --expect-xml native)
+```
+
+For B and C, the wrapper checks the pinned reference bytes before launch.
+`inspect` joins the expected `xmlInput` with the per-rank NCCL
+[explicit setting](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/topo.cc#L2005-L2013)
+and [file-open message](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/xml.cc#L417-L431).
+Use immutable inputs. Opening a path does not prove how NCCL used it or
+who mounted it. Check the worker mount and topology dump separately.
 
 ## 2. Test one network change
 
@@ -252,6 +308,19 @@ python3 -B scripts/nccl-trial.py inspect A/worker0 A/worker1
 python3 -B scripts/nccl-trial.py inspect B/worker0 B/worker1
 python3 -B scripts/nccl-trial.py pair --control A/worker0 A/worker1 --candidate B/worker0 B/worker1
 ```
+
+To compare the **same reference bytes** using the explicit path (B) and
+the native fallback (C), use the guarded runs above and a different command:
+
+```bash
+python3 -B scripts/nccl-trial.py pair --delivery \
+  --control B/worker0 B/worker1 --candidate C/worker0 C/worker1
+```
+
+`experiment: xml-delivery` compares collective performance, **not** the time
+to inject a file. `pair` without `--delivery` still requires absent → reference
+for XML. Older unguarded captures cannot prove the delivery method; do not
+add `xmlInput` after the run. Never combine guarded and unguarded attempts.
 
 ```text
 Example diagnostic (synthetic)
