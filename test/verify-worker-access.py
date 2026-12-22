@@ -86,6 +86,10 @@ def check_projection(request, root):
     return path
 
 
+def without_identity(env):
+    return {k: v for k, v in env.items() if k not in TARGET}
+
+
 def invoke(binary, grant, env, expected, code=0, *, identity=None):
     argv = [binary, '--grant', grant]
     if identity is not None:
@@ -178,7 +182,7 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
     success = {'status': 'accessible', 'scope': 'local_devices', 'localRank': 1, 'topologyFile': 'matches_grant'}
     invoke(binary, grant, env, success)
     # An SSH-launched rank may not inherit its Pod's identity variables.
-    remote = {k: v for k, v in env.items() if k not in TARGET}
+    remote = without_identity(env)
     wrong = {'status': 'unknown', 'reason': 'wrong_target'}
     invoke(binary, grant, remote, wrong, 1)
     ids = root / 'trial-id'
@@ -242,7 +246,7 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
                                   'NCCL_TOPO_FILE': str(ROOT / 'profiles/ndv5-topo.xml')}
         launch = ['mpirun', '--host', 'localhost:2', '-np', '2', '--bind-to', 'none',
                   '--map-by', 'ppr:2:node:oversubscribe', '--timeout', '30', binary, '--grant', grant]
-        remote = {k: v for k, v in env.items() if k not in TARGET}
+        remote = without_identity(env)
         for cmd, variables in ((launch, env), (launch + ['--identity-dir', ids], remote)):
             result = subprocess.run(cmd, capture_output=True, text=True, env=variables, timeout=45, check=True)
             reports = [json.loads(line) for line in result.stdout.splitlines()]

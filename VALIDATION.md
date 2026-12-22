@@ -227,7 +227,9 @@ python3 -B test/verify-worker-access.py bin/agent bin/agco-access
    identity files, separately from the later grant. The responder is not
    included in the build or the worker image.
 
-These checks did not exercise device allocation, GPU memory registration,
+These checks used local Open MPI and simulated torchrun rank variables, not
+remote MPI launch over SSH or a live torchrun job. They did not exercise
+device allocation, GPU memory registration,
 peer connectivity, NCCL or performance. Repeat in the actual worker image
 with real grants. Verify the application's own rank bindings and [measure
 traffic separately](docs/nccl-trial.md#did-nccl-actually-change-the-path).

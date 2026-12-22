@@ -138,7 +138,7 @@ Choose how each rank receives it:
 A node name or rank is not a machine incarnation. Identity checks detect
 stale or mixed files, not forgery. Only accept inputs from a trusted source.
 
-Keep clocks synchronized. The file expires at the earliest validated inventory
+Keep clocks synchronized. The grant expires at the earliest validated inventory
 or grant deadline across the whole group, at most three minutes. Avoid slow
 image pulls in this interval. For long-running workers stage the binaries
 once and deliver fresh input just before the check. Revalidate on restart,
@@ -154,6 +154,8 @@ With the environment method:
 ```sh
 /opt/agco-access/agco-access --grant /run/assignment/access.json
 ```
+
+### Open MPI: one launch across the workers
 
 With an existing Open MPI launcher, use that executable and its arguments in
 place of the benchmark for a separate check step. Keep the same hostfile,
@@ -175,13 +177,31 @@ check remote launcher and library paths. The launcher needs no copy of the
 tools if it hosts no ranks. The [Open MPI output tag](https://www.open-mpi.org/doc/v4.1/man1/mpirun.1.php)
 prefixes the JSON with the global rank. Match each tag to the launcher's
 worker mapping: local rank 0 occurs in **both** Pods. Never use launcher-wide
-exports for the instance, Pod UID or worker-specific GPU masks. The checker
-accepts [Open MPI](https://docs.open-mpi.org/en/main/tuning-apps/environment-var.html)
+exports for the instance, Pod UID or worker-specific GPU masks. If using
+[SSH launch](https://www.open-mpi.org/faq/?category=rsh), verify each required
+hop and the noninteractive environment before the short grant window.
+
+### torchrun: a separate local check on each worker
+
+If the image already includes PyTorch, run this **once inside each two-GPU
+worker**, instead of the MPI check. The [no-python option](https://github.com/pytorch/pytorch/blob/v2.16.0/torch/distributed/run.py#L1056-L1078)
+executes the checker directly. The launcher still needs Python. This example
+uses the file method and checks local devices, not peer communication.
+
+```sh
+torchrun --standalone --nnodes=1 --nproc-per-node=2 --max-restarts=0 --no-python \
+  /opt/agco-access/agco-access --grant /run/assignment/access.json \
+  --identity-dir /run/trial/id || exit 1
+```
+
+### Keep rank placement the same for the test and the job
+
+The checker accepts [Open MPI](https://docs.open-mpi.org/en/main/tuning-apps/environment-var.html)
 `OMPI_COMM_WORLD_LOCAL_RANK` and `OMPI_COMM_WORLD_LOCAL_SIZE`, or
 [torchrun](https://docs.pytorch.org/docs/stable/elastic/run.html) `LOCAL_RANK`
-and `LOCAL_WORLD_SIZE`. If both are present they must agree. With torchrun,
-use `--no-python` to invoke the binary. This requires a shared ordered GPU
-view within each Pod, one full GPU per local rank, ordinary local ordinals and
+and `LOCAL_WORLD_SIZE`. If both are present they must agree. Use a shared
+ordered GPU view within each Pod, one full GPU per local rank, ordinary local
+ordinals (leave [virtual local rank](https://github.com/pytorch/pytorch/blob/v2.16.0/torch/distributed/run.py#L785-L793) off where available) and
 no `NCCL_TESTS_DEVICE` override. Do not use a per-rank one-GPU mask for a
 multi-GPU Pod. Keep the same mapping for the actual application and verify it
 again in its logs. The [pinned benchmark](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/control_mpi.h#L22-L38)
