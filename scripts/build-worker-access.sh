@@ -14,7 +14,7 @@ cd "$(dirname "$0")/.."
 CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off go build -mod=readonly -trimpath -buildvcs=false \
     -ldflags='-s -w' -o "$work/agco-access" ./cmd/agco-access
 gcc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$CUDA_HOME/include" worker/probe.c \
-    -L"$CUDA_HOME/lib64/stubs" -lcuda -libverbs -o "$work/agco-access-probe"
+    -L"$CUDA_HOME/lib64/stubs" -lcuda -libverbs -ldl -o "$work/agco-access-probe"
 readelf -l "$work/agco-access" > "$work/controller"
 if grep -Eq 'INTERP|DYNAMIC' "$work/controller"; then fail 'The controller must be static.'; fi
 readelf -d "$work/agco-access-probe" > "$work/native"

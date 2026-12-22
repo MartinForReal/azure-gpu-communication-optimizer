@@ -8,26 +8,39 @@ trap 'rm -rf -- "$work"' EXIT
 build() {
     gcc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$CUDA_HOME/include" worker/probe.c "$@"
 }
-build -L"$CUDA_HOME/lib64/stubs" -lcuda -libverbs -o "$work/agco-access-probe"
-build test/access-probe/devices.c -Wl,--wrap=realpath -o "$work/fixture"
-# Fail before execution if a fortified libc symbol bypasses the sysfs stand-in.
-nm -u "$work/fixture" >"$work/imports"
-if grep -Eq 'realpath| (cu[A-Z]|ibv_)' "$work/imports"; then
-    echo 'Fixture has unresolved device or sysfs calls' >&2
+build -L"$CUDA_HOME/lib64/stubs" -lcuda -libverbs -ldl -o "$work/agco-access-probe"
+nm -D -u "$work/agco-access-probe" >"$work/linked"
+if grep -Eq 'cuMemGetHandleForAddressRange|ibv_reg_dmabuf_mr|ibv_reg_mr_iova|ibv_create_qp|ibv_post_' "$work/linked"; then
+    echo 'unexpected mandatory registration or peer transport dependency' >&2
     exit 1
 fi
+# Exercise the real loader, including the optional versioned verbs symbol.
+# Only this test executable exports synthetic providers. No driver stubs at runtime.
+provider() {
+    printf '%s\n' "$1" >"$work/versions"
+    build test/access-probe/devices.c -Wl,--wrap=realpath -Wl,--export-dynamic,--version-script="$work/versions" \
+        -ldl -o "$work/fixture"
+    nm -u "$work/fixture" >"$work/imports"
+    if grep -Eq 'realpath| (cu[A-Z]|ibv_)' "$work/imports"; then
+        echo 'Fixture has unresolved device or sysfs calls' >&2
+        exit 1
+    fi
+}
 
 grant='2 1 0001:ab:00.0 GPU-00112233-4455-6677-8899-aabbccddeeff 0002:bc:00.1 mlx5_7 1 0123456789abcdef'
 printf 'agco-access-v1 ok\n' >"$work/ok"
+printf 'agco-mr-v1 cuda-pointer ok\n' >"$work/cuda-pointer"
+printf 'agco-mr-v1 dmabuf ok\n' >"$work/dmabuf"
 checks=0
 check() {
     scenario=$1 expected=$2 input=${3-"$grant\n"}
     shift 2
     if [ "$#" -gt 0 ]; then shift; fi
-    status=0
-    printf '%b' "$input" | SCENARIO=$scenario "$work/fixture" "$@" >"$work/out" 2>"$work/err" || status=$?
+    status=0 method=ok
+    if [ "${1-}" = --registration ] && [ "$#" -eq 2 ]; then method=$2; fi
+    printf '%b' "$input" | SCENARIO=$scenario EXPECT_METHOD=$method "$work/fixture" "$@" >"$work/out" 2>"$work/err" || status=$?
     if [ "$status" -ne "$expected" ] || [ -s "$work/err" ] ||
-       { [ "$expected" = 0 ] && ! cmp -s "$work/ok" "$work/out"; } ||
+       { [ "$expected" = 0 ] && ! cmp -s "$work/$method" "$work/out"; } ||
        { [ "$expected" != 0 ] && [ -s "$work/out" ]; }; then
         echo "$scenario: expected $expected, got $status or unexpected output" >&2
         exit 1
@@ -35,6 +48,15 @@ check() {
     checks=$((checks + 1))
 }
 
+provider 'IBVERBS_1.11 { global: ibv_reg_dmabuf_mr; };'
+check no-verbs-version 28 "$grant\n" --registration dmabuf
+check pointer 0 "$grant\n" --registration cuda-pointer
+provider 'IBVERBS_1.12 { global: ibv_reg_dmabuf_mr; local: cuMemGetHandleForAddressRange; };'
+check no-export-symbol 28 "$grant\n" --registration dmabuf
+check matching 0
+echo "PASS: $checks optional symbol controls with the native loader"
+checks=0
+provider 'IBVERBS_1.12 { global: ibv_reg_dmabuf_mr; };'
 check missing-newline 10 "$grant"
 check extra-argument 10 "$grant\n" extra
 check empty 10 ''
@@ -90,6 +112,33 @@ for fault in no-gids zero-gid zero-half prefix; do check "$fault" 23; done
 check guid 20
 check other-guid 20 "${grant% *} 0123456789abcdee\n"
 echo "PASS: $checks synthetic access probe cases (no hardware)"
+checks=0
+check pointer 0 "$grant\n" --registration cuda-pointer
+check export 0 "$grant\n" --registration dmabuf
+RDMAV_ALLOW_DISASSOC_DESTROY=1 check masked-cleanup 30 "$grant\n" --registration dmabuf
+MLX4_DEVICE_FATAL_CLEANUP=1 check legacy-cleanup 30 "$grant\n" --registration cuda-pointer
+RDMAV_ALLOW_DISASSOC_DESTROY=1 check matching 0
+check invalid 10 "$grant\n" --registration auto
+check missing-method 10 "$grant\n" --registration
+for method in dmabuf cuda-pointer; do
+    check uuid-mismatch 13 "$grant\n" --registration "$method"
+    check wrong-nic 24 "$grant\n" --registration "$method"
+    check down 19 "$grant\n" --registration "$method"
+    check guid 20 "$grant\n" --registration "$method"
+    for fault in alloc copy corrupt overflow; do check "$fault" 14 "$grant\n" --registration "$method"; done
+    check pd 25 "$grant\n" --registration "$method"
+    check pd-denied 17 "$grant\n" --registration "$method"
+    check mr-denied 17 "$grant\n" --registration "$method"
+    for fault in mr mr-unknown; do check "$fault" 26 "$grant\n" --registration "$method"; done
+    for fault in deregister dealloc-pd free release close; do check "$fault" 22 "$grant\n" --registration "$method"; done
+done
+check sync-memops 27 "$grant\n" --registration cuda-pointer
+for fault in old-driver driver-query no-dmabuf attr-query; do
+    check "$fault" 28 "$grant\n" --registration dmabuf
+done
+for fault in export-failed export-empty; do check "$fault" 29 "$grant\n" --registration dmabuf; done
+check fd-close 22 "$grant\n" --registration dmabuf
+echo "PASS: $checks synthetic GPU registration cases (no hardware)"
 
 # Supply AGENT CHECKER [--mpi] to include the operator and worker commands.
 if [ "$#" -gt 0 ]; then

@@ -5,6 +5,10 @@ copies the tools.** This optional source kit is for the [split-Pod
 trial](pod-groups.md). The released AGCO node agent [mounts the topology
 XML](../injector.go) with `noexec`. It does not mount or run a checker.
 
+**Both devices open but the network path is slow?** The ordinary check tests
+them independently. Use the same staged binaries for the optional
+[GPU memory registration check](memory-registration.md) before measuring traffic.
+
 For a [fixed-port pairing experiment](pairing-trial.md), use only the staging
 step below. The benchmark wrapper calls the same native probe for both GPUs;
 it uses a different plan, not this split-Pod `--grant` command.
@@ -33,9 +37,10 @@ permissions. Test with the worker's normal UID, groups and CUDA environment.
 
 ## 1. Build and stage the tools
 
-From this checkout on Linux x86-64 with Go 1.25+, GCC, binutils, libibverbs
-development files and CUDA development headers with driver stubs (tested with
-12.8 and 12.9), set `CUDA_HOME` to the toolkit root. Use a fresh directory:
+From this checkout on Linux x86-64 with Go 1.25+, GCC, binutils, glibc and
+development headers for libibverbs and CUDA with DMA-BUF declarations and
+CUDA driver stubs (tested with rdma-core 50 and CUDA 12.8 and 12.9), set
+`CUDA_HOME` to the toolkit root. Use a fresh directory:
 
 ```sh
 sh scripts/build-worker-access.sh bin/access-payload
@@ -92,7 +97,7 @@ are never overwritten. Stop on a nonzero exit; never distribute an old file.
 The normal report on stdout contains no device identities. Without the option
 the command still writes only that report.
 
-The file contains **only** this worker's identity, ordered GPU and NIC pairs,
+The default file contains only this worker's identity, ordered GPU and NIC pairs,
 reference digest and validity times. It contains no peer, leaf or fabric map.
 Deliver its exact bytes to that worker, for example as `/run/assignment/access.json`
 through an existing private job input channel. The job owner supplies the
@@ -234,9 +239,9 @@ computes its own local index from host identities.
 
 Check every expected rank in every role before proceeding. Keep the original
 job launcher responsible for starting the benchmark. A file, a successful init, or
-`agco-access --version` alone is **not** evidence of worker access. The helper
-does not register GPU memory with the NIC, transfer bytes, pick a rail or
-launch an application. Use the [NCCL trial](nccl-trial.md) to verify transport,
+`agco-access --version` alone is **not** evidence of worker access. This default
+check does not register GPU memory with the NIC. Neither check sends network
+traffic, picks a rail or launches an application. Use the [NCCL trial](nccl-trial.md) to verify transport,
 traffic and correctness. Record check overhead separately and include it in
 end-to-end timing. To opt out, remove this launcher step, the dedicated init,
 mounts and input references from future trials. The AGCO agent is unchanged.

@@ -2,10 +2,12 @@
 #include <cuda.h>
 #include <infiniband/verbs.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static bool scenario(const char *name)
 {
@@ -41,10 +43,34 @@ static const CUdevice gpu = 43;
 static unsigned char memory;
 static CUcontext primary = (CUcontext)&memory;
 static bool retained, pushed, allocated, listed, opened;
+static bool verified_port, sync_memops, have_pd, have_mr, released_mr;
+static int exported = -1;
+static struct ibv_pd pd;
+static struct ibv_mr mr;
+
+static bool registration(const char *method)
+{
+    const char *expected = getenv("EXPECT_METHOD");
+    return expected && !strcmp(expected, method);
+}
+
+static bool testing_mr(void)
+{
+    return registration("cuda-pointer") || registration("dmabuf");
+}
+
+// A deliberately unaligned allocation above 4 GiB. No actual GPU address.
+static CUdeviceptr allocation(void)
+{
+    if (scenario("overflow"))
+        return UINTPTR_MAX - 127;
+    return testing_mr() ? 0x100000123ULL : 123;
+}
 
 static void check_resources(void)
 {
-    if (retained || pushed || allocated || listed || opened)
+    if (retained || pushed || allocated || listed || opened || have_pd || have_mr ||
+        (testing_mr() && (scenario("matching") || scenario("pointer") || scenario("export")) && !released_mr))
         _Exit(99);
 }
 
@@ -130,16 +156,18 @@ CUresult cuCtxGetDevice(CUdevice *dev)
 
 CUresult cuMemAlloc(CUdeviceptr *ptr, size_t size)
 {
-    if (!pushed || size != sizeof(memory) || scenario("alloc"))
+    if (testing_mr() && (!verified_port || !opened))
+        _Exit(99);
+    if (!pushed || size != (testing_mr() ? 131072 : sizeof(memory)) || scenario("alloc"))
         return CUDA_ERROR_OUT_OF_MEMORY;
     allocated = true;
-    *ptr = 123;
+    *ptr = allocation();
     return CUDA_SUCCESS;
 }
 
 CUresult cuMemsetD8(CUdeviceptr ptr, unsigned char value, size_t size)
 {
-    if (!allocated || ptr != 123 || size != sizeof(memory) || scenario("fill"))
+    if (!allocated || ptr != allocation() || size != (testing_mr() ? 131072 : sizeof(memory)) || scenario("fill"))
         return CUDA_ERROR_INVALID_VALUE;
     memory = value;
     return CUDA_SUCCESS;
@@ -152,7 +180,7 @@ CUresult cuCtxSynchronize(void)
 
 CUresult cuMemcpyDtoH(void *dst, CUdeviceptr src, size_t size)
 {
-    if (!allocated || src != 123 || size != sizeof(memory) || scenario("copy"))
+    if (!allocated || src != allocation() || size != sizeof(memory) || scenario("copy"))
         return CUDA_ERROR_INVALID_VALUE;
     *(unsigned char *)dst = memory ^ scenario("corrupt");
     return CUDA_SUCCESS;
@@ -160,7 +188,8 @@ CUresult cuMemcpyDtoH(void *dst, CUdeviceptr src, size_t size)
 
 CUresult cuMemFree(CUdeviceptr ptr)
 {
-    if (!allocated || !pushed || ptr != 123)
+    if (!allocated || !pushed || ptr != allocation() || have_mr ||
+        (exported >= 0 && fcntl(exported, F_GETFD) >= 0))
         _Exit(99);
     allocated = false;
     return scenario("free") ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
@@ -186,6 +215,120 @@ CUresult cuDevicePrimaryCtxRelease(CUdevice dev)
 static struct ibv_device decoy, hca;
 static struct ibv_device *devices[] = {&decoy, &hca, NULL};
 static struct ibv_context context;
+
+CUresult cuPointerSetAttribute(const void *value, CUpointer_attribute attr, CUdeviceptr ptr)
+{
+    if (!registration("cuda-pointer") || !allocated || !pushed || ptr != allocation() ||
+        attr != CU_POINTER_ATTRIBUTE_SYNC_MEMOPS || *(const unsigned int *)value != 1)
+        _Exit(99);
+    if (scenario("sync-memops"))
+        return CUDA_ERROR_NOT_SUPPORTED;
+    sync_memops = true;
+    return CUDA_SUCCESS;
+}
+
+struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
+{
+    if (!opened || ctx != &context || !verified_port || !pushed || !allocated || have_pd)
+        _Exit(99);
+    if (scenario("pd") || scenario("pd-denied")) {
+        errno = scenario("pd-denied") ? EACCES : ENOMEM;
+        return NULL;
+    }
+    have_pd = true;
+    errno = EACCES; // A successful call need not clear a prior error.
+    return &pd;
+}
+
+static struct ibv_mr *register_region(struct ibv_pd *domain, uintptr_t address, size_t bytes, int access)
+{
+    if (!have_pd || domain != &pd || !pushed || !allocated || address != 0x100010000ULL || bytes != 65536 || have_mr ||
+        access != (IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC))
+        _Exit(99);
+    if (scenario("mr") || scenario("mr-denied")) {
+        errno = scenario("mr-denied") ? EPERM : EOPNOTSUPP;
+        return NULL;
+    }
+    if (scenario("mr-unknown"))
+        return NULL;
+    have_mr = true;
+    puts("private provider details must be suppressed");
+    return &mr;
+}
+
+struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *domain, void *ptr, size_t bytes, int access)
+{
+    if (!registration("cuda-pointer") || !sync_memops || exported != -1)
+        _Exit(99);
+    return register_region(domain, (uintptr_t)ptr, bytes, access);
+}
+
+CUresult cuDriverGetVersion(int *version)
+{
+    if (!registration("dmabuf"))
+        _Exit(99);
+    *version = scenario("old-driver") ? 11060 : 12080;
+    return scenario("driver-query") ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetAttribute(int *value, CUdevice_attribute attr, CUdevice dev)
+{
+    if (!registration("dmabuf") || dev != gpu || attr != CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED)
+        _Exit(99);
+    *value = scenario("no-dmabuf") ? 0 : 1;
+    return scenario("attr-query") ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+}
+
+CUresult cuMemGetHandleForAddressRange(void *out, CUdeviceptr ptr, size_t bytes,
+                                       CUmemRangeHandleType type, unsigned long long flags)
+{
+    if (!registration("dmabuf") || !allocated || !pushed || !have_pd || exported >= 0 ||
+        ptr != 0x100010000ULL || bytes != 65536 || type != CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD || flags)
+        _Exit(99);
+    if (scenario("export-failed"))
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (scenario("export-empty"))
+        return CUDA_SUCCESS;
+    exported = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (exported < 0)
+        _Exit(99);
+    *(int *)out = exported;
+    return CUDA_SUCCESS;
+}
+
+struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *domain, uint64_t offset, size_t bytes,
+                                 uint64_t address, int fd, int access)
+{
+    if (!registration("dmabuf") || offset || fd != exported || fd < 0 || fcntl(fd, F_GETFD) < 0)
+        _Exit(99);
+    if (scenario("fd-close"))
+        close(fd); // Force the owner's close to fail. A live MR still needs release.
+    return register_region(domain, address, bytes, access);
+}
+
+int ibv_dereg_mr(struct ibv_mr *region)
+{
+    if (!have_mr || region != &mr || !have_pd || !pushed || !allocated)
+        _Exit(99);
+    if (registration("dmabuf") && !scenario("fd-close") && fcntl(exported, F_GETFD) < 0)
+        _Exit(99); // Retain the backing handle until the region is released.
+    if (scenario("deregister"))
+        return EBUSY; // Keep MR live: no more explicit teardown is safe.
+    have_mr = false;
+    released_mr = true;
+    return 0;
+}
+
+int ibv_dealloc_pd(struct ibv_pd *domain)
+{
+    if (!have_pd || domain != &pd || have_mr || !opened || (exported >= 0 && fcntl(exported, F_GETFD) >= 0))
+        _Exit(99);
+    if (scenario("dealloc-pd"))
+        return EBUSY;
+    have_pd = false;
+    errno = EACCES;
+    return 0;
+}
 
 struct ibv_device **ibv_get_device_list(int *count)
 {
@@ -258,7 +401,7 @@ struct ibv_context *ibv_open_device(struct ibv_device *dev)
 
 int ibv_close_device(struct ibv_context *ctx)
 {
-    if (ctx != &context || !opened)
+    if (ctx != &context || !opened || have_pd)
         _Exit(99);
     opened = false;
     return scenario("close") ? EIO : 0;
@@ -305,5 +448,6 @@ int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union ibv_gi
         memset(gid, 0, sizeof(*gid));
     if (scenario("zero-half"))
         memset(gid->raw + 8, 0, 8);
+    verified_port = !scenario("guid") && !scenario("prefix") && !scenario("zero-gid") && !scenario("zero-half");
     return 0;
 }

@@ -52,6 +52,10 @@ When changing what runs inside the worker, exercise the [three delivery checks](
 Keep the version-only smoke test distinct from a real rank invocation. Start
 the worker before supplying its assignment; otherwise access checks can
 depend on the same file they are needed to produce.
+For [registration](memory-registration.md), require agreement between the
+operator, launcher and helper reply. Run the optional symbol controls and
+the cleanup failures. Confirm that the ordinary probe still starts without
+the newer DMA-BUF interfaces. A registration result is not a transfer test.
 For device constraints, run the [gate-off and gate-on scheduler cases](../VALIDATION.md#scheduler-validation);
 test each request alone so the other selector cannot mask a missing guard.
 

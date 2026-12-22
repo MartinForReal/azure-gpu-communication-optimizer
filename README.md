@@ -25,6 +25,7 @@ Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
   These examples work without AGCO.
 - Several Pods share a node? [Check access and compare rail assignments by peer](docs/pod-groups.md).
 - Cannot rebuild the training image? [Stage the optional rank check](docs/worker-access.md).
+- Both devices open, but GPU memory registration fails? [Test the assigned pair](docs/memory-registration.md).
 - Right devices, wrong path? [Check the port](docs/diagnostics.md) and
   [verify the XML mount](docs/user-guide.md).
 - Is the local GPU choice responsible? [Hold both NICs fixed and change one GPU](docs/pairing-trial.md).

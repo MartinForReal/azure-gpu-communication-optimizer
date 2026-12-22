@@ -85,7 +85,7 @@ def check_groups(request, leaves, now):
                 railsPerHost=sum(widths), railsPerPod=widths)
 
 
-def write_access_file(request, deadline, now, path):
+def write_access_file(request, deadline, now, path, registration):
     # Called only after all roles and peers have passed. No rail names,
     # other Pods, fabric inventory or executable instructions in this file.
     identity = worker_target()
@@ -104,6 +104,10 @@ def write_access_file(request, deadline, now, path):
                                   adapter=port['adapter'], port=port['number'], guid=port['guid']))
             packet = dict(version=1, issuedMs=int(now.timestamp() * 1000), expiresMs=int(deadline.timestamp() * 1000),
                           profileSHA256=report['profileSHA256'], pairs=pairs, **identity)
+            # The default remains a byte-compatible v1 grant. A v2 grant
+            # authorizes one test method, never a fallback or a peer transfer.
+            if registration:
+                packet.update(version=2, registration=registration)
             # Publish a complete 0600 file, never truncate a prior attempt.
             with NamedTemporaryFile(dir=path.parent) as staged:
                 staged.write(json.dumps(packet, sort_keys=True, separators=(',', ':')).encode('ascii'))
@@ -115,7 +119,7 @@ def write_access_file(request, deadline, now, path):
     return False
 
 
-def check(request, now, output):
+def check(request, now, output, registration):
     leaves = compare_at(request, now, allow_rail_only=True)
     if leaves['status'] not in ('match', 'different', 'rail_only'):
         return leaves  # A down link and missing evidence can both be true.
@@ -123,20 +127,24 @@ def check(request, now, output):
     result = check_groups(request, leaves, now) | {'leafStatus': leaf_status}
     if output is not None and result['status'] == 'aligned':
         # check_grants shortened the deadline for every member of every role.
-        if not write_access_file(request, timestamp(leaves['expiresAt']), now, output):
+        if not write_access_file(request, timestamp(leaves['expiresAt']), now, output, registration):
             return unknown('worker_not_current')
     return result
 
 
 if __name__ == '__main__':
     try:
-        output = None
-        if len(sys.argv) == 3 and sys.argv[1] == '--access-file' and not sys.argv[2].startswith('-'):
+        output = registration = None
+        if len(sys.argv) in (3, 5) and sys.argv[1] == '--access-file' and not sys.argv[2].startswith('-'):
             output = Path(sys.argv[2])
+            if len(sys.argv) == 5:
+                if sys.argv[3] != '--registration' or sys.argv[4] not in ('cuda-pointer', 'dmabuf'):
+                    raise ValueError('invalid registration option')
+                registration = sys.argv[4]
         elif len(sys.argv) != 1:
             raise ValueError('invalid invocation')
         request = read_input(sys.stdin.buffer)
-        result = check(request, datetime.now(timezone.utc), output)
+        result = check(request, datetime.now(timezone.utc), output, registration)
     except OSError:
         result = unknown('access_file_unavailable')
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, RecursionError):

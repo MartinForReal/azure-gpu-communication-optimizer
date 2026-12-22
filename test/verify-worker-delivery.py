@@ -86,9 +86,10 @@ def check(kubectl, pod):
     print("init UID 65532 -> read-only helpers; worker UID 10001 -> agco-access v1; control unmodified")
 
 
-def start_rank(kubectl, pod, simulated):
+def start_rank(kubectl, pod, simulated, *, registration=False):
     rank = deepcopy(pod)
-    name = rank['metadata']['name'] + ('-simulated' if simulated else '-native')
+    suffix = 'registration' if registration else 'simulated' if simulated else 'native'
+    name = rank['metadata']['name'] + '-' + suffix
     rank['metadata']['name'] = name
     spec = rank['spec']
     spec['activeDeadlineSeconds'] = 240
@@ -109,6 +110,8 @@ def start_rank(kubectl, pod, simulated):
         # The Pod UID is projected by kubelet, never copied from the grant.
         worker['env'] = [e for e in worker['env'] if not e['name'].startswith('AGCO_TRIAL_')]
         worker['command'].extend(['--identity-dir', '/run/trial/id'])
+        if registration:
+            worker['command'].extend(['--registration', 'dmabuf'])
         identity = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name + '-id'}, 'immutable': True,
                     'stringData': {'instance': 'cpu-test', 'workload': 'test-attempt'}}
         kubectl('create', '-f', '-', stdin=json.dumps(identity))
@@ -121,7 +124,12 @@ def start_rank(kubectl, pod, simulated):
         responder = '''#!/bin/sh
 IFS= read -r request || exit 10
 [ "$request" = '1 0 000c:00:00.0 GPU-00000001-0000-4000-8000-000000000008 0108:00:00.0 mlx5_ib7 1 000000000000006c' ] || exit 10
-echo 'agco-access-v1 ok'
+if [ "$#" -eq 0 ]; then
+    echo 'agco-access-v1 ok'
+else
+    [ "$#" -eq 2 ] && [ "$1" = --registration ] && [ "$2" = dmabuf ] || exit 10
+    echo 'agco-mr-v1 dmabuf ok'
+fi
 '''
         stub = {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': name}, 'immutable': True,
                 'data': {'probe': responder}}
@@ -142,7 +150,7 @@ echo 'agco-access-v1 ok'
     return name, created['metadata']['uid']
 
 
-def deliver(kubectl, name, uid):
+def deliver(kubectl, name, uid, *, registration=False):
     profile = json.loads((EXAMPLE.parents[1] / 'chart/profiles.json').read_text())['ndv5']
     issued = int(time.time() * 1000)
     # Only this disposable test uses a synthetic assignment. The Pod UID
@@ -151,6 +159,8 @@ def deliver(kubectl, name, uid):
                  issuedMs=issued, expiresMs=issued + 170000, profileSHA256=profile['sha256'],
                  pairs=[dict(gpuPCI='000c:00:00.0', gpuUUID='GPU-00000001-0000-4000-8000-000000000008',
                              nicPCI='0108:00:00.0', adapter='mlx5_ib7', port=1, guid='000000000000006c')])
+    if registration:
+        grant.update(version=2, registration='dmabuf')
     source = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name}, 'immutable': True,
               'stringData': {'access.json': json.dumps(grant, sort_keys=True, separators=(',', ':'))}}
     kubectl('create', '-f', '-', stdin=json.dumps(source))
@@ -158,13 +168,17 @@ def deliver(kubectl, name, uid):
 
 def check_invocation(kubectl, pod):
     native, simulated = [start_rank(kubectl, pod, mock) for mock in (False, True)]
-    print('PASS: both workers running before their assignments exist')
+    scoped = start_rank(kubectl, pod, True, registration=True)
+    print('PASS: all three workers running before their assignments exist')
     for name, uid in (native, simulated):
         deliver(kubectl, name, uid)
+    deliver(kubectl, *scoped, registration=True)
     for name, phase, code, report in [
         (native[0], 'Failed', 1, {'status': 'unknown', 'reason': 'probe_unavailable'}),
         (simulated[0], 'Succeeded', 0, {'status': 'accessible', 'scope': 'local_devices',
                                        'localRank': 0, 'topologyFile': 'absent'}),
+        (scoped[0], 'Succeeded', 0, {'status': 'registered', 'scope': 'local_memory_region', 'method': 'dmabuf',
+                                    'localRank': 0, 'topologyFile': 'absent'}),
     ]:
         result = json.loads(kubectl('wait', 'pod/' + name, '--for=jsonpath={.status.phase}=' + phase,
                                     '--timeout=180s', '-o', 'json'))['status']
@@ -174,7 +188,7 @@ def check_invocation(kubectl, pod):
             raise RuntimeError('unexpected staging or invocation exit code')
         if json.loads(kubectl('logs', name, '-c', 'worker')) != report:
             raise RuntimeError('unexpected worker report')
-    print('PASS: native probe with missing libraries withheld access; only the simulated responder passed')
+    print('PASS: missing native libraries withheld access; simulated access and registration differ')
     print('PASS: checker used the projected Pod UID without inherited worker identity variables')
 
 

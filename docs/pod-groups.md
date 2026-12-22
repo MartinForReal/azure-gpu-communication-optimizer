@@ -73,7 +73,9 @@ map GPU / port / rail -> place Pod -> prepare devices -> create container
    confirm the launcher rank, CUDA-visible GPU UUID and PCI address, ability to
    open the granted IB adapter with `ibv_devinfo -d <adapter>`, active IB port and
    readable XML. Check per-rank settings, not just the Pod spec; a launcher
-   can change them. Check the [driver and GPU memory registration requirements](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html#gpu-to-nic-communication).
+   can change them. Check the [driver requirements](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html#gpu-to-nic-communication).
+   When both devices open, [test local GPU memory registration](memory-registration.md)
+   separately from transport and bandwidth.
    Use the job's own rendezvous for membership. Do not share a node socket,
    a cluster credential or the complete fabric map with the ranks.
 5. **During the job and on retry:** compare [transport and port counters](diagnostics.md)

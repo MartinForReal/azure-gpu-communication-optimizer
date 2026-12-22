@@ -20,9 +20,12 @@ TARGET = {'AGCO_TRIAL_WORKLOAD': 'job-a', 'AGCO_TRIAL_INSTANCE': 'worker-1',
           'AGCO_TRIAL_POD_UID': 'first-worker-1'}
 
 
-def select(request, path, target=TARGET, *, code=0):
+def select(request, path, target=TARGET, *, code=0, registration=None):
     env = {'PATH': os.environ['PATH']} | target
-    result = subprocess.run([*OPERATOR, path], input=json.dumps(request), text=True, capture_output=True,
+    argv = [*OPERATOR, path]
+    if registration is not None:
+        argv.extend(['--registration', registration])
+    result = subprocess.run(argv, input=json.dumps(request), text=True, capture_output=True,
                             timeout=10, env=env)
     if result.returncode != code or result.stderr:
         raise RuntimeError(f'expected operator exit {code}, received {result.returncode}')
@@ -52,6 +55,21 @@ def check_projection(request, root):
         raise RuntimeError('grant must contain just this Pod and its local pairs in rank order')
     if select(request, path, code=1)['reason'] != 'access_file_unavailable' or json.loads(path.read_text()) != packet:
         raise RuntimeError('operator could overwrite an old grant')
+    # A registration request needs a separate, explicit operator opt-in.
+    for method in ('cuda-pointer', 'dmabuf'):
+        scoped = root / (method + '.json')
+        if select(request, scoped, registration=method)['status'] != 'aligned':
+            raise RuntimeError('registration input lost alignment')
+        authorized = json.loads(scoped.read_text())
+        expected = packet | dict(version=2, registration=method, issuedMs=authorized['issuedMs'])
+        if authorized != expected or scoped.stat().st_mode & 0o777 != 0o600:
+            raise RuntimeError('registration must preserve the original target, scope and deadline')
+    for options in (['--registration', 'auto'], ['--registration', 'dmabuf', '--registration', 'dmabuf']):
+        invalid = root / 'invalid-request'
+        result = subprocess.run([*OPERATOR, invalid, *options], input=json.dumps(request), text=True,
+                                env=TARGET, capture_output=True, timeout=10)
+        if result.returncode != 2 or result.stdout or result.stderr != 'invalid Pod group input\n' or invalid.exists():
+            raise RuntimeError('unexpected operator registration option allowed')
     reordered = deepcopy(request)
     reordered['workers'].reverse()
     reordered['groups'].reverse()
@@ -82,6 +100,8 @@ def check_projection(request, root):
         remote[key].reverse()
     if select(reordered, missing, code=1)['status'] != 'mismatch' or missing.exists():
         raise RuntimeError('incomplete layout yielded an access projection')
+    if select(reordered, missing, code=1, registration='dmabuf')['status'] != 'mismatch' or missing.exists():
+        raise RuntimeError('registration authorized despite a rejected peer layout')
     print('PASS: operator projects one Pod only, in GPU rank order')
     return path
 
@@ -90,10 +110,17 @@ def without_identity(env):
     return {k: v for k, v in env.items() if k not in TARGET}
 
 
-def invoke(binary, grant, env, expected, code=0, *, identity=None):
+def registration_report(method, rank):
+    return {'status': 'registered', 'scope': 'local_memory_region', 'method': method,
+            'localRank': rank, 'topologyFile': 'matches_grant'}
+
+
+def invoke(binary, grant, env, expected, code=0, *, identity=None, registration=None):
     argv = [binary, '--grant', grant]
     if identity is not None:
         argv.extend(['--identity-dir', identity])
+    if registration is not None:
+        argv.extend(['--registration', registration])
     result = subprocess.run(argv, env=env, capture_output=True, timeout=30, text=True)
     if result.returncode != code or result.stderr or json.loads(result.stdout) != expected:
         raise RuntimeError(f'wrong or non-private rank report: expected {expected}, exit {result.returncode}')
@@ -109,6 +136,8 @@ def check_packet(binary, grant, env, root):
         invoke(binary, forged, env, {'status': 'unknown', 'reason': reason}, 1)
 
     reject(packet | {'version': 2})
+    reject(packet | {'registration': 'dmabuf'})
+    reject(packet | {'version': 2, 'registration': 'auto'})
     reject(packet | {'workload': ''})
     reject(packet | {'profileSHA256': 'unknown'})
     reject(packet | {'issuedMs': packet['expiresMs']}, 'invalid_window')
@@ -161,7 +190,8 @@ def check_rank(checker, grant, root, mpi, driver_fixture):
     # Stand in for the external driver process, not the controller. No GPU,
     # verbs device, node inventory or coordinator is present in this test.
     probe.write_text(f'#!{sys.executable}\n' + '''import os, sys, time
-assert len(sys.argv) == 1
+assert sys.argv[1:] == (['--registration', os.environ['EXPECT_REGISTRATION']]
+                        if 'EXPECT_REGISTRATION' in os.environ else [])
 assert os.environ['CUDA_VISIBLE_DEVICES'] == '7,6'
 expected = [
     '2 0 000c:00:00.0 GPU-00000001-0000-4000-8000-000000000008 0108:00:00.0 mlx5_ib7 1 000000000000006c',
@@ -206,6 +236,27 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
             invoke(binary, grant, env, wrong, 1, identity=ids)
         path.write_text(TARGET[key])
     print('PASS: private worker identity files, no launcher-wide identity, mismatches withheld')
+    for method in ('cuda-pointer', 'dmabuf'):
+        scoped = root / (method + '.json')
+        response = {'FIXTURE_RESPONSE': f'agco-mr-v1 {method} ok', 'EXPECT_REGISTRATION': method}
+        registered = registration_report(method, 1)
+        invoke(binary, scoped, remote | response, registered, identity=ids, registration=method)
+        invoke(binary, scoped, env | response, registered, registration=method)
+        other = 'dmabuf' if method == 'cuda-pointer' else 'cuda-pointer'
+        unapproved = {'status': 'unknown', 'reason': 'registration_not_authorized'}
+        invoke(binary, grant, env, unapproved, 1, registration=method)
+        invoke(binary, scoped, env, unapproved, 1)
+        invoke(binary, scoped, env, unapproved, 1, registration=other)
+        invoke(binary, scoped, env | {'AGCO_TRIAL_POD_UID': 'old'}, wrong, 1, registration=method)
+        # Neither the old success record nor a different method is valid.
+        for marker in ('agco-access-v1 ok', f'agco-mr-v1 {other} ok', response['FIXTURE_RESPONSE'] + 'x'):
+            invoke(binary, scoped, env | response | {'FIXTURE_RESPONSE': marker},
+                   {'status': 'unknown', 'reason': 'probe_unavailable'}, 1, registration=method)
+    for option in (['--registration', 'auto'], ['--registration', 'dmabuf'] * 2):
+        result = subprocess.run([binary, '--grant', grant, *option], env=env, capture_output=True, timeout=10)
+        if result.returncode != 2 or result.stdout or not result.stderr.startswith(b'usage: agco-access '):
+            raise RuntimeError('unknown or repeated registration method accepted')
+    print('PASS: registration requires a matching new grant, launcher request and method-specific reply')
     torch = {k: v for k, v in env.items() if not k.startswith('OMPI_')}
     torch.update(LOCAL_RANK='0', LOCAL_WORLD_SIZE='2', FIXTURE_ORDINAL='0')
     invoke(binary, grant, torch, success | {'localRank': 0})
@@ -241,18 +292,45 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
         ]:
             invoke(binary, grant, torch | drivers | {'SCENARIO': fault}, {'status': status, 'reason': reason}, 1)
         print('PASS: operator to checker to native probe; missing evidence, mismatch and denied access differ')
+        for method in ('dmabuf', 'cuda-pointer'):
+            scoped = root / (method + '.json')
+            job = remote | drivers | {'EXPECT_METHOD': method}
+            invoke(binary, scoped, job, registration_report(method, 1), identity=ids, registration=method)
+            invoke(binary, scoped, job | {'RDMAV_ALLOW_DISASSOC_DESTROY': '1'},
+                   {'status': 'unknown', 'reason': 'unverified_cleanup_policy'}, 1, identity=ids, registration=method)
+            faults = [('pd', 'unknown', 'protection_domain_failed'), ('mr-denied', 'denied', 'verbs_permission'),
+                      ('mr', 'unknown', 'memory_registration_failed'), ('deregister', 'unknown', 'cleanup_failed')]
+            if method == 'dmabuf':
+                faults += [('no-dmabuf', 'unknown', 'dmabuf_unavailable'),
+                           ('export-failed', 'unknown', 'dmabuf_export_failed')]
+            else:
+                faults += [('sync-memops', 'unknown', 'sync_memops_failed')]
+            for fault, status, reason in faults:
+                invoke(binary, scoped, job | {'SCENARIO': fault}, {'status': status, 'reason': reason},
+                       1, identity=ids, registration=method)
+        print('PASS: registration via the selected adapter; method-specific failures and cleanup are not access passes')
     if mpi:
         env = TARGET | drivers | {'PATH': os.environ['PATH'], 'HOME': str(root), 'CUDA_VISIBLE_DEVICES': '7,6',
                                   'NCCL_TOPO_FILE': str(ROOT / 'profiles/ndv5-topo.xml')}
         launch = ['mpirun', '--host', 'localhost:2', '-np', '2', '--bind-to', 'none',
-                  '--map-by', 'ppr:2:node:oversubscribe', '--timeout', '30', binary, '--grant', grant]
+                  '--map-by', 'ppr:2:node:oversubscribe', '--timeout', '30', binary, '--grant']
         remote = without_identity(env)
-        for cmd, variables in ((launch, env), (launch + ['--identity-dir', ids], remote)):
-            result = subprocess.run(cmd, capture_output=True, text=True, env=variables, timeout=45, check=True)
+
+        def launch_pair(options, variables, expected):
+            result = subprocess.run(launch + options, capture_output=True, text=True, env=variables, timeout=45, check=True)
             reports = [json.loads(line) for line in result.stdout.splitlines()]
-            if sorted(reports, key=lambda x: x['localRank']) != [success | {'localRank': 0}, success]:
+            if sorted(reports, key=lambda x: x['localRank']) != expected:
                 raise RuntimeError('the launcher must check each local rank exactly once')
+
+        expected = [success | {'localRank': 0}, success]
+        launch_pair([grant], env, expected)
+        launch_pair([grant, '--identity-dir', ids], remote, expected)
         print('PASS: real two-process Open MPI launcher with and without inherited identity, simulated hardware')
+        if driver_fixture:
+            for method in ('dmabuf', 'cuda-pointer'):
+                launch_pair([root / (method + '.json'), '--identity-dir', ids, '--registration', method],
+                            remote | {'EXPECT_METHOD': method}, [registration_report(method, i) for i in (0, 1)])
+            print('PASS: both registration methods on both local MPI ranks with simulated CUDA and verbs')
 
 
 if __name__ == '__main__':

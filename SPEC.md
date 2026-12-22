@@ -117,6 +117,12 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   Require agreement when both are present. Compare actual CUDA and verbs identities
   and local access. No NRI callback work, worker-image changes, permission
   grants or application launches. A local pass does not prove GPUDirect RDMA.
+  An optional [registration check](docs/memory-registration.md) requires the
+  same explicit method from the operator and launcher. Keep the original v1
+  access contract. Bind a v2 grant to one method and the original target and
+  deadline. Check one fresh local GPU region on the verified adapter. Never
+  substitute host memory or another method. No peer connection or key exchange.
+  Only report `registered` after successful deregistration and cleanup.
 - [Benchmark kit](docs/nccl-trial.md) for an operator-managed NDv5 allocation:
   compare no XML vs reference XML, HCA pruning, explicit rail identity or
   cross-NIC policy, one change per pair. Cross-NIC is a separate opt-in

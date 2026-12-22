@@ -200,8 +200,10 @@ python3 -B test/verify-worker-access.py bin/agent bin/agco-access
    expected pairs from a synthetic split allocation. It checks target, expiry,
    visibility, rank order, bounded replies and error reporting with a substitute
    probe. Exercise both rank environment and `--identity-dir`. Missing files,
-   stale identities and conflicts fail before device checks. No CUDA or
-   InfiniBand (IB) libraries are required.
+   stale identities and conflicts fail before device checks. The v1 file
+   cannot opt a rank into registration. A v2 file, launcher method and
+   method-specific reply must agree. No CUDA or InfiniBand (IB) libraries
+   are required for this first check.
 2. **Native probe.** [Build the payload](docs/worker-access.md#1-build-and-stage-the-tools),
    then run `sh test/verify-access-probe.sh bin/agent bin/access-payload/agco-access --mpi`
    from this checkout. This links the real probe against the development
@@ -210,27 +212,38 @@ python3 -B test/verify-worker-access.py bin/agent bin/agco-access
    checker and native probe together. An unresolvable NIC endpoint is
    `unknown`; a different observed PCI address is a `mismatch`. `--mpi`
    adds two real local Open MPI processes with simulated devices, first with
-   inherited identity and then with only the three files. Omit it
-   if Open MPI is not installed.
+   inherited identity and then with only the three files. It also runs both
+   [registration methods](docs/memory-registration.md) on both ranks. Omit
+   `--mpi` if Open MPI is not installed.
 3. **Delivery.** Build the staging image as in step 2. With local Docker,
    kind, kubectl and the [pinned kind and Ubuntu images](test/verify-worker-delivery.py)
    already cached, run `python3 -B test/verify-worker-delivery.py agco-access-stager:trial`.
    The test creates and removes a disposable CPU-only cluster with a private
    kubeconfig. A non-root init staged both files. A different non-root user ran
    `--version` on a read-only mount. An unmodified control container had no
-   tools. Two other workers must start **before** private input is available.
+   tools. Three other workers must start **before** private input is available.
    Each test launcher waits for a synthetic assignment bound to its actual
-   Pod UID, then runs `--grant`. Check both outcomes: the native probe with
+   Pod UID, then runs `--grant`. Check three outcomes: the native probe with
    confirmed missing libraries must report `unknown` / `probe_unavailable`;
-   a test-only responder staged in the control Pod must pass with no inherited
-   identity. That Pod uses its actual UID projected alongside two synthetic
-   identity files, separately from the later grant. The responder is not
-   included in the build or the worker image.
+   two test-only responders distinguish ordinary access from a requested
+   DMA-BUF registration. They use projected Pod UIDs alongside two synthetic
+   identity files, separately from the later grants. The responders are
+   not included in the build or worker image.
+
+The native Linux rehearsal also tests optional symbol resolution with the
+real loader and simulated providers. The access check does not require the
+DMA-BUF symbol. A different verbs symbol version or missing CUDA export
+withholds DMA-BUF, without falling back. The fixture exercises a 64 KiB
+region inside an unaligned allocation above 4 GiB, verifies the requested
+access mask, and rejects denied imports, wrong endpoints, missing capabilities,
+failed cleanup and policies that could mask errors. CUDA 12.8 and 12.9
+development builds on Ubuntu 24.04 with rdma-core 50 used only `IBVERBS_1.1`
+as a mandatory verbs ABI. These builds and tests used no physical devices.
 
 These checks used local Open MPI and simulated torchrun rank variables, not
 remote MPI launch over SSH or a live torchrun job. They did not exercise
-device allocation, GPU memory registration,
-peer connectivity, NCCL or performance. Repeat in the actual worker image
+device allocation, real GPU memory registration, peer connectivity, NCCL
+or performance. Repeat in the actual worker image
 with real grants. Verify the application's own rank bindings and [measure
 traffic separately](docs/nccl-trial.md#did-nccl-actually-change-the-path).
 

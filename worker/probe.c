@@ -1,7 +1,9 @@
-// One rank, in its final device view. No arguments, paths or diagnostic output.
+// One rank, in its final device view. No caller-selected paths or provider output.
+#define _GNU_SOURCE
 #include <cuda.h>
 #include <infiniband/verbs.h>
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -15,10 +17,15 @@ enum {
     VERBS_LIST = 15, HCA_MISSING = 16, DENIED = 17, VERBS_QUERY = 18,
     PORT_INACTIVE = 19, GID_MISMATCH = 20, NIC_PCI = 21, CLEANUP = 22,
     GID_UNKNOWN = 23, NIC_MISMATCH = 24,
+    PD_FAILED = 25, MR_FAILED = 26, SYNC_MEMOPS_FAILED = 27,
+    DMABUF_UNAVAILABLE = 28, EXPORT_FAILED = 29, CLEANUP_POLICY = 30,
 };
+
+enum method { BASIC, CUDA_POINTER, DMA_BUF };
 
 struct grant {
     int count, ordinal;
+    enum method method;
     const char *gpu_pci, *nic_pci, *adapter;
     unsigned char uuid[16];
     union ibv_gid gid;
@@ -75,23 +82,94 @@ static bool parse(char *line, struct grant *g)
            strspn(field[7], hex) == 16 && identity(field[7], g->gid.raw + 8, 8);
 }
 
-static int check_memory(CUdevice dev)
+static int verbs_error(int error, int fallback)
+{
+    return error == EPERM || error == EACCES ? DENIED : fallback;
+}
+
+// One small private region inside a fresh allocation. Use the base access
+// flags of NCCL 2.32.7 NET/IB (src/transport/net_ib/reg.cc:28-46). Never
+// create a QP, exchange keys, post work, or touch application buffers.
+enum { REGION = 65536, MR_ACCESS = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+                                 IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC };
+
+struct region {
+    struct ibv_mr *mr;
+    int fd;
+};
+
+static int register_dmabuf(struct ibv_pd *pd, CUdevice dev, uintptr_t address, struct region *region)
+{
+    // Do not make the newer symbols load-time dependencies for ordinary
+    // access or pointer registration. Use the providers already in this process.
+    __typeof__(&cuMemGetHandleForAddressRange) export_fd = dlsym(RTLD_DEFAULT, "cuMemGetHandleForAddressRange");
+    __typeof__(&ibv_reg_dmabuf_mr) reg = dlvsym(RTLD_DEFAULT, "ibv_reg_dmabuf_mr", "IBVERBS_1.12");
+    int version = 0, supported = 0;
+    if (!export_fd || !reg || cuDriverGetVersion(&version) != CUDA_SUCCESS || version < 11070 ||
+        cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, dev) != CUDA_SUCCESS || supported != 1)
+        return DMABUF_UNAVAILABLE;
+
+    int fd = -1;
+    if (export_fd(&fd, address, REGION, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0) != CUDA_SUCCESS || fd < 0)
+        return EXPORT_FAILED;
+    region->fd = fd;
+    errno = 0;
+    region->mr = reg(pd, 0, REGION, address, fd, MR_ACCESS);
+    return region->mr ? 0 : verbs_error(errno, MR_FAILED);
+}
+
+static int register_buffer(struct ibv_context *ctx, CUdevice dev, CUdeviceptr base, enum method method)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || REGION % page || !base || base > UINTPTR_MAX - 2 * REGION)
+        return CUDA_ACCESS;
+    uintptr_t address = (base + REGION - 1) & ~(uintptr_t)(REGION - 1);
+    errno = 0;
+    struct ibv_pd *pd = ibv_alloc_pd(ctx);
+    if (!pd)
+        return verbs_error(errno, PD_FAILED);
+    struct region region = {.fd = -1};
+    int result;
+    if (method == DMA_BUF) {
+        result = register_dmabuf(pd, dev, address, &region);
+    } else {
+        unsigned int sync = 1;
+        result = SYNC_MEMOPS_FAILED;
+        if (cuPointerSetAttribute(&sync, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, base) == CUDA_SUCCESS) {
+            errno = 0;
+            region.mr = ibv_reg_mr(pd, (void *)address, REGION, MR_ACCESS);
+            result = region.mr ? 0 : verbs_error(errno, MR_FAILED);
+        }
+    }
+    // The one-shot child must not free a still-registered buffer or close
+    // its live dependencies. Fail without a success reply on teardown error.
+    if (region.mr && ibv_dereg_mr(region.mr))
+        _Exit(CLEANUP);
+    if (region.fd >= 0 && close(region.fd))
+        result = CLEANUP;
+    if (ibv_dealloc_pd(pd))
+        _Exit(CLEANUP);
+    return result;
+}
+
+static int check_memory(CUdevice dev, struct ibv_context *ctx, enum method method)
 {
     CUcontext primary, popped;
     CUdevice current;
     CUdeviceptr ptr;
     unsigned char byte = 0;
+    size_t bytes = ctx ? 2 * REGION : sizeof(byte);
     int result = CUDA_ACCESS;
 
     if (cuDevicePrimaryCtxRetain(&primary, dev) != CUDA_SUCCESS)
         return CUDA_ACCESS;
     if (cuCtxPushCurrent(primary) == CUDA_SUCCESS) {
         if (cuCtxGetDevice(&current) == CUDA_SUCCESS && current == dev &&
-            cuMemAlloc(&ptr, sizeof(byte)) == CUDA_SUCCESS) {
-            if (cuMemsetD8(ptr, 0xa5, sizeof(byte)) == CUDA_SUCCESS &&
+            cuMemAlloc(&ptr, bytes) == CUDA_SUCCESS) {
+            if (cuMemsetD8(ptr, 0xa5, bytes) == CUDA_SUCCESS &&
                 cuCtxSynchronize() == CUDA_SUCCESS &&
                 cuMemcpyDtoH(&byte, ptr, sizeof(byte)) == CUDA_SUCCESS && byte == 0xa5)
-                result = 0;
+                result = ctx ? register_buffer(ctx, dev, ptr, method) : 0;
             if (cuMemFree(ptr) != CUDA_SUCCESS)
                 result = CLEANUP;
         }
@@ -103,7 +181,7 @@ static int check_memory(CUdevice dev)
     return result;
 }
 
-static int check_gpu(const struct grant *g)
+static int check_gpu(const struct grant *g, CUdevice *verified)
 {
     int count;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&count) != CUDA_SUCCESS)
@@ -126,12 +204,10 @@ static int check_gpu(const struct grant *g)
         return CUDA_QUERY;
     if (strcmp(bdf, g->gpu_pci) || memcmp(uuid.bytes, g->uuid, sizeof(g->uuid)))
         return GPU_ID;
-    return check_memory(dev);
-}
-
-static int verbs_error(int error, int fallback)
-{
-    return error == EPERM || error == EACCES ? DENIED : fallback;
+    *verified = dev;
+    // Preserve the old GPU-only check. For registration, wait until the
+    // assigned adapter, endpoint and active port have all been checked.
+    return g->method == BASIC ? check_memory(dev, NULL, BASIC) : 0;
 }
 
 static int check_port(struct ibv_context *ctx, const struct grant *g)
@@ -162,7 +238,7 @@ static int check_port(struct ibv_context *ctx, const struct grant *g)
     return memcmp(gid.raw + 8, g->gid.raw + 8, 8) ? GID_MISMATCH : 0;
 }
 
-static int check_hca(struct ibv_device *dev, const struct grant *g)
+static int check_hca(struct ibv_device *dev, const struct grant *g, CUdevice gpu)
 {
     // The endpoint, not a bridge earlier in the path, must match the grant.
     char path[sizeof("/sys/class/infiniband//device") + 15];
@@ -182,10 +258,12 @@ static int check_hca(struct ibv_device *dev, const struct grant *g)
     if (!ctx)
         return verbs_error(errno, VERBS_QUERY);
     int result = check_port(ctx, g);
+    if (!result && g->method != BASIC)
+        result = check_memory(gpu, ctx, g->method);
     return ibv_close_device(ctx) ? CLEANUP : result;
 }
 
-static int check_nic(const struct grant *g)
+static int check_nic(const struct grant *g, CUdevice gpu)
 {
     errno = 0;
     struct ibv_device **list = ibv_get_device_list(NULL);
@@ -199,35 +277,46 @@ static int check_nic(const struct grant *g)
             matches++;
         }
     }
-    int result = matches == 1 ? check_hca(match, g) : HCA_MISSING;
+    int result = matches == 1 ? check_hca(match, g, gpu) : HCA_MISSING;
     ibv_free_device_list(list);
     return result;
 }
 
 int main(int argc, char **argv)
 {
-    (void)argv;
-    if (argc != 1)
+    struct grant g = {.gid.raw = {0xfe, 0x80}};
+    const char *ok = "agco-access-v1 ok\n";
+    if (argc == 3 && !strcmp(argv[1], "--registration") && !strcmp(argv[2], "cuda-pointer")) {
+        g.method = CUDA_POINTER;
+        ok = "agco-mr-v1 cuda-pointer ok\n";
+    } else if (argc == 3 && !strcmp(argv[1], "--registration") && !strcmp(argv[2], "dmabuf")) {
+        g.method = DMA_BUF;
+        ok = "agco-mr-v1 dmabuf ok\n";
+    } else if (argc != 1) {
         return INPUT;
+    }
     char line[128];
     size_t n = fread(line, 1, sizeof(line), stdin);
     if (!feof(stdin) || ferror(stdin) || !n || line[n - 1] != '\n' || memchr(line, 0, n))
         return INPUT;
     line[n - 1] = 0;
-    struct grant g = {.gid.raw = {0xfe, 0x80}};
     if (!parse(line, &g))
         return INPUT;
+    // rdma-core can suppress EIO during destruction. Do not change these
+    // settings or claim registration and release under an ambiguous policy.
+    if (g.method != BASIC && (getenv("RDMAV_ALLOW_DISASSOC_DESTROY") || getenv("MLX4_DEVICE_FATAL_CLEANUP")))
+        return CLEANUP_POLICY;
 
     // Providers may print device details even on success. Reserve a private
     // reply descriptor and leave both standard streams quiet through exit.
     int reply = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
     if (reply < 0 || !freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr))
         return CLEANUP;
-    int result = check_gpu(&g);
+    CUdevice gpu;
+    int result = check_gpu(&g, &gpu);
     if (!result)
-        result = check_nic(&g);
-    static const char ok[] = "agco-access-v1 ok\n";
-    if (!result && write(reply, ok, sizeof(ok) - 1) != sizeof(ok) - 1)
+        result = check_nic(&g, gpu);
+    if (!result && write(reply, ok, strlen(ok)) != (ssize_t)strlen(ok))
         result = CLEANUP;
     close(reply);
     return result;

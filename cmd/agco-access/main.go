@@ -33,14 +33,15 @@ type pair struct {
 }
 
 type grant struct {
-	Expires  int64  `json:"expiresMs"`
-	Instance string `json:"instance"`
-	Issued   int64  `json:"issuedMs"`
-	Pairs    []pair `json:"pairs"`
-	PodUID   string `json:"podUID"`
-	Profile  string `json:"profileSHA256"`
-	Version  int    `json:"version"`
-	Workload string `json:"workload"`
+	Expires      int64  `json:"expiresMs"`
+	Instance     string `json:"instance"`
+	Issued       int64  `json:"issuedMs"`
+	Pairs        []pair `json:"pairs"`
+	PodUID       string `json:"podUID"`
+	Profile      string `json:"profileSHA256"`
+	Registration string `json:"registration,omitempty"`
+	Version      int    `json:"version"`
+	Workload     string `json:"workload"`
 }
 
 var (
@@ -52,8 +53,12 @@ var (
 	profile = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
+func registrationMethod(s string) bool { return s == "dmabuf" || s == "cuda-pointer" }
+
 func (g grant) valid() bool {
-	if g.Version != 1 || len(g.Pairs) == 0 || len(g.Pairs) > 8 || !profile.MatchString(g.Profile) {
+	basic := g.Version == 1 && g.Registration == ""
+	registration := g.Version == 2 && registrationMethod(g.Registration)
+	if (!basic && !registration) || len(g.Pairs) == 0 || len(g.Pairs) > 8 || !profile.MatchString(g.Profile) {
 		return false
 	}
 	for _, target := range []string{g.Workload, g.Instance, g.PodUID} {
@@ -137,15 +142,22 @@ var probeErrors = map[int]failure{
 	22: {"unknown", "cleanup_failed"},
 	23: {"unknown", "port_identity_unverified"},
 	24: {"mismatch", "nic_pci"},
+	25: {"unknown", "protection_domain_failed"},
+	26: {"unknown", "memory_registration_failed"},
+	27: {"unknown", "sync_memops_failed"},
+	28: {"unknown", "dmabuf_unavailable"},
+	29: {"unknown", "dmabuf_export_failed"},
+	30: {"unknown", "unverified_cleanup_policy"},
 }
 
-const success = "agco-access-v1 ok\n"
-
 // Do not embed bytes.Buffer: its promoted ReadFrom would bypass Write's cap.
-type reply struct{ data bytes.Buffer }
+type reply struct {
+	data  bytes.Buffer
+	limit int
+}
 
 func (r *reply) Write(b []byte) (int, error) {
-	if len(b) > len(success)-r.data.Len() {
+	if len(b) > r.limit-r.data.Len() {
 		return 0, io.ErrShortWrite
 	}
 	return r.data.Write(b)
@@ -165,9 +177,15 @@ func probe(g grant, ordinal int) failure {
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(self), "agco-access-probe"))
+	want := "agco-access-v1 ok\n"
+	var args []string
+	if g.Registration != "" {
+		args = []string{"--registration", g.Registration}
+		want = "agco-mr-v1 " + g.Registration + " ok\n"
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(self), "agco-access-probe"), args...)
 	cmd.Stdin = strings.NewReader(line)
-	var output reply
+	output := reply{limit: len(want)}
 	cmd.Stdout = &output
 	cmd.WaitDelay = time.Second
 	err = cmd.Run()
@@ -183,7 +201,7 @@ func probe(g grant, ordinal int) failure {
 		}
 		return unavailable
 	}
-	if output.data.String() != success {
+	if output.data.String() != want {
 		return unavailable
 	}
 	return failure{}
@@ -240,13 +258,17 @@ func run(args []string) int {
 		fmt.Println("agco-access v1")
 		return 0
 	}
-	var identityDir string
+	var identityDir, method string
+	if n := len(args); n >= 4 && args[n-2] == "--registration" && registrationMethod(args[n-1]) {
+		method = args[n-1]
+		args = args[:n-2]
+	}
 	if len(args) == 4 && args[2] == "--identity-dir" && args[3] != "" {
 		identityDir = args[3]
 		args = args[:2]
 	}
 	if len(args) != 2 || args[0] != "--grant" {
-		fmt.Fprintln(os.Stderr, "usage: agco-access --grant FILE [--identity-dir DIR] | --version")
+		fmt.Fprintln(os.Stderr, "usage: agco-access --grant FILE [--identity-dir DIR] [--registration dmabuf|cuda-pointer] | --version")
 		return 2
 	}
 	var g grant
@@ -261,6 +283,9 @@ func run(args []string) int {
 	}
 	if !g.targetsWorker(identityDir) {
 		return fail("wrong_target")
+	}
+	if method != g.Registration {
+		return fail("registration_not_authorized")
 	}
 	now := time.Now().UnixMilli()
 	if g.Issued > now || g.Expires <= now || g.Issued < now-180000 || g.Expires-g.Issued > 180000 {
@@ -279,7 +304,11 @@ func run(args []string) int {
 		fmt.Printf("{\"status\":%q,\"reason\":%q}\n", outcome.status, outcome.reason)
 		return 1
 	}
-	fmt.Printf("{\"status\":\"accessible\",\"scope\":\"local_devices\",\"localRank\":%d,\"topologyFile\":%q}\n", ordinal, topologyStatus)
+	if method != "" {
+		fmt.Printf("{\"status\":\"registered\",\"scope\":\"local_memory_region\",\"method\":%q,\"localRank\":%d,\"topologyFile\":%q}\n", method, ordinal, topologyStatus)
+	} else {
+		fmt.Printf("{\"status\":\"accessible\",\"scope\":\"local_devices\",\"localRank\":%d,\"topologyFile\":%q}\n", ordinal, topologyStatus)
+	}
 	return 0
 }
 
