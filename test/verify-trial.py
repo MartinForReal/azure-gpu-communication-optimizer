@@ -976,7 +976,7 @@ def check_xml_pair(root, bundle, env):
         with edited(link_samples(left[0], rate) | link_samples(right[0], rate)):
             call(TRIAL + ['inspect', *right], env)
             withheld_pair(unfiltered, env, 'link_changed')
-    for rate in ('200 Gb/sec (4X HDR)', '400 Gb/sec', '400 Gb/sec (2X XDR)'):
+    for rate in ('200 Gb/sec (4X HDR)', '400 Gb/sec', '400 Gb/sec (2X XDR)', '400.0 Gb/sec (4X NDR)'):
         with edited(link_samples(left[0], rate) | link_samples(right[0], rate)):
             call(unfiltered, env)
     # Use the whole attempt, not just rank zero. Only the last control

@@ -58,8 +58,6 @@ def index_ports(report, reference, seen_ids):
 
 def leaf_row(evidence, ports, rails):
     leaves = {}
-    if not isinstance(evidence['ports'], list):
-        raise TypeError('expected a port list')
     for record in evidence['ports']:
         rail = record['rail']
         if rail in leaves or rail not in ports:
@@ -197,6 +195,18 @@ def compare_at(request, now, *, placement=False, allow_rail_only=False, diagnost
     # malformed leaf data. Allocation and launch commands stay strict.
     diagnose = down and diagnostic_only
     evidence_error = None
+    # Validate the shape across all workers first. An expired observation
+    # or a failed join on one peer cannot hide malformed input on another.
+    try:
+        if any(not isinstance(w['evidence'].get('ports', []), list) for w in workers):
+            raise TypeError('expected a port list')
+        rows = [leaf_row(w['evidence'], ports, rails) for w, ports in zip(workers, inventories)]
+        if not all(valid_id(leaf) for row in rows for leaf in row):
+            evidence_error = unknown('missing_leaf')
+    except (KeyError, ValueError, TypeError) as error:
+        if isinstance(error, TypeError) and not diagnose:
+            raise
+        evidence_error = unknown('invalid_evidence_join')
     try:
         for worker in workers:
             evidence = worker['evidence']
@@ -205,15 +215,6 @@ def compare_at(request, now, *, placement=False, allow_rail_only=False, diagnost
         if isinstance(error, KeyError) and not diagnose:
             raise
         evidence_error = unknown('invalid_window')
-    else:
-        try:
-            rows = [leaf_row(w['evidence'], ports, rails) for w, ports in zip(workers, inventories)]
-            if not all(valid_id(leaf) for row in rows for leaf in row):
-                evidence_error = unknown('missing_leaf')
-        except (KeyError, ValueError, TypeError) as error:
-            if isinstance(error, TypeError) and not diagnose:
-                raise
-            evidence_error = unknown('invalid_evidence_join')
     if down:
         result = {'status': 'ineligible', 'reason': 'required_port_down'}
         if evidence_error:

@@ -105,6 +105,8 @@ def valid_rate(rate):
     if not match:
         return False
     value, width, mode = match.groups()
+    if '.' in value:
+        value = value.rstrip('0').rstrip('.')
     return width is None or (mode in _LANE_GBPS and value == f'{int(width) * _LANE_GBPS[mode]:g}')
 
 
