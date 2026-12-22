@@ -112,7 +112,10 @@ even when the separate switch observation has expired or its port list is
 malformed. In that case `evidence` reports `unknown` and a second reason.
 A stale guest capture cannot establish a down port. With active ports, expired
 leaf data gives `unknown` and a malformed port list exits 2 without echoing
-the input. None of these cases supplies a filter. Keep the fabric gate separate.
+the input. This exception for a down link is for the ordinary diagnostic
+report only. A malformed list still exits 2 for split-Pod and fixed-port
+planning commands. None of these cases supplies a filter. Keep the fabric
+gate separate.
 
 ## Compare worker placement
 

@@ -159,7 +159,8 @@ if __name__ == '__main__':
         parser.error('--require-reduction requires --suggest-hcas')
     try:
         request = read_input(sys.stdin.buffer)
-        result = compare_at(request, datetime.now(timezone.utc), placement=args.placement_pairs)
+        result = compare_at(request, datetime.now(timezone.utc), placement=args.placement_pairs,
+                            diagnostic_only=not selection and not args.placement_pairs)
         if args.placement_pairs:
             result.setdefault('placement', {'status': 'withheld', 'reason': 'no_verified_leaves'})
         if experiment:

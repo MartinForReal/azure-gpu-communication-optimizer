@@ -304,11 +304,15 @@ settings. Check the driver, actual load and queue policy independently.
   communicators. From first rank start through last exit, neither run may
   overlap the other or extend into the future. Synchronize clocks first.
 - For network tests, each compared port must report the same valid link rate
-  and mode before and after both runs. A change from 400 to 200 Gb/sec, or
+  and mode before and after both runs. If present, the
+  [Linux link mode](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/core/sysfs.c#L292-L350)
+  must explain the rate: `4X NDR` gives `400 Gb/sec`, not `200 Gb/sec`.
+  A change from 400 to 200 Gb/sec, or
   missing rates in both captures, withholds the comparison (`link_changed`).
   A one-worker GPU control does not need IB.
 - **XML:** keep the same effective HCA filters and discovered native IB port
-  sets. All visible IB ports need both snapshots. No rail map is required.
+  sets. All visible IB ports, including those discovered by NCCL but not
+  selected, need both snapshots. No rail map is required.
 - **Pruning, rail IDs or cross-NIC:** keep the same authority, fabric,
   generation and leaf assignments. Verify sends **and** receives on every
   required rail on both workers. An absent direction withholds timing rows
@@ -317,7 +321,8 @@ settings. Check the driver, actual load and queue policy independently.
   granted IB ports that includes every required port. The candidate must
   discover exactly the planned subset. At least one worker must lose an
   eligible port (`no_observed_hca_reduction` otherwise). An extra grant alone
-  is not evidence of pruning. A smaller list need not change the ports used.
+  is not evidence of pruning. You can still inspect a complete control even
+  if the filter had no effect. A smaller list need not change the ports used.
   `hca_set_mismatch` flags an inconsistent or unexpected discovery list.
 
 A placement change is a separate test. Percent changes use

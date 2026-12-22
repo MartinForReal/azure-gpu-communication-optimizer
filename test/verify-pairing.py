@@ -80,6 +80,10 @@ def check_planner(request, env):
     withheld = call(LAUNCH + ['candidate'], env, 1, down)
     if withheld.stdout or json.loads(withheld.stderr)['status'] != 'ineligible':
         raise RuntimeError('launch ID issued despite an unavailable rail')
+    down['workers'][1]['evidence']['ports'] = None
+    malformed = call(LAUNCH + ['candidate'], env, 2, down)
+    if malformed.stdout or malformed.stderr != 'invalid pairing input\n':
+        raise RuntimeError('malformed leaf evidence exposed data or yielded a launch ID')
     call(PLANNER + ['--suggest-hcas', '--launch-id', 'control'], env, 2, request)
     for name in ('NCCL_CROSS_NIC', 'NCCL_IB_HCA', 'NCCL_TESTS_DEVICE'):
         rejected(request, {name: ''})

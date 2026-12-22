@@ -239,7 +239,7 @@ def check_placement(report, other_report, unused_swap):
         else:
             port['rate'] = value
         withheld(changed, 'unknown or unequal rate on a required port')
-    for value in ('unknown', '0 Gb/sec', '400 GB/s'):
+    for value in ('unknown', '0 Gb/sec', '400 GB/s', '400 Gb/sec (4X UNKNOWN)', '400 Gb/sec (4X HDR)'):
         changed = deepcopy(request)
         for worker in changed['workers']:
             ib_port(worker)['rate'] = value
@@ -399,8 +399,10 @@ def check_comparison(report, other_report, example):
             'status': 'unknown', 'reason': 'invalid_window', 'trial': withheld}:
         raise RuntimeError('expired leaves with active ports must not authorize a trial')
     ib_port(expired)['state'] = '1: DOWN'
+    missing_expiry = deepcopy(down)
+    del missing_expiry['evidence']['expiresAt']
     for pair, reason in [([malformed['workers'][0], down], 'invalid_evidence_join'),
-                         ([a, expired], 'invalid_window')]:
+                         ([a, expired], 'invalid_window'), ([a, missing_expiry], 'invalid_window')]:
         result = compare('ineligible', suggest=True, workers=pair)
         if result != down_verdict | {'evidence': {'status': 'unknown', 'reason': reason}, 'trial': withheld}:
             raise RuntimeError(f'{reason} changed a known down link or allowed a filter')

@@ -163,7 +163,11 @@ def check_evidence(agent, request):
 
 def check_cli(request):
     valid = json.dumps(request).encode()
+    malformed = deepcopy(request)
+    malformed['workers'][0]['evidence']['ports'] = None
+    malformed['workers'][1]['pciMap']['devices']['0105:00:00.0']['ports'][0]['state'] = '1: DOWN'
     for raw, args in [(valid, ['--private-option', 'private-value']),
+                      (json.dumps(malformed).encode(), []),
                       (b'{"private":', []), (b'{"workload":"private",' + valid[1:], []), (b'\xff', []),
                       (b'null', []), (json.dumps(request | {'groups': None}).encode(), [])]:
         result = subprocess.run(COMMAND + args, input=raw, capture_output=True, timeout=10)

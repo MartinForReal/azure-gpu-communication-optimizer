@@ -153,7 +153,7 @@ def placement_pairs(request, result, rows, inventories, now):
     return plan
 
 
-def compare_at(request, now, *, placement=False, allow_rail_only=False):
+def compare_at(request, now, *, placement=False, allow_rail_only=False, diagnostic_only=False):
     rails, workers = request['requiredRails'], request['workers']
     if not valid_rails(rails):
         return unknown('invalid_required_rails')
@@ -192,26 +192,33 @@ def compare_at(request, now, *, placement=False, allow_rail_only=False):
     states = [ports[r][1].get('state') for ports in inventories for r in rails if r in ports]
     # Only a fresh, scoped guest inventory can establish an exclusion. A
     # bad independent switch observation cannot erase that link state.
-    down = {'status': 'ineligible', 'reason': 'required_port_down'} if '1: DOWN' in states else None
+    down = '1: DOWN' in states
+    # Only an ordinary diagnostic may retain a confirmed exclusion over
+    # malformed leaf data. Allocation and launch commands stay strict.
+    diagnose = down and diagnostic_only
+    evidence_error = None
     try:
         for worker in workers:
             evidence = worker['evidence']
             deadlines.append(interval(evidence['observedAt'], evidence['expiresAt'], now))
-    except (TypeError, ValueError):
-        problem = unknown('invalid_window')
-        return down | {'evidence': problem} if down else problem
-    evidence_error = None
-    try:
-        rows = [leaf_row(w['evidence'], ports, rails) for w, ports in zip(workers, inventories)]
-        if not all(valid_id(leaf) for row in rows for leaf in row):
-            evidence_error = unknown('missing_leaf')
-    except (KeyError, ValueError, TypeError) as error:
-        # A malformed leaf list is still an input error without a confirmed exclusion.
-        if isinstance(error, TypeError) and not down:
+    except (KeyError, TypeError, ValueError) as error:
+        if isinstance(error, KeyError) and not diagnose:
             raise
-        evidence_error = unknown('invalid_evidence_join')
+        evidence_error = unknown('invalid_window')
+    else:
+        try:
+            rows = [leaf_row(w['evidence'], ports, rails) for w, ports in zip(workers, inventories)]
+            if not all(valid_id(leaf) for row in rows for leaf in row):
+                evidence_error = unknown('missing_leaf')
+        except (KeyError, ValueError, TypeError) as error:
+            if isinstance(error, TypeError) and not diagnose:
+                raise
+            evidence_error = unknown('invalid_evidence_join')
     if down:
-        return down | {'evidence': evidence_error} if evidence_error else down
+        result = {'status': 'ineligible', 'reason': 'required_port_down'}
+        if evidence_error:
+            result['evidence'] = evidence_error
+        return result
     if len(states) != len(workers) * len(rails) or any(s != '4: ACTIVE' for s in states):
         return unknown('unverified_required_port')
     if evidence_error:

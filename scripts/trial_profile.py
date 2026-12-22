@@ -25,6 +25,10 @@ class Mode(NamedTuple):
         return self.cross_nic is not None
 
     @property
+    def pruning_control(self):
+        return self.experiment == 'prune' and self.arm == 'control'
+
+    @property
     def inspect_groups(self):
         return self.experiment == 'rail' or self.compare_cross_nic
 
@@ -87,9 +91,21 @@ def reference_devices():
             for dev in bridge.findall('pci')}
 
 
+# Linux v6.18: drivers/infiniband/core/sysfs.c:292-350 (rate_show) and
+# include/rdma/ib_verbs.h:560-569 (ib_width_enum_to_int). Keep the legacy
+# number-only form, but a supplied link mode must explain the reported rate.
+_LANE_GBPS = {'SDR': 2.5, 'DDR': 5, 'QDR': 10, 'FDR10': 10, 'FDR': 14,
+              'EDR': 25, 'HDR': 50, 'NDR': 100, 'XDR': 200}
+
+
 def valid_rate(rate):
-    return isinstance(rate, str) and re.fullmatch(
-        r'[1-9][0-9]{0,3}(?:\.[0-9]+)? Gb/sec(?: \([1-9][0-9]?X [A-Z0-9]+\))?', rate)
+    if not isinstance(rate, str):
+        return False
+    match = re.fullmatch(r'([1-9][0-9]{0,3}(?:\.[0-9]+)?) Gb/sec(?: \((1|2|4|8|12)X ([A-Z0-9]+)\))?', rate)
+    if not match:
+        return False
+    value, width, mode = match.groups()
+    return width is None or (mode in _LANE_GBPS and value == f'{int(width) * _LANE_GBPS[mode]:g}')
 
 
 def valid_id(value):

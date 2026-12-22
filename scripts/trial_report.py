@@ -22,6 +22,13 @@ class RankCapture(NamedTuple):
     record: dict
 
 
+class WorkerInventory(NamedTuple):
+    gpus: dict
+    ports: dict
+    identities: dict  # Private comparison keys, not report fields.
+    rates: dict
+
+
 class Endpoint(NamedTuple):
     slot: int
     rail: int | None
@@ -90,12 +97,16 @@ def mapped_nics(record, placement):
     return allocation['nics'] if allocation is not None else {}
 
 
+def required_ports(plan):
+    return {n['port']: n['rail'] for n in plan['nics'].values() if n['rail'] is not None}
+
+
 def read_rank(folder, record, reasons, placement):
     policy = MODES[record['mode']]
     plan = record['plan']
     try:
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
-        unfiltered = placement is not None or record['mode'] == 'prune-control'
+        unfiltered = placement is not None or policy.pruning_control
         log = parse_rank(raw, require_plain_ib=unfiltered, routes=True,
                          fixed_hca=plan['hcaFilter'] if policy.fixed_port else None)
     except (OSError, ValueError):
@@ -136,9 +147,13 @@ def read_rank(folder, record, reasons, placement):
     if plan is not None:
         require(log['filter'] == plan['hcaFilter'], 'wrong_effective_filter')
         if policy.filtered and not policy.fixed_port:
-            expected_ports = {n['port'] for n in plan['nics'].values() if n['rail'] is not None}
-            if log['ibPorts'] != expected_ports or any(link != 'IB' for _, _, _, link in log['netDevices'].values()):
+            expected = required_ports(plan)
+            devices = log['netDevices'].values()
+            if log['ibPorts'] != expected.keys() or any(link != 'IB' for _, _, _, link in devices):
                 reasons.add('hca_set_mismatch')
+            elif any(tag != (expected[f'{name}:{number}'] if policy.tagged else None)
+                     for name, number, tag, _ in devices):
+                reasons.add('rail_tag_mismatch')
         # A compiled default may be silent; an explicit or contradictory
         # setting may not. The ENV line is the policy, not the winning graph.
         if policy.compare_cross_nic or graph['policies'] or plan['crossNic'] != 2:
@@ -194,6 +209,7 @@ def inventory(folder, record, seen, used_gpus, placement):
             continue
         if local_only or (plan is not None and pci not in plan['nics'] and not fixed_port):
             continue
+        previous, = prior['ports']
         port, = device['ports']
         name = f"{port['adapter']}:{port['number']}"
         guid = port.get('guid')
@@ -203,7 +219,7 @@ def inventory(folder, record, seen, used_gpus, placement):
         # Old or partial snapshots can still explain a path in inspect.
         # Only pair requires a valid, stable rate on every compared link.
         rate = port.get('rate')
-        rates[record['target']['instance'], pci] = rate if prior['ports'][0].get('rate') == rate else None
+        rates[record['target']['instance'], pci] = rate if previous.get('rate') == rate else None
         # A fixed one-port filter cannot select an ungranted adapter. A
         # consistently down outsider still needs valid, idle counters.
         down = MODES[record['mode']].pxn and pci not in nics and port['state'] == '1: DOWN'
@@ -218,16 +234,16 @@ def inventory(folder, record, seen, used_gpus, placement):
             ports[name]['heldOut'] = True
         if delta is not None:
             ports[name].update(delta)
-    return gpus, ports, identities, rates
+    return WorkerInventory(gpus, ports, identities, rates)
 
 
 def relay_setups(proxies, edges, ranks, logs, inventories):
     """Describe setup and port activity without copying port bytes per edge."""
     def gpu(rank):
-        return inventories[ranks[rank].worker][0][logs[rank]['gpu']]
+        return inventories[ranks[rank].worker].gpus[logs[rank]['gpu']]
 
     def active(rank, slot, counter):
-        ports = inventories[ranks[rank].worker][1]
+        ports = inventories[ranks[rank].worker].ports
         value, = (p[counter] for p in ports.values() if p['slot'] == slot)
         return None if value is None else value > 0
 
@@ -252,7 +268,7 @@ def transport(ranks, logs, inventories, mode, reasons):
     for rank in sorted(logs):
         log = logs[rank]
         worker = ranks[rank].worker
-        gpus, ports = inventories[worker]
+        devices = inventories[worker]
         selected = {'send': set(), 'receive': set()}
         for ch in log['channels']:
             direction = ch['direction']
@@ -271,7 +287,7 @@ def transport(ranks, logs, inventories, mode, reasons):
             if not ch['gdr']:
                 reasons.add('non_gdr_channel')
             proxy = ch['proxy']
-            port = ports.get(ch['port'])
+            port = devices.ports.get(ch['port'])
             if proxy is not None:
                 counts['proxy'] += 1
                 reasons.add('proxy_path')
@@ -287,21 +303,21 @@ def transport(ranks, logs, inventories, mode, reasons):
                 reasons.add('unassigned_port')
                 continue
             if proxy is not None:
-                if port['slot'] != gpus[logs[proxy]['gpu']]:
+                if port['slot'] != devices.gpus[logs[proxy]['gpu']]:
                     reasons.add('proxy_not_paired')
                     continue
                 proxies[key] = (proxy, port)
             else:
                 port[direction] += 1
                 selected[direction].add(port['slot'])
-            if proxy is None and port['slot'] != gpus[log['gpu']]:
+            if proxy is None and port['slot'] != devices.gpus[log['gpu']]:
                 counts['nonlocal'] += 1
                 reasons.add('nonlocal_port')
             rail = port['railIndex']
             if mode != 'baseline' and ch['rail'] != (rail if MODES[mode].tagged else None):
                 reasons.add('rail_tag_mismatch')
             edge[direction] = Endpoint(port['slot'], rail, ch['gdr'], ch['setup'] if MODES[mode].pxn else None)
-        paths[worker].append(dict(rank=rank, gpuSlot=gpus[log['gpu']],
+        paths[worker].append(dict(rank=rank, gpuSlot=devices.gpus[log['gpu']],
                                   sendSlots=sorted(selected['send']), receiveSlots=sorted(selected['receive'])))
     complete = bool(edges) and len(inventories) == 2
     unknown_rails = False
@@ -327,8 +343,8 @@ def transport(ranks, logs, inventories, mode, reasons):
         return port['send'] + port.get('relaySend', 0)
 
     workers = []
-    for index, (_, ports) in enumerate(inventories):
-        rows = sorted(ports.values(), key=lambda p: (p['railIndex'] is None, p['railIndex'], p['slot']))
+    for index, devices in enumerate(inventories):
+        rows = sorted(devices.ports.values(), key=lambda p: (p['railIndex'] is None, p['railIndex'], p['slot']))
         if len(inventories) == 2:
             if not any(map(sends, rows)) or not any(p['receive'] for p in rows):
                 reasons.add('missing_ib_channels')
@@ -383,25 +399,25 @@ def capture_interval(ranks):
     return start, end
 
 
-def check_pruning_control(ranks, logs, reasons):
+def check_pruning_control(ranks, logs, reasons, *, require_reduction):
     # A grant is not a discovery record. A pruning comparison needs an
     # extra eligible port, not necessarily a change to a selected path.
     discovery = {}
     narrowed = False
     for rank, capture in ranks.items():
-        nics = capture.record['plan']['nics'].values()
-        local = {n['port'] for n in nics if n['rail'] is not None}
+        plan = capture.record['plan']
+        local = required_ports(plan).keys()
         found = logs[rank]['ibPorts']
-        if (not local <= found <= {n['port'] for n in nics}
+        if (not local <= found <= {n['port'] for n in plan['nics'].values()}
                 or discovery.setdefault(capture.worker, found) != found):
             reasons.add('hca_set_mismatch')
             return
         narrowed |= local < found
-    if not narrowed:
+    if require_reduction and not narrowed:
         reasons.add('no_observed_hca_reduction')
 
 
-def analyze_ranks(ranks, *, placement_grants=None):
+def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     worker_count = len({r.worker for r in ranks.values()})
     base = ranks[0].record
     mode = base['mode']
@@ -430,9 +446,9 @@ def analyze_ranks(ranks, *, placement_grants=None):
                     'mixed_cohort')
         used_gpus = {result['gpus'][rec['rank']] for _, rec in local}
         placement = placement_grants[target['instance']] if placement_grants is not None else None
-        gpus, ports, identities, rates = inventory(leader, first, seen, used_gpus, placement)
-        link_rates.update(rates)
-        inventories.append((gpus, ports))
+        devices = inventory(leader, first, seen, used_gpus, placement)
+        link_rates.update(devices.rates)
+        inventories.append(devices)
         used, pids = set(), set()
         host = result['processes'][first['rank']].host
         for folder, record in local:
@@ -445,6 +461,8 @@ def analyze_ranks(ranks, *, placement_grants=None):
                 reasons.add('failed_process')
             rank = record['rank']
             log = logs[rank] = read_rank(folder, record, reasons, placement)
+            if mode == 'baseline' and worker_count == 2 and not log['ibPorts'] <= devices.ports.keys():
+                reasons.add('hca_set_mismatch')
             process = result['processes'][rank]
             # The pairing test alone selects a verified CUDA ordinal other
             # than the local MPI rank. read_rank checked it against the plan.
@@ -454,7 +472,7 @@ def analyze_ranks(ranks, *, placement_grants=None):
                     'wrong_rank_process')
             pids.add(process.pid)
             gpu = log['gpu']
-            require(gpu in gpus and gpu not in used and result['gpus'][rank] == gpu, 'gpu_mismatch')
+            require(gpu in devices.gpus and gpu not in used and result['gpus'][rank] == gpu, 'gpu_mismatch')
             used.add(gpu)
             plan = record['plan']
             if MODES[mode].pxn:
@@ -466,7 +484,7 @@ def analyze_ranks(ranks, *, placement_grants=None):
                     samples = read_input(io.BytesIO(evidence(folder / 'nvlink.json', record)))
                     delta = interval(samples, plan, rank, record['localRank'], timestamp(record['startedAt']), end)
                     nvlink_samples[rank] = samples
-                    activity.append(dict(rank=rank, gpuSlot=gpus[gpu], **delta))
+                    activity.append(dict(rank=rank, gpuSlot=devices.gpus[gpu], **delta))
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
             selection = (log['filter'], log['ibPorts'])
             if plan:
@@ -477,15 +495,15 @@ def analyze_ranks(ranks, *, placement_grants=None):
                     # Same local sender setups (including IPC method and read
                     # direction); do not treat a simultaneous SHM change as PXN.
                     selection += (sorted(log['localMessages']),)
-            inputs[rank] = (target['instance'], record['localRank'], record['sku'], gpu, identities,
+            inputs[rank] = (target['instance'], record['localRank'], record['sku'], gpu, devices.identities,
                             record['setupSha256'], selection)
         observed = {logs[rec['rank']]['groups'] for _, rec in local}
         if len(observed - {None}) > 1:
             reasons.add('conflicting_rail_groups')
         groups[target['instance']] = observed.pop() if len(observed) == 1 else None
     require(len({log['comm'] for log in logs.values()}) == 1, 'mixed_communicators')
-    if mode == 'prune-control':
-        check_pruning_control(ranks, logs, reasons)
+    if MODES[mode].pruning_control:
+        check_pruning_control(ranks, logs, reasons, require_reduction=require_reduction)
     if MODES[mode].fixed_port:
         from pairing_trial import pairing_launch_id
         plans = {r.worker: r.record['plan'] for r in ranks.values()}
@@ -554,7 +572,8 @@ def paired_traffic(control, candidate):
 
 def pair(control, candidate):
     rosters = roster(control), roster(candidate)
-    before, after = map(analyze_ranks, rosters)
+    before = analyze_ranks(rosters[0], require_reduction=True)
+    after = analyze_ranks(rosters[1])
     require(before.workload != after.workload and before.communicator != after.communicator,
             'reused_attempt')
     a, b = before.report, after.report

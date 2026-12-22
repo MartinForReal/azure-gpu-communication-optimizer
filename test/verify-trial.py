@@ -441,13 +441,15 @@ def check_cross(root, aligned, env):
         conf.unlink()
     # The cross policy can only be isolated with identical effective rail groups.
     with shared_graph_id(a[0]):
-        if 'unmatched_rail_groups' not in call(cmd, env, 1).stdout:
-            raise RuntimeError('cross-NIC comparison combined two changes')
+        withheld_pair(cmd, env, 'unmatched_rail_groups')
     trace = b[0] / 'rank-0/nccl.log'
     original = trace.read_text()
     fixture_file(trace, original.replace(' [RO];', ' [2]mlx5_ib5:1/IB [RO];'))
-    if 'hca_set_mismatch' not in call(cmd, env, 1).stdout:
-        raise RuntimeError('accepted a different eligible IB set with the same filter text')
+    withheld_pair(cmd, env, 'hca_set_mismatch')
+    # Rank 0 selects the other adapter. The unused discovery entry must
+    # still be untagged on both arms of a cross-NIC policy comparison.
+    fixture_file(trace, original.replace('mlx5_ib6:1/IB', 'mlx5_ib6:1:7/IB'))
+    withheld_pair(cmd, env, 'rail_tag_mismatch')
     fixture_file(trace, original)
     # A configured default may legitimately win a strict search. A loaded
     # graph, or a crossing winner under 0, cannot count as a controlled search.
@@ -455,8 +457,7 @@ def check_cross(root, aligned, env):
     for line in ('Search 0 : 8 channels loaded from XML graph',
                  'Pattern 4, crossNic 2, nChannels 8, bw 40.000000/40.000000, type NVL/PIX, sameChannels 0'):
         fixture_file(trace, original + prefix + line + '\n')
-        if 'uncontrolled_graph' not in call(cmd, env, 1).stdout:
-            raise RuntimeError('contradictory graph evidence was accepted')
+        withheld_pair(cmd, env, 'uncontrolled_graph')
     fixture_file(trace, original)
     default = a[0] / 'rank-0/nccl.log'
     previous_log = default.read_text()
@@ -467,20 +468,17 @@ def check_cross(root, aligned, env):
     setting = 'NCCL_CROSS_NIC set by environment to 0.'
     for replacement in ('unrelated', 'note: NCCL INFO ' + setting, 'NCCL_CROSS_NIC set by environment to 2.'):
         fixture_file(trace, original.replace(setting, replacement))
-        if 'wrong_effective_cross_nic' not in call(cmd, env, 1).stdout:
-            raise RuntimeError('missing or conflicting NCCL cross-NIC evidence was ignored')
+        withheld_pair(cmd, env, 'wrong_effective_cross_nic')
     fixture_file(trace, original + 'worker-000:1000:123 [0] NCCL INFO Could not find a path '
                  'for pattern 4, falling back to simple order\n')
-    refusal = json.loads(call(cmd, env, 1).stdout)
-    if 'graph_fallback' not in refusal['reasons'] or refusal['rows']:
-        raise RuntimeError('graph fallback passed as a controlled search')
+    withheld_pair(cmd, env, 'graph_fallback')
     fixture_file(trace, original)
     fixture_file(trace, original.replace('NET/IB/1/', 'NET/IB/0/', 1))
-    moved = json.loads(call(cmd, env, 1).stdout)
-    if moved['connectorDelta']['portChanges'] != 1 or moved['rows']:
+    moved = withheld_pair(cmd, env, 'nonlocal_port')
+    if moved['connectorDelta']['portChanges'] != 1:
         raise RuntimeError('wrong port change count on a nonlocal candidate')
     fixture_file(trace, original.replace('NET/IB/1/', 'NET/IB/1(1)/', 1))
-    if json.loads(call(cmd, env, 1).stdout)['connectorDelta'] is not None:
+    if withheld_pair(cmd, env, 'proxy_path')['connectorDelta'] is not None:
         raise RuntimeError('unresolved proxy was compared as a direct endpoint')
     fixture_file(trace, original)
     # Same rank-level port sets, but two directed edges moved to another channel.
@@ -505,7 +503,7 @@ def check_cross(root, aligned, env):
                     lines.append(line.replace('Channel 00/', f'Channel {channel:02d}/')
                                  .replace('NET/IB/1/', f'NET/IB/{device}/'))
             fixture_file(path, ''.join(lines))
-    exchanged = json.loads(call(cmd, env, 1).stdout)  # both include a nonlocal port
+    exchanged = withheld_pair(cmd, env, 'nonlocal_port')  # both include a nonlocal port
     if exchanged['rankPortsChanged'] or exchanged['connectorDelta'] != {
             'added': 0, 'removed': 0, 'common': 6, 'portChanges': 4, 'gdrChanges': 0}:
         raise RuntimeError('missed a real port exchange on unchanged directed channels')
@@ -645,6 +643,14 @@ print('local baseline')
     print('PASS: synthetic benchmark handoff, preflight, private rank and unmodified local baseline')
 
 
+def missing_direction(workers, *, both=False):
+    # Drop the send and its matching receive, not just one endpoint.
+    edges = ('3[7] -> 1[6]', '1[6] -> 3[7]') if both else ('3[7] -> 1[6]',)
+    return {p: ''.join(line for line in p.read_text().splitlines(keepends=True)
+                       if not any(edge in line for edge in edges))
+            for w in workers for p in w.glob('rank-*/nccl.log')}
+
+
 def check_inspection(root, workers, env):
     report = call(TRIAL + ['inspect', *workers], env)
     observed = json.loads(report.stdout)
@@ -695,12 +701,11 @@ def check_inspection(root, workers, env):
     # One missing complete edge still leaves both workers sending and receiving.
     # Never turn that into a verified bidirectional rail summary.
     for path, text in original_logs.items():
-        fixture_file(path, ''.join(line for line in text.splitlines(keepends=True) if '3[7] -> 1[6]' not in line))
-    partial = json.loads(call(TRIAL + ['inspect', *workers], env).stdout)
-    if partial['channels']['gdr'] != 6 or partial['railTraffic'] is not None:
-        raise RuntimeError('incomplete directional evidence counted as verified rail traffic')
-    for path, text in original_logs.items():
         fixture_file(path, text)
+    with edited(missing_direction(workers)):
+        partial = json.loads(call(TRIAL + ['inspect', *workers], env).stdout)
+        if partial['channels']['gdr'] != 6 or partial['railTraffic'] is not None:
+            raise RuntimeError('incomplete directional evidence counted as verified rail traffic')
     print('PASS: per-rank channel, transport, counter and benchmark join')
     folder = workers[0] / 'rank-0'
     original = {name: (folder / name).read_text() for name in
@@ -805,10 +810,13 @@ def check_inspection(root, workers, env):
 
 def withheld_pair(cmd, env, reason):
     result = call(cmd, env, 1)
+    if result.stderr or not result.stdout:
+        raise RuntimeError(f'{reason} did not return a private JSON diagnostic')
     report = json.loads(result.stdout)
-    if (result.stderr or reason not in report['reasons'] or report.get('rows')
+    if (reason not in report['reasons'] or report.get('rows')
             or report.get('railTraffic') is not None or report['status'] == 'observed'):
         raise RuntimeError(f'{reason} did not withhold the timing comparison')
+    return report
 
 
 def link_samples(worker, rate):
@@ -844,21 +852,32 @@ def check_pairs(root, workers, bundle, env):
     # Drop both records of one direction. An opposite-direction connector
     # on that rail and valid traffic on both workers must not hide the loss.
     for arm in (control, workers):
-        without_edge = {p: ''.join(line for line in p.read_text().splitlines(keepends=True)
-                                   if '3[7] -> 1[6]' not in line)
-                        for w in arm for p in w.glob('rank-*/nccl.log')}
-        with edited(without_edge):
+        with edited(missing_direction(arm)):
             withheld_pair(pair, env, 'incomplete_rail_traffic')
+    # A completely unused rail with stable idle counters is not a measured
+    # bad path that can justify diagnostic timing rows.
+    quiet = missing_direction(control, both=True)
+    for w, r, pci in ((control[0], 0, '0107:00:00.0'), (control[1], 2, '0108:00:00.0')):
+        folder = w / f'rank-{r}'
+        path = folder / 'after.json'
+        quiet[path] = json.loads(path.read_text())
+        quiet[path]['devices'][pci] = json.loads((folder / 'before.json').read_text())['devices'][pci]
+    with edited(quiet):
+        unused = withheld_pair(pair, env, 'unused_required_rail')
+        if unused['controlReasons'] != ['incomplete_rail_traffic', 'unused_required_rail']:
+            raise RuntimeError('unused rail control had another failure')
     # Same identities and endpoints but a different negotiated link mode.
     with edited(link_samples(workers[0], '200 Gb/sec (4X HDR)')):
         withheld_pair(pair, env, 'link_changed')
+    log = workers[0] / 'rank-0/nccl.log'
+    with edited({log: log.read_text().replace('mlx5_ib6:1:1/IB', 'mlx5_ib6:1:0/IB')}):
+        withheld_pair(pair, env, 'rail_tag_mismatch')
     with shared_graph_id(control[0]):
         grouped = json.loads(call(pair, env).stdout)
         if grouped['railGroupingChanged'] is not True or grouped['rankPortsChanged']:
             raise RuntimeError('changing effective groups was confused with a connector change')
-    call(TRIAL + ['pair', '--control', *workers, '--candidate', *control], env, 1)
-    if 'reused_attempt' not in call(TRIAL + ['pair', '--control', *workers, '--candidate', *workers], env, 1).stdout:
-        raise RuntimeError('repeated attempt was not diagnosed')
+    withheld_pair(TRIAL + ['pair', '--control', *workers, '--candidate', *control], env, 'unmatched_arms')
+    withheld_pair(TRIAL + ['pair', '--control', *workers, '--candidate', *workers], env, 'reused_attempt')
     with edited({p: p.read_text().replace('commId 0xdef', 'commId 0x0ABC')
                  for w in control for p in w.glob('rank-*/nccl.log')}):
         withheld_pair(pair, env, 'reused_attempt')
@@ -878,23 +897,18 @@ def check_pairs(root, workers, bundle, env):
         raise RuntimeError('mixed placement within one attempt was not diagnosed')
     for rec, raw in originals.items():
         rec.write_text(raw)
-    retired = call(TRIAL + ['pair', '--control', *moved, '--candidate', *workers], env, 1)
-    if 'unmatched_inputs' not in retired.stdout:
-        raise RuntimeError('a different generation or leaf placement reached a comparison')
+    withheld_pair(TRIAL + ['pair', '--control', *moved, '--candidate', *workers], env, 'unmatched_inputs')
     path = workers[0] / 'rank-0/stdout.txt'
     stdout = path.read_text()
     fixture_file(path, stdout.replace('0 OK', '3 FAILED'))
-    incorrect = json.loads(call(pair, env, 1).stdout)
-    if incorrect['rows'] or incorrect['railTraffic'] is not None:
-        raise RuntimeError('timing delta published for an incorrect result')
+    withheld_pair(pair, env, 'incorrect_result')
     fixture_file(path, stdout)
     for local in (0, 1):
         path = workers[0] / f'rank-{local}' / 'record.json'
         fields = json.loads(path.read_text())
         fields['target']['instance'] = fields['plan']['target']['instance'] = 'replacement'
         fixture_file(path, json.dumps(fields))
-    if json.loads(call(pair, env, 1).stdout)['reasons'] != ['unmatched_inputs']:
-        raise RuntimeError('replacement worker was not rejected')
+    withheld_pair(pair, env, 'unmatched_inputs')
     check_pruning_pair(root, bundle, env)
     check_xml_pair(root, bundle, env)
     print('PASS: matched A/B diagnostics without a speedup claim')
@@ -903,9 +917,7 @@ def check_pairs(root, workers, bundle, env):
 def check_pruning_pair(root, bundle, env):
     left = rehearse(root, bundle, env | {'NCCL_ALGO': 'Ring'}, 'prune-control')
     right = rehearse(root, bundle, env, 'prune-candidate')
-    mismatched = call(TRIAL + ['pair', '--control', *left, '--candidate', *right], env, 1)
-    if json.loads(mismatched.stdout)['reasons'] != ['unmatched_inputs']:
-        raise RuntimeError('changed NCCL settings passed as a controlled comparison')
+    withheld_pair(TRIAL + ['pair', '--control', *left, '--candidate', *right], env, 'unmatched_inputs')
     matching = rehearse(root / 'match', bundle, env, 'prune-control')
     pruning = TRIAL + ['pair', '--control', *matching, '--candidate', *right]
     valid = json.loads(call(pruning, env).stdout)
@@ -918,6 +930,9 @@ def check_pruning_pair(root, bundle, env):
                 .replace('NET/IB/1/', 'NET/IB/0/').replace('NET/IB/2/', 'NET/IB/1/')
                 for w in matching for p in w.glob('rank-*/nccl.log')}
     with edited(no_extra):
+        standalone = json.loads(call(TRIAL + ['inspect', *matching], env).stdout)
+        if standalone['status'] != 'observed' or not standalone['railTraffic']:
+            raise RuntimeError('a no-op comparison erased a complete unfiltered control')
         withheld_pair(pruning, env, 'no_observed_hca_reduction')
     # One worker genuinely narrowing its set is enough. A single rank
     # disagreeing with its local peers is not.
@@ -957,10 +972,13 @@ def check_xml_pair(root, bundle, env):
         withheld_pair(unfiltered, env, 'link_changed')
     # An archived capture with no rate still has useful diagnostics. Two
     # equally missing or invalid rates cannot qualify an XML comparison.
-    for rate in (None, 'unknown'):
+    for rate in (None, 'unknown', '400 Gb/sec (4X UNKNOWN)', '400 Gb/sec (99X 0)', '400 Gb/sec (4X HDR)'):
         with edited(link_samples(left[0], rate) | link_samples(right[0], rate)):
             call(TRIAL + ['inspect', *right], env)
             withheld_pair(unfiltered, env, 'link_changed')
+    for rate in ('200 Gb/sec (4X HDR)', '400 Gb/sec', '400 Gb/sec (2X XDR)'):
+        with edited(link_samples(left[0], rate) | link_samples(right[0], rate)):
+            call(unfiltered, env)
     # Use the whole attempt, not just rank zero. Only the last control
     # rank's lifetime now overlaps the second run.
     last = left[1] / 'rank-3/record.json'
@@ -980,11 +998,31 @@ def check_xml_pair(root, bundle, env):
         del disappearing[after]['devices']['0101:00:00.0']
     with edited(disappearing):
         withheld_pair(unfiltered, env, 'changed_visible_ports')
+    # Both arms discover the same extra HCA. First verify both samples,
+    # then hide it in both snapshots while retaining the NCCL records.
+    discovered = {p: p.read_text().replace(' [RO];', ' [2]mlx5_ib0:1/IB [RO];')
+                  for w in (left[0], right[0]) for p in w.glob('rank-*/nccl.log')}
+    with edited(discovered):
+        call(unfiltered, env)
+        for arm in (left, right):
+            before = arm[0] / 'rank-0/before.json'
+            disappearing[before] = json.loads(before.read_text())
+            del disappearing[before]['devices']['0101:00:00.0']
+        with edited(disappearing):
+            withheld_pair(unfiltered, env, 'hca_set_mismatch')
+    # A malformed sample must yield a redacted result, never a traceback.
+    before = left[0] / 'rank-0/before.json'
+    malformed = json.loads(before.read_text())
+    malformed['devices']['0108:00:00.0']['ports'] = []
+    with edited({before: malformed}):
+        withheld_pair(unfiltered, env, 'invalid_capture')
+        raw = call(TRIAL + ['inspect', *left], env, 1)
+        if raw.stderr or json.loads(raw.stdout) != {'status': 'incomplete', 'reasons': ['invalid_capture']}:
+            raise RuntimeError('malformed prior port list did not yield a private inspection error')
     log_file = right[0] / 'rank-0/nccl.log'
     initial = log_file.read_text()
     fixture_file(log_file, 'worker-000:1000:123 [0] NCCL INFO NCCL_IB_HCA set to =mlx5_ib7:1\n' + initial)
-    if 'unmatched_inputs' not in call(unfiltered, env, 1).stdout:
-        raise RuntimeError('different effective HCA filters were not rejected')
+    withheld_pair(unfiltered, env, 'unmatched_inputs')
     fixture_file(log_file, initial)
     # Matching prefix strings can still admit different adapters.
     control_log = left[0] / 'rank-0/nccl.log'
@@ -992,8 +1030,7 @@ def check_xml_pair(root, bundle, env):
     prefix = 'worker-000:1000:123 [0] NCCL INFO NCCL_IB_HCA set to mlx5_ib\n'
     fixture_file(control_log, prefix.replace('1000', '2000') + control_text)
     fixture_file(log_file, prefix + initial.replace(' [RO];', ' [2]mlx5_ib5:1/IB [RO];'))
-    if 'unmatched_inputs' not in call(unfiltered, env, 1).stdout:
-        raise RuntimeError('an XML trial admitted different ports under one prefix')
+    withheld_pair(unfiltered, env, 'unmatched_inputs')
     fixture_file(control_log, control_text)
     fixture_file(log_file, initial)
     # A complete, correct but non-GDR control can explain a diagnostic delta.
@@ -1012,8 +1049,7 @@ def check_xml_pair(root, bundle, env):
         guest = json.loads(path.read_text())
         guest['devices']['000c:00:00.0']['uuid'] = 'GPU-90000001-0000-4000-8000-000000000000'
         fixture_file(path, json.dumps(guest))
-    if json.loads(call(unfiltered, env, 1).stdout)['reasons'] != ['unmatched_inputs']:
-        raise RuntimeError('replacement device passed as a matched XML pair')
+    withheld_pair(unfiltered, env, 'unmatched_inputs')
     print('PASS: unmapped XML pair, complete time windows and stable IB link rates')
 
 
