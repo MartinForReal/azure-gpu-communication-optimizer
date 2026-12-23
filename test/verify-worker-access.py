@@ -194,6 +194,10 @@ def check_failures(binary, grant, env, root):
     print('PASS: device failures, late results, driver output and unavailable libraries do not qualify')
 
 
+def fixture_mask(visible, report):
+    return ','.join(visible[i] for i in report['cudaOrdinals'])
+
+
 def check_rank(checker, grant, root, mpi, driver_fixture):
     tools = root / 'read-only-tools'
     tools.mkdir()
@@ -247,8 +251,8 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
                   'agco-order-v1 0', 'agco-order-v1 10x', 'private-driver-output'):
         invoke(binary, grant, env | {'FIXTURE_RESPONSE': reply},
                {'status': 'unknown', 'reason': 'probe_unavailable'}, 1, cuda_order=True)
-    invoke(binary, grant, env | {'NCCL_TESTS_DEVICE': '1'},
-           {'status': 'unknown', 'reason': 'invalid_rank'}, 1, cuda_order=True)
+    # A benchmark override changes a benchmark binding, not CUDA enumeration.
+    invoke(binary, grant, env | {'NCCL_TESTS_DEVICE': '1'}, candidate, cuda_order=True)
     for key, name in (('AGCO_TRIAL_WORKLOAD', 'workload'), ('AGCO_TRIAL_INSTANCE', 'instance'),
                       ('AGCO_TRIAL_POD_UID', 'podUID')):
         # An inherited conflict (even a present empty value) cannot be
@@ -320,10 +324,13 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
             reversed_job = job | drivers | {'CUDA_VISIBLE_DEVICES': ','.join(original)}
             invoke(binary, grant, reversed_job, {'status': 'mismatch', 'reason': 'gpu_identity'}, 1)
             report = invoke(binary, grant, reversed_job, candidate | {'localRank': rank}, cuda_order=True)
-            reordered = ','.join(original[i] for i in report['cudaOrdinals'])
+            reordered = fixture_mask(original, report)
             corrected = reversed_job | {'CUDA_VISIBLE_DEVICES': reordered}
-            invoke(binary, grant, corrected, success | {'localRank': rank})
             invoke(binary, grant, corrected, candidate | {'localRank': rank, 'cudaOrdinals': [0, 1]}, cuda_order=True)
+            invoke(binary, grant, corrected, success | {'localRank': rank})
+        # Rank 1 can still open its own correct pair despite a stale rank 0
+        # GPU. The complete view must also match before passing the relaunch.
+        invoke(binary, grant, env | drivers | {'SCENARIO': 'other-uuid'}, success)
         for scenario, reason in [('count-mismatch', 'gpu_count'), ('duplicate-gpu', 'gpu_identity'),
                                  ('other-uuid', 'gpu_identity')]:
             invoke(binary, grant, env | drivers | {'SCENARIO': scenario},
@@ -380,7 +387,9 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
             reports = launch_pair([grant, '--identity-dir', ids, '--cuda-order'],
                                   remote | {'CUDA_VISIBLE_DEVICES': ','.join(visible)},
                                   [candidate | {'localRank': i} for i in (0, 1)])
-            mask = ','.join(visible[i] for i in reports[0]['cudaOrdinals'])
+            mask = fixture_mask(visible, reports[0])
+            launch_pair([grant, '--identity-dir', ids, '--cuda-order'], remote | {'CUDA_VISIBLE_DEVICES': mask},
+                        [candidate | {'localRank': i, 'cudaOrdinals': [0, 1]} for i in (0, 1)])
             launch_pair([grant, '--identity-dir', ids], remote | {'CUDA_VISIBLE_DEVICES': mask}, expected)
             print('PASS: two MPI ranks agree on the order and pass an independent access check after relaunch')
             for method, scoped in registration_grants(root).items():

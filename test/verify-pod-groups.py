@@ -52,12 +52,36 @@ def unknown(request, reason):
     expect(request, dict(status='unknown', reason=reason, leafStatus='different'), 1)
 
 
-def suggest(request):
-    result = subprocess.run(COMMAND + ['--suggest-rank-order'], input=json.dumps(request),
+def suggest(request, *, expire_during_check=False):
+    command = COMMAND
+    if expire_during_check:
+        # Advance only the process clock after its initial snapshot. The real
+        # command must not change a recorded mismatch into a different verdict.
+        command = [*COMMAND[:2], '-c', '''
+import datetime, runpy, sys
+from pathlib import Path
+class Clock(datetime.datetime):
+    elapsed = datetime.timedelta()
+    @classmethod
+    def now(cls, tz=None):
+        value = super().now(tz) + cls.elapsed
+        cls.elapsed = datetime.timedelta(minutes=4)
+        return value
+datetime.datetime = Clock
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+runpy.run_path(sys.argv[0], run_name='__main__')
+''', COMMAND[2]]
+    result = subprocess.run(command + ['--suggest-rank-order'], input=json.dumps(request),
                             text=True, capture_output=True, timeout=10)
     if result.returncode != 1 or result.stderr:
         raise RuntimeError('a proposed rank order must not pass the allocation check')
     return json.loads(result.stdout)
+
+
+def reorder_gpus(grant, positions):
+    for key in ('gpuPCI', 'gpuUUIDs'):
+        grant[key] = [grant[key][i] for i in positions]
 
 
 def check_rank_order(request):
@@ -69,8 +93,10 @@ def check_rank_order(request):
         for key in ('gpuPCI', 'gpuUUIDs', 'nicPCI', 'nicGUIDs'):
             x[key].append(y[key].pop(0 if key.startswith('gpu') else 1))
     target = a['grants'][0]
-    for key in ('gpuPCI', 'gpuUUIDs'):
-        target[key].append(target[key].pop(0))
+    reorder_gpus(target, [1, 2, 0])
+    initial, = suggest(data)['conflicts']
+    if initial != dict(host=0, group=0, expected=[0, 1, 2], assigned=[1, 2, 0], gpuPositions=[2, 0, 1]):
+        raise RuntimeError('incorrect source positions for a three-cycle')
     a['grants'].reverse()
     data['workers'].reverse()
     data['requiredRails'].reverse()
@@ -82,15 +108,17 @@ def check_rank_order(request):
     expired['groups'][0]['grants'][0]['observedAt'] = (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat()
     if suggest(expired) != dict(status='unknown', leafStatus='different', reason='expired_allocation'):
         raise RuntimeError('an expired grant in an unaffected role must suppress advice')
-    for key in ('gpuPCI', 'gpuUUIDs'):
-        target[key] = [target[key][i] for i in conflict['gpuPositions']]
+    replaced = deepcopy(data)
+    replaced['groups'][1]['grants'][1]['podUID'] = 'new-pod'
+    if suggest(replaced) != dict(status='unknown', leafStatus='different', reason='unverified_pods'):
+        raise RuntimeError('a replaced Pod must not inherit an order suggestion')
+    reorder_gpus(target, conflict['gpuPositions'])
     expect(data, dict(status='aligned', leafStatus='different', hosts=2, pods=4, railsPerHost=4, railsPerPod=[1, 3]))
 
     # A different Pod has the wrong *set*. No partial suggestion for anyone.
     mixed = deepcopy(request)
     for group in mixed['groups']:
-        for key in ('gpuPCI', 'gpuUUIDs'):
-            group['grants'][0][key].reverse()
+        reorder_gpus(group['grants'][0], [1, 0])
     left, right = [g['grants'][1] for g in mixed['groups']]
     for key in ('gpuPCI', 'gpuUUIDs', 'nicPCI', 'nicGUIDs'):
         left[key], right[key] = right[key], left[key]
@@ -244,10 +272,12 @@ def check(agent, request):
     # Keep both identity arrays corroborated: only local rank order is wrong.
     reversed_gpu = deepcopy(request)
     remote = reversed_gpu['groups'][1]['grants'][1]
-    for key in ('gpuPCI', 'gpuUUIDs'):
-        remote[key].reverse()
-    expect(reversed_gpu, dict(status='mismatch', reason='rank_rail_mismatch', leafStatus='different',
-                              conflicts=[dict(host=1, group=1, expected=[2, 3], assigned=[3, 2])]), 1)
+    reorder_gpus(remote, [1, 0])
+    mismatch = dict(status='mismatch', reason='rank_rail_mismatch', leafStatus='different',
+                    conflicts=[dict(host=1, group=1, expected=[2, 3], assigned=[3, 2])])
+    expect(reversed_gpu, mismatch, 1)
+    if suggest(reversed_gpu, expire_during_check=True) != mismatch:
+        raise RuntimeError('expiry during validation must withhold only the advice')
     expiry = (datetime.now(timezone.utc) + timedelta(seconds=45)).isoformat()
     reversed_gpu['groups'][0]['grants'][0]['expiresAt'] = expiry
     advice = suggest(reversed_gpu)
@@ -255,8 +285,7 @@ def check(agent, request):
                       expiresAt=expiry, conflicts=[dict(host=1, group=1, expected=[2, 3], assigned=[3, 2],
                                                        gpuPositions=[1, 0])]):
         raise RuntimeError('expected the same two local pairs in rail order, bounded by the whole cohort')
-    for key in ('gpuPCI', 'gpuUUIDs'):
-        remote[key] = [remote[key][i] for i in advice['conflicts'][0]['gpuPositions']]
+    reorder_gpus(remote, advice['conflicts'][0]['gpuPositions'])
     expect(reversed_gpu, aligned)
 
     # The same four pairs are allocated, but to the wrong peer Pods on host two.

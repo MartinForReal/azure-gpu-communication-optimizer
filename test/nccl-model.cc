@@ -74,6 +74,8 @@ static ncclResult_t rings(ncclTopoSystem* system) {
 // not the ring graph. Only the peer NVML indices are supplied. As in
 // transport/net.cc the receive choice uses the local rank as its peer.
 static ncclResult_t peerPaths(ncclTopoSystem* system) {
+  system->inter = 1;
+  NCCLCHECK(ncclTopoComputePaths(system, nullptr));
   ncclPeerInfo peers[16] = {};
   ncclComm comm = {};
   comm.topo = system;
@@ -87,10 +89,13 @@ static ncclResult_t peerPaths(ncclTopoSystem* system) {
     peers[r].nvmlDev = gpu.dev;
     peers[8 + r].nvmlDev = r;
     int send, receive, proxy, local;
-    NCCLCHECK(ncclTopoGetNetDev(&comm, r, nullptr, 0, 8 + r, nullptr, &send, &proxy));
+    int64_t sendId;
+    ncclTopoGdrMode sendGdr;
+    NCCLCHECK(ncclTopoGetNetDev(&comm, r, nullptr, 0, 8 + r, &sendId, &send, &proxy));
+    NCCLCHECK(ncclTopoCheckGdr(system, r, sendId, 1, &sendGdr));
     NCCLCHECK(ncclTopoGetNetDev(&comm, r, nullptr, 0, r, nullptr, &receive, &local));
     if (local != r) return ncclInternalError;
-    printf("%d %d %d %d %d\n", r, gpu.dev, send, proxy, receive);
+    printf("%d %d %d %d %d %d\n", r, gpu.dev, send, proxy, receive, sendGdr);
   }
   return ncclSuccess;
 }
@@ -106,10 +111,9 @@ static ncclResult_t inspect(ncclTopoSystem* system, Model model) {
             switched ? "one NVSwitch connected to all eight GPUs" : "no NVSwitch");
     return ncclInvalidArgument;
   }
-  if (model == Model::Peer) system->inter = 1;
+  if (model == Model::Peer) return peerPaths(system);
   NCCLCHECK(ncclTopoComputePaths(system, nullptr));
   if (model == Model::Ring) return rings(system);
-  if (model == Model::Peer) return peerPaths(system);
   for (int g = 0; g < system->nodes[GPU].count; ++g) {
     int locals[NCCL_TOPO_MAX_NODES], count, distance;
     int dev, rank = system->nodes[GPU].nodes[g].gpu.rank;
@@ -225,15 +229,16 @@ static ncclResult_t run(const char* path, Model model) {
 
 int main(int argc, char** argv) {
   if (argc == 2) return run(argv[1], Model::Paths) != ncclSuccess;
-  if (argc == 3 && !strcmp(argv[2], "peer")) return run(argv[1], Model::Peer) != ncclSuccess;
   if (argc == 3 && !strcmp(argv[2], "pairing")) return run(argv[1], Model::Pairing) != ncclSuccess;
   if (argc == 3 && !strcmp(argv[2], "pxn")) return run(argv[1], Model::Pxn) != ncclSuccess;
   if (argc == 3 && !strcmp(argv[2], "pxn-ring")) return run(argv[1], Model::PxnRing) != ncclSuccess;
-  if ((argc != 3 && argc != 4) || strcmp(argv[2], "ring")) return 2;
+  if (argc != 3 && argc != 4) return 2;
+  bool peer = !strcmp(argv[2], "peer");
+  if (!peer && strcmp(argv[2], "ring")) return 2;
   // 'ring' alone exercises the compiled default in a fresh process.
   if (argc == 4) {
     if (strcmp(argv[3], "0") && strcmp(argv[3], "2")) return 2;
     crossNic = argv[3];
   }
-  return run(argv[1], Model::Ring) != ncclSuccess;
+  return run(argv[1], peer ? Model::Peer : Model::Ring) != ncclSuccess;
 }

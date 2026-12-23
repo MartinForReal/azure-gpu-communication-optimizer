@@ -256,10 +256,15 @@ uses the approved rank order as its target.
    [CUDA enumerates visible devices in list order](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices).
    Never broaden a mask, override a provider's policy or broadcast one
    worker's UUIDs to peers. If you cannot control the launcher, stop here.
-3. Revalidate live identity, assignments and expiry. Rerun the ordinary
-   `--grant` on **all** ranks and verify application bindings. An order-only
-   exit 0 is **not** a device access pass: it does not open the NIC, test GPU
-   memory, read XML or register memory. Do not combine it with `--registration`.
+3. Revalidate live identity, assignments and expiry. In the **final** launcher
+   environment require `--cuda-order` to return `[0,1,...]` on **every** rank.
+   Then run ordinary `--grant` on all ranks and verify application bindings.
+   Each ordinary check tests only its own pair, not the full visible set.
+
+Order-only exit 0 is **not** a device access pass: it does not open the NIC,
+test GPU memory, read XML or register memory. A `NCCL_TESTS_DEVICE` override
+does not change enumeration, but still invalidates the ordinary rank check.
+Do not combine `--cuda-order` with `--registration`.
 
 For a separate rank-order experiment hold node placement, GPU and NIC sets,
 XML and workload fixed. Record actual communicating peers, send proxies,

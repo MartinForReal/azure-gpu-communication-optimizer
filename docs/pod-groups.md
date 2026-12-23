@@ -160,7 +160,8 @@ means take the third, first and second entries from that grant's `gpuPCI`
 and `gpuUUIDs` together. These are **not CUDA ordinals**. Keep the same NIC
 set. Match `host` and `group` against the original request and find the grant
 by instance, not by the position of a grant in its list. The recommendation
-expires with the earliest evidence in the entire job (`expiresAt`). A missing
+expires with the earliest evidence in the entire job (`expiresAt`). If it
+expires during the check, the snapshot mismatch remains without advice. A missing
 rail or invalid grant in **any** role withholds all suggestions.
 
 The operator reviews the new launch plan. Keep the original observations;

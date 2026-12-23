@@ -169,32 +169,33 @@ func (r *reply) Write(b []byte) (int, error) {
 // pair, in intended local rank order. Never accept a prefix or partial map.
 const orderPrefix = "agco-order-v1 "
 
-func decodeOrder(data string, order []int) bool {
+func decodeOrder(data string, count int) []int {
 	values, ok := strings.CutPrefix(data, orderPrefix)
-	if !ok || len(values) != len(order)+1 || values[len(order)] != '\n' {
-		return false
+	if !ok || len(values) != count+1 || values[count] != '\n' {
+		return nil
 	}
+	order := make([]int, count)
 	var used [8]bool
 	for i := range order {
-		ordinal := int(values[i] - '0')
-		if ordinal >= len(order) || used[ordinal] {
-			return false
+		ordinal := int(values[i]) - '0'
+		if ordinal < 0 || ordinal >= count || used[ordinal] {
+			return nil
 		}
 		used[ordinal] = true
 		order[i] = ordinal
 	}
-	return true
+	return order
 }
 
-func probe(g grant, ordinal int, order []int) failure {
+func probe(g grant, ordinal int, orderOnly bool) ([]int, failure) {
 	unavailable := failure{"unknown", "probe_unavailable"}
 	self, err := os.Executable()
 	if err != nil {
-		return unavailable
+		return nil, unavailable
 	}
 	var input strings.Builder
 	for i, p := range g.Pairs {
-		if order != nil || i == ordinal {
+		if orderOnly || i == ordinal {
 			fmt.Fprintf(&input, "%d %d %s %s %s %s %d %s\n", len(g.Pairs), i, p.GPU, p.UUID, p.NIC, p.Adapter, p.Port, p.GUID)
 		}
 	}
@@ -211,9 +212,9 @@ func probe(g grant, ordinal int, order []int) failure {
 		want = "agco-mr-v1 " + g.Registration + " ok\n"
 	}
 	output := reply{limit: len(want)}
-	if order != nil {
+	if orderOnly {
 		args = []string{"--cuda-order"}
-		output.limit = len(orderPrefix) + len(order) + 1
+		output.limit = len(orderPrefix) + len(g.Pairs) + 1
 	}
 	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(self), "agco-access-probe"), args...)
 	cmd.Stdin = strings.NewReader(input.String())
@@ -226,23 +227,26 @@ func probe(g grant, ordinal int, order []int) failure {
 	// even when the deadline elapsed while waiting for its output.
 	if errors.As(err, &exit) && (!timedOut || (g.Registration != "" && exit.ExitCode() == cleanupExit)) {
 		if reason, ok := probeErrors[exit.ExitCode()]; ok {
-			return reason
+			return nil, reason
 		}
 	}
 	if timedOut {
-		return failure{"unknown", "probe_timeout"}
+		return nil, failure{"unknown", "probe_timeout"}
 	}
 	if err != nil {
-		return unavailable
+		return nil, unavailable
 	}
-	if order != nil {
-		if !decodeOrder(output.data.String(), order) {
-			return unavailable
+	if orderOnly {
+		order := decodeOrder(output.data.String(), len(g.Pairs))
+		if order == nil {
+			return nil, unavailable
 		}
-	} else if output.data.String() != want {
-		return unavailable
+		return order, failure{}
 	}
-	return failure{}
+	if output.data.String() != want {
+		return nil, unavailable
+	}
+	return nil, failure{}
 }
 
 func fail(reason string) int {
@@ -272,9 +276,6 @@ func (g grant) targetsWorker(dir string) bool {
 // One shared CUDA view per Pod. A launcher-local rank predicts which ordinal
 // the application should bind; the application's actual choice still needs logs.
 func localRank(size int) int {
-	if _, overridden := os.LookupEnv("NCCL_TESTS_DEVICE"); overridden {
-		return -1
-	}
 	ordinal := -1
 	for _, keys := range [][2]string{{"OMPI_COMM_WORLD_LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_SIZE"}, {"LOCAL_RANK", "LOCAL_WORLD_SIZE"}} {
 		rank, haveRank := os.LookupEnv(keys[0])
@@ -333,14 +334,13 @@ func run(args []string) int {
 		return fail("invalid_window")
 	}
 	ordinal := localRank(len(g.Pairs))
-	if ordinal < 0 {
+	// A benchmark override invalidates a predicted binding, not a query
+	// about the full CUDA view. Never use an order report as an access pass.
+	_, overridden := os.LookupEnv("NCCL_TESTS_DEVICE")
+	if ordinal < 0 || (overridden && !orderOnly) {
 		return fail("invalid_rank")
 	}
-	var order []int
-	if orderOnly {
-		order = make([]int, len(g.Pairs))
-	}
-	outcome := probe(g, ordinal, order)
+	order, outcome := probe(g, ordinal, orderOnly)
 	if outcome.status != "" {
 		// A v2 timeout can interrupt registration or release. Do not mask
 		// that risk as an expired input. Preserve v1 expiry precedence.

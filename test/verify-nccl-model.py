@@ -187,26 +187,31 @@ def check_peer_order(observe):
     # The peer uses NVML device r for peer position r. Vary the local rank
     # assignment, not the devices. NET ids deliberately run the other way.
     net_ids = SLOTS[::-1]
-    for ranks, disabled, expected in [(SLOTS, False, (0, 0)), (SWAPPED, False, (2, 0)),
-                                      (SWAPPED, True, (0, 2)), (SLOTS, True, (0, 0))]:
+    # Expected: selected relays, NETs outside the peer slot, GDR-eligible sends.
+    for ranks, disabled, cross_nic, expected in [
+            (SLOTS, False, 2, (0, 0, 8)), (SWAPPED, False, 2, (2, 0, 8)),
+            (SWAPPED, True, 2, (0, 2, 8)), (SLOTS, True, 2, (0, 0, 8)),
+            (SWAPPED, True, 0, (0, 0, 6)), (SLOTS, True, 0, (0, 0, 8))]:
         tree = topology(rings=True, devs=net_ids)
         for gpu in tree.iter('gpu'):
             gpu.set('rank', str(ranks[int(gpu.get('dev'))]))
-        rows = observe(tree, 'peer', disable_pxn=disabled)
-        relays, different, seen = 0, 0, set()
+        rows = observe(tree, 'peer', str(cross_nic), disable_pxn=disabled)
+        relays, different, eligible, seen = 0, 0, 0, set()
         for row in rows:
-            rank, slot, send, proxy, receive = map(int, row.split())
+            rank, slot, send, proxy, receive, gdr = map(int, row.split())
             if (slot not in SLOTS or rank != ranks[slot] or rank in seen or receive != net_ids[slot]
-                    or send not in net_ids or proxy != ranks[net_ids.index(send)]):
+                    or send not in net_ids or proxy != (rank if disabled else ranks[net_ids.index(send)])
+                    or gdr not in (0, 1) or bool(gdr) != (net_ids.index(send) == ranks.index(proxy))):
                 raise RuntimeError(f'unexpected peer path: {row}')
             seen.add(rank)
             relays += proxy != rank
             different += net_ids.index(send) != rank
-        if len(seen) != 8 or (relays, different) != expected:
+            eligible += gdr
+        if len(seen) != 8 or (relays, different, eligible) != expected:
             raise RuntimeError(f'unexpected peer selection: {rows}')
         print(f'PASS: {"aligned" if ranks == SLOTS else "swapped"} peer order, '
-              f'PXN {"disabled" if disabled else "default"}: {relays}/8 relays, '
-              f'{different}/8 sender ports outside the peer slot')
+              f'CROSS_NIC={cross_nic}, PXN {"disabled" if disabled else "default"}: {relays}/8 relays, '
+              f'{different}/8 sender ports outside the peer slot, {eligible}/8 GDR eligible')
 
 
 def check(exe, tmp):

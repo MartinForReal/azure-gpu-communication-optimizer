@@ -195,7 +195,7 @@ static int check_memory(CUdevice dev, struct ibv_context *ctx, enum method metho
     return result;
 }
 
-static int gpu_count(int expected)
+static int check_visible_gpu_count(int expected)
 {
     int count;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&count) != CUDA_SUCCESS)
@@ -245,7 +245,7 @@ static int cuda_order(char *input, char order[9])
     }
     if (n != rows[0].count)
         return INPUT;
-    int result = gpu_count(n);
+    int result = check_visible_gpu_count(n);
     if (result)
         return result;
     for (int ordinal = 0; ordinal < n; ordinal++) {
@@ -266,7 +266,7 @@ static int cuda_order(char *input, char order[9])
 static int check_gpu(const struct grant *g, CUdevice *verified)
 {
     struct visible_gpu gpu;
-    int result = gpu_count(g->count);
+    int result = check_visible_gpu_count(g->count);
     if (!result)
         result = read_gpu(g->ordinal, &gpu);
     if (result)

@@ -129,7 +129,7 @@ def check(request, now, output, registration, suggest_order):
         # Every role has its full set of rails. Map desired local ranks back
         # to positions in this exact grant, not to CUDA or NIC ordinals.
         if datetime.now(timezone.utc) >= timestamp(leaves['expiresAt']):
-            return unknown('expired_allocation')
+            return result  # Still a mismatch at observation time, too late for advice.
         result['expiresAt'] = leaves['expiresAt']
         for conflict in result['conflicts']:
             conflict['gpuPositions'] = [conflict['assigned'].index(r) for r in conflict['expected']]

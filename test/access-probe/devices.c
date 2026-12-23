@@ -92,11 +92,14 @@ CUresult cuInit(unsigned int flags)
     return flags || scenario("init") ? CUDA_ERROR_NOT_INITIALIZED : CUDA_SUCCESS;
 }
 
+static int fixture_size(void)
+{
+    return scenario("cycle") ? 3 : 2;
+}
+
 CUresult cuDeviceGetCount(int *count)
 {
-    *count = scenario("count-mismatch") || scenario("single") ? 1 : scenario("all") ? 8 : 2;
-    if (scenario("cycle"))
-        *count = 3;
+    *count = scenario("count-mismatch") || scenario("single") ? 1 : scenario("all") ? 8 : fixture_size();
     return scenario("count") ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
 }
 
@@ -108,7 +111,7 @@ CUresult cuDeviceGet(CUdevice *dev, int ordinal)
         const char *host = getenv("WORKER_FIXTURE");
         bool cycle = scenario("cycle");
         if (!mask || (cycle ? strcmp(mask, "6,5,7") : (strcmp(mask, "7,6") && strcmp(mask, "6,7"))) ||
-            ordinal < 0 || ordinal >= (cycle ? 3 : 2) ||
+            ordinal < 0 || ordinal >= fixture_size() ||
             (strcmp(host, "1") && strcmp(host, "2")))
             return CUDA_ERROR_INVALID_DEVICE;
         worker = host[0] - '0';
