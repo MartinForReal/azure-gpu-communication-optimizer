@@ -2,7 +2,7 @@
 
 from locality_plan import attested_nccl_settings, valid_grant
 from nccl_channels import NCCL_VERSION
-from placement_block import cohort_grants, participants
+from placement_block import cohort_grants, participants, require_fresh_cohort
 from rail_evidence import check_grants, compare_at, current_pods, grants_in_scope, placement_id
 from trial_profile import require, timestamp, valid_id
 from trial_worker import load
@@ -37,16 +37,14 @@ def assignments(files, rosters, intervals):
     previous_end = None
     for path, ranks, interval in sorted(zip(files, rosters, intervals, strict=True), key=lambda item: item[2]):
         request = load(path)
-        if previous_end is not None:
-            require(all(timestamp(item['observedAt']) >= previous_end for w in request['workers']
-                        for item in (w, w['grant'])), 'reused_observation')
+        require_fresh_cohort(request, previous_end)
         current = verified_cohort(request, ranks, interval)
         if first is None:
             first = current
         require(current == first, 'changed_peer_cohort')
         previous_end = interval[1]
-    grants, _, leaves = first
-    return grants, 'unknown' if leaves == 'rail_only' else leaves
+    grants, _, leaf_status = first
+    return grants, 'unknown' if leaf_status == 'rail_only' else leaf_status
 
 
 def endpoints(run):

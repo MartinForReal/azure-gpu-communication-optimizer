@@ -518,7 +518,7 @@ def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_red
         link_rates.update(devices.rates)
         inventories.append(devices)
         used, pids = set(), set()
-        host = result['processes'][first['rank']].host
+        process_host = result['processes'][first['rank']].host
         for folder, record in local:
             require(record['target'] == target and record['plan'] == first['plan'] and
                     all(record[key] == base[key] for key in ('mode', 'sku', 'xmlSha256')), 'mixed_attempt')
@@ -535,8 +535,8 @@ def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_red
             process = result['processes'][rank]
             # The pairing test alone selects a verified CUDA ordinal other
             # than the local MPI rank. read_rank checked it against the plan.
-            require(process.host == host and process.pid not in pids
-                    and log['process'] == f'{host}:{process.pid}'
+            require(process.host == process_host and process.pid not in pids
+                    and log['process'] == f'{process_host}:{process.pid}'
                     and log['cuda'] == process.cuda and (MODES[mode].pairing or process.cuda == record['localRank']),
                     'wrong_rank_process')
             pids.add(process.pid)
@@ -614,8 +614,8 @@ def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_red
             # changing peers, not grounds for dropping the slower arm.
             findings |= reasons & {'different_rail_endpoints'}
         if window or peer_grants is not None:
-            # A longer operator bracket must be isolated on the entire host,
-            # whether a particular unselected port is visible in the Pod or not.
+            # Never ignore unrelated bytes in the operator's sample window
+            # or on any observed port of an independently verified cohort.
             findings.discard('unexplained_port_activity')
         reasons -= findings
     report = dict(
@@ -635,7 +635,7 @@ def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_red
         report.update(counterSource='host', counterWindowSeconds=(window.end - window.start).total_seconds())
     if pattern:
         report.update(kind='peer_matrix_capture', peerPattern=pattern, peerRanks=peers,
-                      peerChannels=dict(total=geometry[0], perPeer=geometry[1]) if geometry else None,
+                      peerChannels=dict(total=geometry.total, perPeer=geometry.per_peer) if geometry else None,
                       pathFindings=sorted(findings))
     return Analysis(report, base['target']['workload'], int(logs[0]['comm'], 16), inputs, link_rates,
                     edges, groups, nvlink_samples)

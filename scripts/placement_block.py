@@ -58,6 +58,13 @@ def participants(grants, workload, ranks):
     return owners
 
 
+def require_fresh_cohort(request, previous_end):
+    if previous_end is not None:
+        require(all(timestamp(observation['observedAt']) >= previous_end
+                    for worker in request['workers'] for observation in (worker, worker['grant'])),
+                'reused_observation')
+
+
 def captures(root, count):
     """Use the actual capture interval, not the time of replay, for historical checks."""
     names = [f'run-{i}' for i in range(1, count + 1)]
@@ -70,10 +77,7 @@ def captures(root, count):
         ranks = roster([folder / 'left', folder / 'right'])
         start, end = capture_interval(ranks)
         require(previous_end is None or previous_end <= start, 'invalid_run_order')
-        if previous_end is not None:
-            require(all(timestamp(observation['observedAt']) >= previous_end
-                        for worker in request['workers'] for observation in (worker, worker['grant'])),
-                    'reused_observation')
+        require_fresh_cohort(request, previous_end)
         previous_end = end
         yield request, ranks, start, end
 

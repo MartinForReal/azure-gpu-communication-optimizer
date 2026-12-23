@@ -5,6 +5,7 @@ connector setup, not traffic, and cannot attest to the loaded binary or XML.
 """
 
 import re
+from typing import NamedTuple
 
 if __package__:
     from .nccl_local import local_kind
@@ -240,14 +241,18 @@ def _messages(text):
         yield process, cuda, message
 
 
+class PeerChannelGeometry(NamedTuple):
+    total: int
+    per_peer: int
+
+
 def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=False, peer_trial=False) -> dict:
     """Return one rank's identity, optional HCA setting and NET records in log order.
 
     A complete Init is required. Discovery and local channels alone are not
     NET evidence. Invalid or ambiguous evidence raises a log-free ValueError.
     """
-    start = init = hca_filter = summary = p2p = None
-    p2p_in_init = False
+    start = init = hca_filter = summary = p2p = p2p_cuda = None
     virtual = []
     local_messages = []
     selected = set()
@@ -281,13 +286,14 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
                 process = owner
         elif peer_trial and (' p2p channels' in message or ' coll channels,' in message):
             geometry = _P2P_CHANNELS.fullmatch(message)
-            if p2p is not None or not geometry or init is not None:
+            if p2p_cuda is not None or not geometry or init is not None:
                 raise ValueError('invalid peer channel declaration')
             total, per_peer = map(int, geometry.groups())
             if not 1 <= per_peer <= total <= 64 or total & (total - 1) or per_peer & (per_peer - 1):
                 raise ValueError('invalid peer channel geometry')
-            p2p = (total, per_peer, cuda)
-            p2p_in_init = start is not None
+            p2p_cuda = cuda
+            if start is not None:
+                p2p = PeerChannelGeometry(total, per_peer)
         elif message.startswith('NCCL_IB_HCA set by environment to '):
             # Generic ENV traces aren't the native plugin's once-only read
             # (src/transport/net_ib/init.cc:464-465). Still disqualify an
@@ -357,9 +363,9 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
                   process=process, cuda=_number(init['cuda']), nvml=_number(init['nvml']),
                   filter=hca_filter, ibPorts=ib_ports, channels=channels)
     if peer_trial:
-        if p2p is not None and p2p[2] != init['cuda']:
+        if p2p_cuda is not None and p2p_cuda != init['cuda']:
             raise ValueError('foreign peer channel declaration')
-        result['p2pGeometry'] = p2p[:2] if p2p_in_init else None
+        result['p2pGeometry'] = p2p
     if routes:
         result['netDevices'] = ports
         result['localMessages'] = local_messages
