@@ -104,6 +104,9 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   For [several Pods per worker](docs/pod-groups.md), check each role's
   exclusive GPU-to-port grants and ordered rails against its intended peers.
   Keep rail alignment separate from first-switch equality and runtime use.
+  `--suggest-rank-order` may report expiring, grant-relative permutations
+  for an order-only mismatch. Never change that verdict, issue access files
+  from a mismatch, or suggest a partial fix across different rail sets.
   The optional [rail-ID experiment](docs/rail-comparison.md#compare-rail-identity-without-changing-ports)
   varies NCCL rail identity while holding the HCA set fixed. [Worker output](docs/rail-comparison.md#select-a-worker-by-identity)
   selects one value by workload attempt, machine incarnation and worker Pod
@@ -117,6 +120,9 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   Require agreement when both are present. Compare actual CUDA and verbs identities
   and local access. No NRI callback work, worker-image changes, permission
   grants or application launches. A local pass does not prove GPUDirect RDMA.
+  An optional `--cuda-order` on a v1 grant reports the complete visible GPU
+  permutation by rank, matching both PCI and UUID. It is not an access or
+  registration pass. The launcher retains control of CUDA visibility.
   An optional [registration check](docs/memory-registration.md) requires the
   same explicit method from the operator and launcher. Keep the original v1
   access contract. Bind a v2 grant to one method and the original target and

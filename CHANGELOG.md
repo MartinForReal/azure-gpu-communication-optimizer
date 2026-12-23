@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [Split-Pod rank order](docs/pod-groups.md#same-rails-wrong-rank-order) and
+  [worker CUDA order](docs/worker-access.md#which-cuda-ordinal-matches-each-rank)
+  are optional diagnostics. Neither changes GPU visibility or reserves a NIC.
 - [Optional NFD inventory, trusted NDv5 rail hints and per-port metrics](docs/node-discovery.md).
   All disabled by default. No new controller or automatic NCCL tuning.
 

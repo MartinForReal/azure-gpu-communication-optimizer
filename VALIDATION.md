@@ -220,6 +220,30 @@ link a GPU runtime or load your NCCL configuration. Use only the synthetic
 input generator. Do not feed it guest captures or reuse its mock NVML table in
 a worker. The hardware kit does not depend on this test.
 
+#### Peer rank order
+
+**The sender can reach the same NIC through a different GPU.** The native
+CPU model above also calls NCCL 2.32.7's [point-to-point selection](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/search.cc#L1576-L1648)
+with no collective graph. It follows the [send and receive arguments](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/transport/net.cc#L309-L371)
+on channel zero. The fixture supplies a synthetic peer NVML device index for
+each of eight matching rank positions. It keeps all eight local GPU–NIC
+pairs and the NVSwitch fixed. Local NET device numbers run in reverse order.
+
+| Local rank assignment | PXN | Send via another GPU | Send port outside peer's slot |
+|---|---|---:|---:|
+| Matching positions | Default | 0/8 | 0/8 |
+| Last two swapped | Default | 2/8 | 0/8 |
+| Last two swapped | Disabled | 0/8 | 2/8 |
+| Matching positions | Disabled | 0/8 | 0/8 |
+
+The peer's slot means the local reference pair at the peer's modeled NVML
+index, **not a verified physical rail**. The receive choice stayed local.
+NCCL maps the peer index to a [local topology device](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/graph/topo.h#L286-L298),
+not to the launcher’s CUDA ordinal. Different wiring or partial grants
+can break that correspondence. This test has no remote transport, real
+GPU, packet or timing result. It does not recommend disabling PXN or
+assume that a collective communicates between equal local ranks.
+
 ### Late InfiniBand driver
 
 `go test -race -run '^TestLateIBDriver$' .` advances the normal inventory
@@ -262,6 +286,12 @@ python3 -B test/verify-worker-access.py bin/agent bin/agco-access
    inherited identity and then with only the three files. It also runs both
    [registration methods](docs/memory-registration.md) on both ranks. Omit
    `--mpi` if Open MPI is not installed.
+   For [rank order](docs/worker-access.md#which-cuda-ordinal-matches-each-rank),
+   a reversed two-GPU fixture first fails the normal access check. The two
+   MPI processes agree on `[1,0]`; after the test launcher reorders the same
+   devices, both pass the independent access check. The native three-GPU
+   cycle yields `[2,0,1]`, not its inverse. A denied adapter can still yield a
+   GPU order but cannot pass the ordinary check.
 3. **Delivery.** Build the staging image as in step 2. With local Docker,
    kind, kubectl and the [pinned kind and Ubuntu images](test/verify-worker-delivery.py)
    already cached, run `python3 -B test/verify-worker-delivery.py agco-access-stager:trial`.

@@ -23,6 +23,8 @@ ordinals. In both layouts, all local pairs can be correct and both hosts can
 have the same four ports. A node label alone cannot detect the swap. A
 mismatch does not prove a communication failure: a different path may exist.
 Two one-rail Pods can use two rails in aggregate, not two per Pod.
+If a role has the right pairs in the wrong order, [check the rank
+order](#same-rails-wrong-rank-order) before requesting different devices.
 
 Use [dedicated devices](operations.md#dedicated-ib-on-multi-nic-nodes), not
 shared RDMA slots. Compare actual PCI sets **on each node**. The same address
@@ -132,3 +134,38 @@ a missing port. Exit 2 means malformed input or options.
 If inventory or access is uncertain, leave tuning off. This check does not
 model shared NICs, two NICs per GPU, relay paths or arbitrary communication
 graphs. It does not replace the separate [two-worker trial](nccl-trial.md).
+
+## Same rails, wrong rank order
+
+**Try a different launch order, not a new allocation.** Use this only when
+corresponding local ranks need to communicate with each other. A collective
+can use other peers, and a deliberate relay can be beneficial.
+
+```text
+                     Rank 0    Rank 1    Rank 2
+Intended rail           A         B         C
+Current GPU's rail      B         C         A
+Take GPU at position    2         0         1
+```
+
+On the operator side, keep the input private and in its original order:
+
+```sh
+python3 -B scripts/check-pod-groups.py --suggest-rank-order < /private/layout.json
+```
+
+For `rank_rail_mismatch` the command still exits **1**. Each conflict adds
+`gpuPositions`, indexed by desired local rank. In the example `[2,0,1]`
+means take the third, first and second entries from that grant's `gpuPCI`
+and `gpuUUIDs` together. These are **not CUDA ordinals**. Keep the same NIC
+set. Match `host` and `group` against the original request and find the grant
+by instance, not by the position of a grant in its list. The recommendation
+expires with the earliest evidence in the entire job (`expiresAt`). A missing
+rail or invalid grant in **any** role withholds all suggestions.
+
+The operator reviews the new launch plan. Keep the original observations;
+do not edit allocation evidence to make it pass. Revalidate every role with
+the proposed rank order and fresh grant evidence. Only an aligned plan can
+produce a [worker assignment](worker-access.md#2-deliver-a-private-assignment-separately).
+Then [check the live CUDA view](worker-access.md#which-cuda-ordinal-matches-each-rank)
+before using it. Neither step changes the launcher or grants a device.

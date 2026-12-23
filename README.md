@@ -73,6 +73,7 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
 | Prefer profile-matched nodes or measure per-port traffic | [Optional NFD and metrics](docs/node-discovery.md) (source build) |
 | Compare expected, assigned and observed paths | [Read-only diagnostics](docs/diagnostics.md) (source build) |
+| Check rank order without rebuilding a GPU image | [Split-Pod grants](docs/pod-groups.md#same-rails-wrong-rank-order) · [Visible CUDA order](docs/worker-access.md#which-cuda-ordinal-matches-each-rank) (source tools) |
 | Ask Kubernetes for a matched GPU and IB adapter | [Native DRA examples](docs/dra-scheduling.md) (no agent) |
 | Plan a placement test without changing the scheduler | [Rail comparison](docs/rail-comparison.md) · [Optional SHARP input](docs/sharp-leaves.md) (source tools) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |

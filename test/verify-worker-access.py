@@ -118,15 +118,18 @@ def registration_report(method, rank):
             'localRank': rank, 'topologyFile': 'matches_grant'}
 
 
-def invoke(binary, grant, env, expected, code=0, *, identity=None, registration=None):
+def invoke(binary, grant, env, expected, code=0, *, identity=None, registration=None, cuda_order=False):
     argv = [binary, '--grant', grant]
     if identity is not None:
         argv.extend(['--identity-dir', identity])
     if registration is not None:
         argv.extend(['--registration', registration])
+    if cuda_order:
+        argv.append('--cuda-order')
     result = subprocess.run(argv, env=env, capture_output=True, timeout=30, text=True)
     if result.returncode != code or result.stderr or json.loads(result.stdout) != expected:
         raise RuntimeError(f'wrong or non-private rank report: expected {expected}, exit {result.returncode}')
+    return json.loads(result.stdout)
 
 
 def check_packet(binary, grant, env, root):
@@ -201,13 +204,17 @@ def check_rank(checker, grant, root, mpi, driver_fixture):
     # Stand in for the external driver process, not the controller. No GPU,
     # verbs device, node inventory or coordinator is present in this test.
     probe.write_text(f'#!{sys.executable}\n' + '''import os, sys, time
-assert sys.argv[1:] == (['--registration', os.environ['EXPECT_REGISTRATION']]
-                        if 'EXPECT_REGISTRATION' in os.environ else [])
 assert os.environ['CUDA_VISIBLE_DEVICES'] == '7,6'
 expected = [
     '2 0 000c:00:00.0 GPU-00000001-0000-4000-8000-000000000008 0108:00:00.0 mlx5_ib7 1 000000000000006c',
     '2 1 000b:00:00.0 GPU-00000001-0000-4000-8000-000000000007 0107:00:00.0 mlx5_ib6 1 000000000000006b',
 ]
+if sys.argv[1:] == ['--cuda-order']:
+    assert sys.stdin.read() == chr(10).join(expected) + chr(10)
+    print(os.getenv('FIXTURE_RESPONSE', 'agco-order-v1 10'))
+    sys.exit(0)
+assert sys.argv[1:] == (['--registration', os.environ['EXPECT_REGISTRATION']]
+                        if 'EXPECT_REGISTRATION' in os.environ else [])
 assert sys.stdin.read() == expected[int(os.getenv('FIXTURE_ORDINAL') or os.environ['OMPI_COMM_WORLD_LOCAL_RANK'])] + chr(10)
 print('private-driver-warning', file=sys.stderr)
 time.sleep(float(os.getenv('FIXTURE_DELAY', '0')))
@@ -233,6 +240,15 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
     (ids / 'podUID').write_text('first-worker-1')
     invoke(binary, grant, remote, success, identity=ids)
     invoke(binary, grant, env, success, identity=ids)
+    candidate = {'status': 'candidate', 'scope': 'visible_gpu_order', 'localRank': 1, 'cudaOrdinals': [1, 0]}
+    invoke(binary, grant, remote, candidate, identity=ids, cuda_order=True)
+    invoke(binary, grant, remote, wrong, 1, cuda_order=True)
+    for reply in ('agco-access-v1 ok', 'agco-order-v1 00', 'agco-order-v1 12', 'agco-order-v1 /1',
+                  'agco-order-v1 0', 'agco-order-v1 10x', 'private-driver-output'):
+        invoke(binary, grant, env | {'FIXTURE_RESPONSE': reply},
+               {'status': 'unknown', 'reason': 'probe_unavailable'}, 1, cuda_order=True)
+    invoke(binary, grant, env | {'NCCL_TESTS_DEVICE': '1'},
+           {'status': 'unknown', 'reason': 'invalid_rank'}, 1, cuda_order=True)
     for key, name in (('AGCO_TRIAL_WORKLOAD', 'workload'), ('AGCO_TRIAL_INSTANCE', 'instance'),
                       ('AGCO_TRIAL_POD_UID', 'podUID')):
         # An inherited conflict (even a present empty value) cannot be
@@ -254,6 +270,7 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
         invoke(binary, scoped, env | response, registered, registration=method)
         other = 'dmabuf' if method == 'cuda-pointer' else 'cuda-pointer'
         unapproved = {'status': 'unknown', 'reason': 'registration_not_authorized'}
+        invoke(binary, scoped, env, unapproved, 1, cuda_order=True)
         invoke(binary, grant, env, unapproved, 1, registration=method)
         invoke(binary, scoped, env, unapproved, 1)
         invoke(binary, scoped, env, unapproved, 1, registration=other)
@@ -262,7 +279,9 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
         for marker in ('agco-access-v1 ok', f'agco-mr-v1 {other} ok', response['FIXTURE_RESPONSE'] + 'x'):
             invoke(binary, scoped, env | response | {'FIXTURE_RESPONSE': marker},
                    {'status': 'unknown', 'reason': 'probe_unavailable'}, 1, registration=method)
-    for option in (['--registration', 'auto'], ['--registration', 'dmabuf'] * 2):
+    for option in (['--registration', 'auto'], ['--registration', 'dmabuf'] * 2,
+                   ['--cuda-order'] * 2, ['--cuda-order', '--registration', 'dmabuf'],
+                   ['--registration', 'dmabuf', '--cuda-order']):
         result = subprocess.run([binary, '--grant', grant, *option], env=env, capture_output=True, timeout=10)
         if result.returncode != 2 or result.stdout or not result.stderr.startswith(b'usage: agco-access '):
             raise RuntimeError('unknown or repeated registration method accepted')
@@ -294,6 +313,26 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
         drivers = {'SCENARIO': 'matching', 'WORKER_FIXTURE': '1'}
         invoke(binary, grant, env | drivers, success)
         invoke(binary, grant, torch | drivers, success | {'localRank': 0})
+        # The user controls the existing mask; the checker reports only
+        # positions in it. Rehearse the launcher's change in this fixture.
+        original = ['6', '7']
+        for job, rank in ((env, 1), (torch, 0)):
+            reversed_job = job | drivers | {'CUDA_VISIBLE_DEVICES': ','.join(original)}
+            invoke(binary, grant, reversed_job, {'status': 'mismatch', 'reason': 'gpu_identity'}, 1)
+            report = invoke(binary, grant, reversed_job, candidate | {'localRank': rank}, cuda_order=True)
+            reordered = ','.join(original[i] for i in report['cudaOrdinals'])
+            corrected = reversed_job | {'CUDA_VISIBLE_DEVICES': reordered}
+            invoke(binary, grant, corrected, success | {'localRank': rank})
+            invoke(binary, grant, corrected, candidate | {'localRank': rank, 'cudaOrdinals': [0, 1]}, cuda_order=True)
+        for scenario, reason in [('count-mismatch', 'gpu_count'), ('duplicate-gpu', 'gpu_identity'),
+                                 ('other-uuid', 'gpu_identity')]:
+            invoke(binary, grant, env | drivers | {'SCENARIO': scenario},
+                   {'status': 'mismatch', 'reason': reason}, 1, cuda_order=True)
+        # A complete order is not evidence that the NIC opened.
+        denied = env | drivers | {'SCENARIO': 'open-denied'}
+        invoke(binary, grant, denied, candidate | {'cudaOrdinals': [0, 1]}, cuda_order=True)
+        invoke(binary, grant, denied, {'status': 'denied', 'reason': 'verbs_permission'}, 1)
+        print('PASS: CUDA order is a complete permutation; both ranks must recheck access after the launcher change')
         for fault, status, reason in [
             ('uuid-mismatch', 'mismatch', 'gpu_identity'), ('open-denied', 'denied', 'verbs_permission'),
             ('no-gids', 'unknown', 'port_identity_unverified'), ('zero-gid', 'unknown', 'port_identity_unverified'),
@@ -330,12 +369,20 @@ sys.exit(int(os.getenv('FIXTURE_EXIT', '0')))
             reports = [json.loads(line) for line in result.stdout.splitlines()]
             if sorted(reports, key=lambda x: x['localRank']) != expected:
                 raise RuntimeError('the launcher must check each local rank exactly once')
+            return reports
 
         expected = [success | {'localRank': 0}, success]
         launch_pair([grant], env, expected)
         launch_pair([grant, '--identity-dir', ids], remote, expected)
         print('PASS: real two-process Open MPI launcher with and without inherited identity, simulated hardware')
         if driver_fixture:
+            visible = ['6', '7']
+            reports = launch_pair([grant, '--identity-dir', ids, '--cuda-order'],
+                                  remote | {'CUDA_VISIBLE_DEVICES': ','.join(visible)},
+                                  [candidate | {'localRank': i} for i in (0, 1)])
+            mask = ','.join(visible[i] for i in reports[0]['cudaOrdinals'])
+            launch_pair([grant, '--identity-dir', ids], remote | {'CUDA_VISIBLE_DEVICES': mask}, expected)
+            print('PASS: two MPI ranks agree on the order and pass an independent access check after relaunch')
             for method, scoped in registration_grants(root).items():
                 launch_pair([scoped, '--identity-dir', ids, '--registration', method],
                             remote | {'EXPECT_METHOD': method}, [registration_report(method, i) for i in (0, 1)])

@@ -195,33 +195,88 @@ static int check_memory(CUdevice dev, struct ibv_context *ctx, enum method metho
     return result;
 }
 
-static int check_gpu(const struct grant *g, CUdevice *verified)
+static int gpu_count(int expected)
 {
     int count;
     if (cuInit(0) != CUDA_SUCCESS || cuDeviceGetCount(&count) != CUDA_SUCCESS)
         return CUDA_QUERY;
-    if (count != g->count)
-        return CUDA_COUNT;
+    return count == expected ? 0 : CUDA_COUNT;
+}
 
+struct visible_gpu {
     CUdevice dev;
     CUuuid uuid;
+    char pci[13];
+};
+
+static int read_gpu(int ordinal, struct visible_gpu *gpu)
+{
     char bus[32] = {0};
-    if (cuDeviceGet(&dev, g->ordinal) != CUDA_SUCCESS ||
-        cuDeviceGetUuid_v2(&uuid, dev) != CUDA_SUCCESS ||
-        cuDeviceGetPCIBusId(bus, sizeof(bus) - 1, dev) != CUDA_SUCCESS)
+    if (cuDeviceGet(&gpu->dev, ordinal) != CUDA_SUCCESS ||
+        cuDeviceGetUuid_v2(&gpu->uuid, gpu->dev) != CUDA_SUCCESS ||
+        cuDeviceGetPCIBusId(bus, sizeof(bus) - 1, gpu->dev) != CUDA_SUCCESS)
         return CUDA_QUERY;
     // Compare the entire BDF, including function. Accept zero-padded domains.
     char *bdf = strlen(bus) == 16 && !strncmp(bus, "0000", 4) ? bus + 4 : bus;
     for (char *c = bdf; *c; c++)
         *c = (char)tolower((unsigned char)*c);
-    if (!pci(bdf) || !memcmp(uuid.bytes, zero, sizeof(g->uuid)))
+    if (!pci(bdf) || !memcmp(gpu->uuid.bytes, zero, sizeof(zero)))
         return CUDA_QUERY;
-    if (strcmp(bdf, g->gpu_pci) || memcmp(uuid.bytes, g->uuid, sizeof(g->uuid)))
+    memcpy(gpu->pci, bdf, sizeof(gpu->pci));
+    return 0;
+}
+
+static bool matches_gpu(const struct visible_gpu *gpu, const struct grant *g)
+{
+    return !strcmp(gpu->pci, g->gpu_pci) && !memcmp(gpu->uuid.bytes, g->uuid, sizeof(g->uuid));
+}
+
+// One discovery pass over the caller's effective CUDA view. No context,
+// memory allocation, verbs access or changes to the visible device set.
+static int cuda_order(char *input, char order[9])
+{
+    struct grant rows[8] = {0};
+    int n = 0;
+    while (input) {
+        char *line = strsep(&input, "\n");
+        if (n >= 8 || !parse(line, &rows[n]) || rows[n].ordinal != n || rows[n].count != rows[0].count)
+            return INPUT;
+        n++;
+    }
+    if (n != rows[0].count)
+        return INPUT;
+    int result = gpu_count(n);
+    if (result)
+        return result;
+    for (int ordinal = 0; ordinal < n; ordinal++) {
+        struct visible_gpu gpu;
+        result = read_gpu(ordinal, &gpu);
+        if (result)
+            return result;
+        int rank = 0;
+        while (rank < n && !matches_gpu(&gpu, &rows[rank]))
+            rank++;
+        if (rank == n || order[rank])
+            return GPU_ID;
+        order[rank] = (char)('0' + ordinal);
+    }
+    return 0;
+}
+
+static int check_gpu(const struct grant *g, CUdevice *verified)
+{
+    struct visible_gpu gpu;
+    int result = gpu_count(g->count);
+    if (!result)
+        result = read_gpu(g->ordinal, &gpu);
+    if (result)
+        return result;
+    if (!matches_gpu(&gpu, g))
         return GPU_ID;
-    *verified = dev;
+    *verified = gpu.dev;
     // Preserve the old GPU-only check. For registration, wait until the
     // assigned adapter, endpoint and active port have all been checked.
-    return g->method == BASIC ? check_memory(dev, NULL, BASIC) : 0;
+    return g->method == BASIC ? check_memory(gpu.dev, NULL, BASIC) : 0;
 }
 
 static int check_port(struct ibv_context *ctx, const struct grant *g)
@@ -300,21 +355,22 @@ int main(int argc, char **argv)
 {
     struct grant g = {.gid.raw = {0xfe, 0x80}};
     const char *ok = "agco-access-v1 ok\n";
+    bool order_only = argc == 2 && !strcmp(argv[1], "--cuda-order");
     if (argc == 3 && !strcmp(argv[1], "--registration") && !strcmp(argv[2], "cuda-pointer")) {
         g.method = CUDA_POINTER;
         ok = "agco-mr-v1 cuda-pointer ok\n";
     } else if (argc == 3 && !strcmp(argv[1], "--registration") && !strcmp(argv[2], "dmabuf")) {
         g.method = DMA_BUF;
         ok = "agco-mr-v1 dmabuf ok\n";
-    } else if (argc != 1) {
+    } else if (argc != 1 && !order_only) {
         return INPUT;
     }
-    char line[128];
-    size_t n = fread(line, 1, sizeof(line), stdin);
+    char line[8 * 128];
+    size_t n = fread(line, 1, order_only ? sizeof(line) : 128, stdin);
     if (!feof(stdin) || ferror(stdin) || !n || line[n - 1] != '\n' || memchr(line, 0, n))
         return INPUT;
     line[n - 1] = 0;
-    if (!parse(line, &g))
+    if (!order_only && !parse(line, &g))
         return INPUT;
     // rdma-core can suppress EIO during destruction. Do not change these
     // settings or claim registration and release under an ambiguous policy.
@@ -326,10 +382,21 @@ int main(int argc, char **argv)
     int reply = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
     if (reply < 0 || !freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr))
         return CLEANUP;
-    CUdevice gpu;
-    int result = check_gpu(&g, &gpu);
-    if (!result)
-        result = check_nic(&g, gpu);
+    char ordered[sizeof("agco-order-v1 01234567\n")];
+    int result;
+    if (order_only) {
+        char order[9] = {0};
+        result = cuda_order(line, order);
+        if (!result) {
+            snprintf(ordered, sizeof(ordered), "agco-order-v1 %s\n", order);
+            ok = ordered;
+        }
+    } else {
+        CUdevice gpu;
+        result = check_gpu(&g, &gpu);
+        if (!result)
+            result = check_nic(&g, gpu);
+    }
     if (!result && write(reply, ok, strlen(ok)) != (ssize_t)strlen(ok))
         result = CLEANUP;
     close(reply);

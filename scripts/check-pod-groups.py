@@ -119,12 +119,20 @@ def write_access_file(request, deadline, now, path, registration):
     return False
 
 
-def check(request, now, output, registration):
+def check(request, now, output, registration, suggest_order):
     leaves = compare_at(request, now, allow_rail_only=True)
     if leaves['status'] not in ('match', 'different', 'rail_only'):
         return leaves  # A down link and missing evidence can both be true.
     leaf_status = 'unknown' if leaves['status'] == 'rail_only' else leaves['status']
     result = check_groups(request, leaves, now) | {'leafStatus': leaf_status}
+    if suggest_order and result.get('reason') == 'rank_rail_mismatch':
+        # Every role has its full set of rails. Map desired local ranks back
+        # to positions in this exact grant, not to CUDA or NIC ordinals.
+        if datetime.now(timezone.utc) >= timestamp(leaves['expiresAt']):
+            return unknown('expired_allocation')
+        result['expiresAt'] = leaves['expiresAt']
+        for conflict in result['conflicts']:
+            conflict['gpuPositions'] = [conflict['assigned'].index(r) for r in conflict['expected']]
     if output is not None and result['status'] == 'aligned':
         # check_grants shortened the deadline for every member of every role.
         if not write_access_file(request, timestamp(leaves['expiresAt']), now, output, registration):
@@ -135,16 +143,17 @@ def check(request, now, output, registration):
 if __name__ == '__main__':
     try:
         output = registration = None
+        suggest_order = sys.argv[1:] == ['--suggest-rank-order']
         if len(sys.argv) in (3, 5) and sys.argv[1] == '--access-file' and not sys.argv[2].startswith('-'):
             output = Path(sys.argv[2])
             if len(sys.argv) == 5:
                 if sys.argv[3] != '--registration' or sys.argv[4] not in ('cuda-pointer', 'dmabuf'):
                     raise ValueError('invalid registration option')
                 registration = sys.argv[4]
-        elif len(sys.argv) != 1:
+        elif len(sys.argv) != 1 and not suggest_order:
             raise ValueError('invalid invocation')
         request = read_input(sys.stdin.buffer)
-        result = check(request, datetime.now(timezone.utc), output, registration)
+        result = check(request, datetime.now(timezone.utc), output, registration, suggest_order)
     except OSError:
         result = unknown('access_file_unavailable')
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, RecursionError):

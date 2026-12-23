@@ -52,6 +52,57 @@ def unknown(request, reason):
     expect(request, dict(status='unknown', reason=reason, leafStatus='different'), 1)
 
 
+def suggest(request):
+    result = subprocess.run(COMMAND + ['--suggest-rank-order'], input=json.dumps(request),
+                            text=True, capture_output=True, timeout=10)
+    if result.returncode != 1 or result.stderr:
+        raise RuntimeError('a proposed rank order must not pass the allocation check')
+    return json.loads(result.stdout)
+
+
+def check_rank_order(request):
+    # A cycle (unlike a swap) catches a map used in the wrong direction.
+    data = deepcopy(request)
+    a, b = data['groups']
+    a['requiredRails'].append(b['requiredRails'].pop(0))
+    for x, y in zip(a['grants'], b['grants'], strict=True):
+        for key in ('gpuPCI', 'gpuUUIDs', 'nicPCI', 'nicGUIDs'):
+            x[key].append(y[key].pop(0 if key.startswith('gpu') else 1))
+    target = a['grants'][0]
+    for key in ('gpuPCI', 'gpuUUIDs'):
+        target[key].append(target[key].pop(0))
+    a['grants'].reverse()
+    data['workers'].reverse()
+    data['requiredRails'].reverse()
+    data['groups'].reverse()
+    conflict, = suggest(data)['conflicts']
+    if conflict != dict(host=1, group=1, expected=[3, 2, 1], assigned=[2, 1, 3], gpuPositions=[2, 0, 1]):
+        raise RuntimeError('expected source positions, not rail numbers or the inverse permutation')
+    expired = deepcopy(data)
+    expired['groups'][0]['grants'][0]['observedAt'] = (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat()
+    if suggest(expired) != dict(status='unknown', leafStatus='different', reason='expired_allocation'):
+        raise RuntimeError('an expired grant in an unaffected role must suppress advice')
+    for key in ('gpuPCI', 'gpuUUIDs'):
+        target[key] = [target[key][i] for i in conflict['gpuPositions']]
+    expect(data, dict(status='aligned', leafStatus='different', hosts=2, pods=4, railsPerHost=4, railsPerPod=[1, 3]))
+
+    # A different Pod has the wrong *set*. No partial suggestion for anyone.
+    mixed = deepcopy(request)
+    for group in mixed['groups']:
+        for key in ('gpuPCI', 'gpuUUIDs'):
+            group['grants'][0][key].reverse()
+    left, right = [g['grants'][1] for g in mixed['groups']]
+    for key in ('gpuPCI', 'gpuUUIDs', 'nicPCI', 'nicGUIDs'):
+        left[key], right[key] = right[key], left[key]
+    report = suggest(mixed)
+    if report['reason'] != 'rail_set_mismatch' or any('gpuPositions' in c for c in report['conflicts']):
+        raise RuntimeError('a missing rail cannot be repaired by reordering GPUs')
+    right['peerPodUIDs'] = ['old-pod']
+    if suggest(mixed) != dict(status='unknown', leafStatus='different', reason='unverified_pods'):
+        raise RuntimeError('an unverified peer yielded a rank order')
+    print('PASS: rank-order advice preserves the allocation and cannot fix a missing rail')
+
+
 def check_partition(request):
     first, second = request['groups']
     for groups in ([first], [first, second | {'role': first['role']}], [first, second | {'role': 'unknown'}],
@@ -169,6 +220,8 @@ def check_cli(request):
     expired = deepcopy(malformed)
     expired['workers'][1]['evidence']['expiresAt'] = '2020-01-01T00:00:00Z'
     for raw, args in [(valid, ['--private-option', 'private-value']),
+                      (valid, ['--suggest-rank-order', '--access-file', 'private-value']),
+                      (valid, ['--suggest-rank-order'] * 2),
                       (json.dumps(malformed).encode(), []), (json.dumps(expired).encode(), []),
                       (b'{"private":', []), (b'{"workload":"private",' + valid[1:], []), (b'\xff', []),
                       (b'null', []), (json.dumps(request | {'groups': None}).encode(), [])]:
@@ -195,6 +248,16 @@ def check(agent, request):
         remote[key].reverse()
     expect(reversed_gpu, dict(status='mismatch', reason='rank_rail_mismatch', leafStatus='different',
                               conflicts=[dict(host=1, group=1, expected=[2, 3], assigned=[3, 2])]), 1)
+    expiry = (datetime.now(timezone.utc) + timedelta(seconds=45)).isoformat()
+    reversed_gpu['groups'][0]['grants'][0]['expiresAt'] = expiry
+    advice = suggest(reversed_gpu)
+    if advice != dict(status='mismatch', reason='rank_rail_mismatch', leafStatus='different',
+                      expiresAt=expiry, conflicts=[dict(host=1, group=1, expected=[2, 3], assigned=[3, 2],
+                                                       gpuPositions=[1, 0])]):
+        raise RuntimeError('expected the same two local pairs in rail order, bounded by the whole cohort')
+    for key in ('gpuPCI', 'gpuUUIDs'):
+        remote[key] = [remote[key][i] for i in advice['conflicts'][0]['gpuPositions']]
+    expect(reversed_gpu, aligned)
 
     # The same four pairs are allocated, but to the wrong peer Pods on host two.
     swapped = deepcopy(request)
@@ -207,6 +270,7 @@ def check(agent, request):
     b['peerPodUIDs'] = ['retired']
     unknown(swapped, 'unverified_pods')  # A mismatch needs current evidence from every role.
     print('PASS: a correct host-wide allocation cannot hide swapped peers or reversed local ranks')
+    check_rank_order(request)
     check_partition(request)
     check_grants(request)
     check_single(agent, request)

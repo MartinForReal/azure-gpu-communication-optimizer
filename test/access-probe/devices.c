@@ -15,7 +15,7 @@ static bool scenario(const char *name)
     return value && !strcmp(value, name);
 }
 
-// The split-Pod fixture has two visible devices in reverse host order.
+// The split-Pod fixture normally has two visible devices in reverse host order.
 // These are simulated driver answers, independent of the grant on stdin.
 static const struct worker_pair {
     const char *gpu, *hca, *endpoint;
@@ -23,6 +23,7 @@ static const struct worker_pair {
 } worker_pairs[] = {
     {"000C:00:00.0", "mlx5_ib7", "/sys/devices/pci0108:00/0108:00:00.0", 8, 0x6c},
     {"000B:00:00.0", "mlx5_ib6", "/sys/devices/pci0107:00/0107:00:00.0", 7, 0x6b},
+    {"000A:00:00.0", "mlx5_ib5", "/sys/devices/pci0106:00/0106:00:00.0", 6, 0x6a},
 };
 static const struct worker_pair *pair;
 static unsigned char worker;
@@ -94,6 +95,8 @@ CUresult cuInit(unsigned int flags)
 CUresult cuDeviceGetCount(int *count)
 {
     *count = scenario("count-mismatch") || scenario("single") ? 1 : scenario("all") ? 8 : 2;
+    if (scenario("cycle"))
+        *count = 3;
     return scenario("count") ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
 }
 
@@ -103,11 +106,13 @@ CUresult cuDeviceGet(CUdevice *dev, int ordinal)
     if (getenv("WORKER_FIXTURE")) {
         const char *mask = getenv("CUDA_VISIBLE_DEVICES");
         const char *host = getenv("WORKER_FIXTURE");
-        if (!mask || strcmp(mask, "7,6") || ordinal < 0 || ordinal > 1 ||
+        bool cycle = scenario("cycle");
+        if (!mask || (cycle ? strcmp(mask, "6,5,7") : (strcmp(mask, "7,6") && strcmp(mask, "6,7"))) ||
+            ordinal < 0 || ordinal >= (cycle ? 3 : 2) ||
             (strcmp(host, "1") && strcmp(host, "2")))
             return CUDA_ERROR_INVALID_DEVICE;
         worker = host[0] - '0';
-        pair = &worker_pairs[ordinal];
+        pair = &worker_pairs[scenario("duplicate-gpu") ? 0 : '7' - mask[2 * ordinal]];
         return CUDA_SUCCESS;
     }
     int expected = scenario("single") ? 0 : scenario("all") ? 7 : 1;
@@ -120,7 +125,7 @@ CUresult cuDeviceGetUuid_v2(CUuuid *id, CUdevice dev)
         id->bytes[i] = i * 17;
     if (pair)
         *id = (CUuuid){.bytes = {[3] = worker, [6] = 0x40, [8] = (char)0x80, [15] = pair->uuid_tail}};
-    if (scenario("uuid-mismatch"))
+    if (scenario("uuid-mismatch") || (scenario("other-uuid") && pair == &worker_pairs[0]))
         id->bytes[15] ^= 1;
     if (scenario("zero-uuid-reply"))
         memset(id, 0, sizeof(*id));

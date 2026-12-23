@@ -122,7 +122,7 @@ func topologyFile(digest string) string {
 	return "matches_grant"
 }
 
-// The only child protocol is a fixed success record and static error codes.
+// The child protocol is a bounded success record and static error codes.
 // Never relay provider diagnostics, identifiers or a driver environment dump.
 type failure struct{ status, reason string }
 
@@ -165,14 +165,39 @@ func (r *reply) Write(b []byte) (int, error) {
 	return r.data.Write(b)
 }
 
-func probe(g grant, ordinal int) failure {
+// The order-only reply contains one single-digit CUDA ordinal per granted
+// pair, in intended local rank order. Never accept a prefix or partial map.
+const orderPrefix = "agco-order-v1 "
+
+func decodeOrder(data string, order []int) bool {
+	values, ok := strings.CutPrefix(data, orderPrefix)
+	if !ok || len(values) != len(order)+1 || values[len(order)] != '\n' {
+		return false
+	}
+	var used [8]bool
+	for i := range order {
+		ordinal := int(values[i] - '0')
+		if ordinal >= len(order) || used[ordinal] {
+			return false
+		}
+		used[ordinal] = true
+		order[i] = ordinal
+	}
+	return true
+}
+
+func probe(g grant, ordinal int, order []int) failure {
 	unavailable := failure{"unknown", "probe_unavailable"}
 	self, err := os.Executable()
 	if err != nil {
 		return unavailable
 	}
-	p := g.Pairs[ordinal]
-	line := fmt.Sprintf("%d %d %s %s %s %s %d %s\n", len(g.Pairs), ordinal, p.GPU, p.UUID, p.NIC, p.Adapter, p.Port, p.GUID)
+	var input strings.Builder
+	for i, p := range g.Pairs {
+		if order != nil || i == ordinal {
+			fmt.Fprintf(&input, "%d %d %s %s %s %s %d %s\n", len(g.Pairs), i, p.GPU, p.UUID, p.NIC, p.Adapter, p.Port, p.GUID)
+		}
+	}
 	deadline := time.Now().Add(20 * time.Second)
 	if end := time.UnixMilli(g.Expires); end.Before(deadline) {
 		deadline = end
@@ -185,9 +210,13 @@ func probe(g grant, ordinal int) failure {
 		args = []string{"--registration", g.Registration}
 		want = "agco-mr-v1 " + g.Registration + " ok\n"
 	}
-	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(self), "agco-access-probe"), args...)
-	cmd.Stdin = strings.NewReader(line)
 	output := reply{limit: len(want)}
+	if order != nil {
+		args = []string{"--cuda-order"}
+		output.limit = len(orderPrefix) + len(order) + 1
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(filepath.Dir(self), "agco-access-probe"), args...)
+	cmd.Stdin = strings.NewReader(input.String())
 	cmd.Stdout = &output
 	cmd.WaitDelay = time.Second
 	err = cmd.Run()
@@ -203,7 +232,14 @@ func probe(g grant, ordinal int) failure {
 	if timedOut {
 		return failure{"unknown", "probe_timeout"}
 	}
-	if err != nil || output.data.String() != want {
+	if err != nil {
+		return unavailable
+	}
+	if order != nil {
+		if !decodeOrder(output.data.String(), order) {
+			return unavailable
+		}
+	} else if output.data.String() != want {
 		return unavailable
 	}
 	return failure{}
@@ -261,7 +297,10 @@ func run(args []string) int {
 		return 0
 	}
 	var identityDir, method string
-	if n := len(args); n >= 4 && args[n-2] == "--registration" && registrationMethod(args[n-1]) {
+	orderOnly := len(args) >= 3 && args[len(args)-1] == "--cuda-order"
+	if orderOnly {
+		args = args[:len(args)-1]
+	} else if n := len(args); n >= 4 && args[n-2] == "--registration" && registrationMethod(args[n-1]) {
 		method = args[n-1]
 		args = args[:n-2]
 	}
@@ -270,7 +309,7 @@ func run(args []string) int {
 		args = args[:2]
 	}
 	if len(args) != 2 || args[0] != "--grant" {
-		fmt.Fprintln(os.Stderr, "usage: agco-access --grant FILE [--identity-dir DIR] [--registration dmabuf|cuda-pointer] | --version")
+		fmt.Fprintln(os.Stderr, "usage: agco-access --grant FILE [--identity-dir DIR] [--cuda-order | --registration dmabuf|cuda-pointer] | --version")
 		return 2
 	}
 	var g grant
@@ -297,7 +336,11 @@ func run(args []string) int {
 	if ordinal < 0 {
 		return fail("invalid_rank")
 	}
-	outcome := probe(g, ordinal)
+	var order []int
+	if orderOnly {
+		order = make([]int, len(g.Pairs))
+	}
+	outcome := probe(g, ordinal, order)
 	if outcome.status != "" {
 		// A v2 timeout can interrupt registration or release. Do not mask
 		// that risk as an expired input. Preserve v1 expiry precedence.
@@ -306,6 +349,14 @@ func run(args []string) int {
 		}
 		fmt.Printf("{\"status\":%q,\"reason\":%q}\n", outcome.status, outcome.reason)
 		return 1
+	}
+	if orderOnly {
+		if time.Now().UnixMilli() >= g.Expires {
+			return fail("invalid_window")
+		}
+		encoded, _ := json.Marshal(order)
+		fmt.Printf("{\"status\":\"candidate\",\"scope\":\"visible_gpu_order\",\"localRank\":%d,\"cudaOrdinals\":%s}\n", ordinal, encoded)
+		return 0
 	}
 	topologyStatus := topologyFile(g.Profile)
 	if time.Now().UnixMilli() >= g.Expires {

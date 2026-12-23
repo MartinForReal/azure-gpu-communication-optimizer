@@ -70,16 +70,46 @@ static ncclResult_t rings(ncclTopoSystem* system) {
   return ncclSuccess;
 }
 
-static ncclResult_t inspect(ncclTopoSystem* system, bool ring) {
+// Model channel 0 for matching-position P2P sends to eight remote peers,
+// not the ring graph. Only the peer NVML indices are supplied. As in
+// transport/net.cc the receive choice uses the local rank as its peer.
+static ncclResult_t peerPaths(ncclTopoSystem* system) {
+  ncclPeerInfo peers[16] = {};
+  ncclComm comm = {};
+  comm.topo = system;
+  comm.peerInfo = peers;
+  comm.nRanks = 16;
+  for (int g = 0; g < 8; ++g) {
+    const auto& gpu = system->nodes[GPU].nodes[g].gpu;
+    int r = gpu.rank;
+    if (r < 0 || r >= 8) return ncclInvalidArgument;
+    comm.rank = r;
+    peers[r].nvmlDev = gpu.dev;
+    peers[8 + r].nvmlDev = r;
+    int send, receive, proxy, local;
+    NCCLCHECK(ncclTopoGetNetDev(&comm, r, nullptr, 0, 8 + r, nullptr, &send, &proxy));
+    NCCLCHECK(ncclTopoGetNetDev(&comm, r, nullptr, 0, r, nullptr, &receive, &local));
+    if (local != r) return ncclInternalError;
+    printf("%d %d %d %d %d\n", r, gpu.dev, send, proxy, receive);
+  }
+  return ncclSuccess;
+}
+
+enum class Model { Paths, Ring, Pairing, Pxn, PxnRing, Peer };
+
+static ncclResult_t inspect(ncclTopoSystem* system, Model model) {
+  bool switched = model == Model::Ring || model == Model::Peer;
   const auto& nvs = system->nodes[NVS];
   if (system->nHosts != 1 || system->nodes[GPU].count != 8 || system->nodes[NET].count != 8 ||
-      nvs.count != (ring ? 1 : 0) || (ring && nvs.nodes[0].nlinks != 8)) {
+      nvs.count != (switched ? 1 : 0) || (switched && nvs.nodes[0].nlinks != 8)) {
     fprintf(stderr, "Expected one host, eight GPUs, eight NETs and %s\n",
-            ring ? "one NVSwitch connected to all eight GPUs" : "no NVSwitch");
+            switched ? "one NVSwitch connected to all eight GPUs" : "no NVSwitch");
     return ncclInvalidArgument;
   }
+  if (model == Model::Peer) system->inter = 1;
   NCCLCHECK(ncclTopoComputePaths(system, nullptr));
-  if (ring) return rings(system);
+  if (model == Model::Ring) return rings(system);
+  if (model == Model::Peer) return peerPaths(system);
   for (int g = 0; g < system->nodes[GPU].count; ++g) {
     int locals[NCCL_TOPO_MAX_NODES], count, distance;
     int dev, rank = system->nodes[GPU].nodes[g].gpu.rank;
@@ -177,8 +207,6 @@ static ncclResult_t inspectPxn(ncclTopoSystem* system, bool ring) {
   return ncclSuccess;
 }
 
-enum class Model { Paths, Ring, Pairing, Pxn, PxnRing };
-
 static ncclResult_t run(const char* path, Model model) {
   ncclXml* xml = nullptr;
   ncclTopoSystem* system = nullptr;
@@ -189,7 +217,7 @@ static ncclResult_t run(const char* path, Model model) {
   if (result == ncclSuccess) {
     if (model == Model::Pxn || model == Model::PxnRing) result = inspectPxn(system, model == Model::PxnRing);
     else if (model == Model::Pairing) result = inspectPairing(system);
-    else result = inspect(system, model == Model::Ring);
+    else result = inspect(system, model);
   }
   if (system) ncclTopoFree(system);
   return result;
@@ -197,6 +225,7 @@ static ncclResult_t run(const char* path, Model model) {
 
 int main(int argc, char** argv) {
   if (argc == 2) return run(argv[1], Model::Paths) != ncclSuccess;
+  if (argc == 3 && !strcmp(argv[2], "peer")) return run(argv[1], Model::Peer) != ncclSuccess;
   if (argc == 3 && !strcmp(argv[2], "pairing")) return run(argv[1], Model::Pairing) != ncclSuccess;
   if (argc == 3 && !strcmp(argv[2], "pxn")) return run(argv[1], Model::Pxn) != ncclSuccess;
   if (argc == 3 && !strcmp(argv[2], "pxn-ring")) return run(argv[1], Model::PxnRing) != ncclSuccess;

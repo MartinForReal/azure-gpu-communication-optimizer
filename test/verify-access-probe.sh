@@ -36,12 +36,14 @@ grant='2 1 0001:ab:00.0 GPU-00112233-4455-6677-8899-aabbccddeeff 0002:bc:00.1 ml
 printf 'agco-access-v1 ok\n' >"$work/ok"
 printf 'agco-mr-v1 cuda-pointer ok\n' >"$work/cuda-pointer"
 printf 'agco-mr-v1 dmabuf ok\n' >"$work/dmabuf"
+printf 'agco-order-v1 201\n' >"$work/order"
 checks=0
 check() {
     scenario=$1 expected=$2 input=${3-"$grant\n"}
     shift 2
     if [ "$#" -gt 0 ]; then shift; fi
     status=0 method=ok
+    if [ "${1-}" = --cuda-order ]; then method=order; fi
     if [ "${1-}" = --registration ] && [ "$#" -eq 2 ]; then method=$2; fi
     printf '%b' "$input" | SCENARIO=$scenario EXPECT_METHOD=$method "$work/fixture" "$@" >"$work/out" 2>"$work/err" || status=$?
     if [ "$status" -ne "$expected" ] || [ -s "$work/err" ] ||
@@ -138,6 +140,20 @@ check guid 20
 check other-guid 20 "${grant% *} 0123456789abcdee\n"
 echo "PASS: $checks synthetic access probe cases (no hardware)"
 checks=0
+# Each row is a grant position, not the observed CUDA ordinal. The fixture
+# exposes devices in order B,C,A, so an A,B,C launch needs ordinals 2,0,1.
+(
+    export WORKER_FIXTURE=1 CUDA_VISIBLE_DEVICES=6,5,7
+    a='3 0 000c:00:00.0 GPU-00000001-0000-4000-8000-000000000008 0108:00:00.0 mlx5_ib7 1 000000000000006c'
+    b='3 1 000b:00:00.0 GPU-00000001-0000-4000-8000-000000000007 0107:00:00.0 mlx5_ib6 1 000000000000006b'
+    c='3 2 000a:00:00.0 GPU-00000001-0000-4000-8000-000000000006 0106:00:00.0 mlx5_ib5 1 000000000000006a'
+    check cycle 0 "$a\n$b\n$c\n" --cuda-order
+    check cycle 10 "$a\n$b\n" --cuda-order
+    check cycle 10 "$a\n$c\n$b\n" --cuda-order
+    check cycle 10 "$a\n$b\n$c\n$c\n" --cuda-order
+    check cycle 13 "$a\n$b\n3 2 000a:00:00.1 ${c#*00.0 }\n" --cuda-order
+    echo "PASS: $checks rank-order cases including a three-GPU permutation and a changed PCI function"
+)
 check pointer 0 "$grant\n" --registration cuda-pointer
 check export 0 "$grant\n" --registration dmabuf
 RDMAV_ALLOW_DISASSOC_DESTROY=1 check masked-cleanup 30 "$grant\n" --registration dmabuf

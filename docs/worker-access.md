@@ -223,13 +223,58 @@ multi-GPU Pod. Keep the same mapping for the actual application and verify it
 again in its logs. The [pinned benchmark](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/control_mpi.h#L22-L38)
 computes its own local index from host identities.
 
+### Which CUDA ordinal matches each rank?
+
+**When the grant is correct but `--grant` reports `gpu_identity`, check the
+order before reallocating.** Use the matching pair of staged tools from
+this source build, a v1 access file and the same identity method as above.
+Run once per local rank, in a separate launcher step. No image edits, shell
+inside the worker or changes to device permissions are needed.
+
+```sh
+/opt/agco-access/agco-access --grant /run/assignment/access.json --cuda-order
+```
+
+```json
+{"status":"candidate","scope":"visible_gpu_order","localRank":0,"cudaOrdinals":[1,0]}
+```
+
+The probe matches **every** visible GPU's PCI address and full UUID to the
+ordered assignment. Here local rank 0 needs the GPU currently at CUDA ordinal
+1, and rank 1 needs ordinal 0. These are positions in this process's view,
+not node device IDs, NIC numbers or the [operator's input positions](pod-groups.md#same-rails-wrong-rank-order).
+Do not apply the two permutations in succession. The worker result already
+uses the approved rank order as its target.
+
+1. Require the same complete permutation on all ranks of each Pod. Stop on a
+   mismatch, missing rank, expired input, singleton mask in a multi-GPU Pod or
+   different device set. An identity permutation needs no change.
+2. If the launcher owns the order, test the **same** full GPU UUIDs in the
+   approved order for every rank on that worker, before starting new CUDA
+   processes. For example, a verified `B,A` view becomes `A,B` for `[1,0]`.
+   Use the full UUIDs, not the letters or `1,0` as a new mask.
+   [CUDA enumerates visible devices in list order](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices).
+   Never broaden a mask, override a provider's policy or broadcast one
+   worker's UUIDs to peers. If you cannot control the launcher, stop here.
+3. Revalidate live identity, assignments and expiry. Rerun the ordinary
+   `--grant` on **all** ranks and verify application bindings. An order-only
+   exit 0 is **not** a device access pass: it does not open the NIC, test GPU
+   memory, read XML or register memory. Do not combine it with `--registration`.
+
+For a separate rank-order experiment hold node placement, GPU and NIC sets,
+XML and workload fixed. Record actual communicating peers, send proxies,
+channel ports, traffic, correctness and job times. Restore the original
+launcher order on regression. The [NCCL host model](../VALIDATION.md#peer-rank-order)
+shows why the effect can vary. Do not mix this change into an XML, placement
+or fixed-port A/B comparison.
+
 ## 4. Interpret the result
 
 ```json
 {"status":"accessible","scope":"local_devices","localRank":1,"topologyFile":"matches_grant"}
 ```
 
-- Exit 0: the rank's CUDA device count, selected PCI address and UUID matched.
+- Ordinary `--grant` exit 0: the rank's CUDA device count, selected PCI address and UUID matched.
   The probe retained a [CUDA primary context](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__PRIMARY__CTX.html),
   wrote and read back a byte, then released resources. It opened the exact
   verbs adapter, matched its PCI endpoint and verified native active IB port 1
