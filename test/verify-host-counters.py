@@ -17,17 +17,19 @@ reporting = runpy.run_path(str(Path(__file__).with_name('verify-reporting.py')))
 SKU = reporting['SKU']
 
 
-def hosts(root, agent, env):
+def hosts(root, agent, env, template):
     # Each host has a full synthetic NDv5 PCI tree. Each immutable worker
     # sees only two pairs and neither counter, even with the IB link active.
     result = []
-    for i in (1, 2):
+    for i, worker in enumerate(template['workers'], 1):
         host = root / f'private-host-{i}'
         reporting['fixture'](host)
+        inventory = worker['pciMap']['devices']
         for file in host.glob('proc/*/information'):
-            file.write_text(file.read_text().replace('GPU-00000000-', f'GPU-0000000{i}-'))
+            file.write_text('GPU UUID: ' + inventory[file.parent.name]['uuid'])
         for gid in host.glob('sys/bus/pci/devices/*/infiniband/*/ports/1/gids/0'):
-            gid.write_text(gid.read_text().replace('fe80::', f'fe80::{i}:'))
+            guid = inventory[gid.parents[5].name]['ports'][0]['guid']
+            gid.write_text(f'fe80::{int(guid, 16):x}')
         reader = trial['executable'](host / 'agent', f'''import os, sys
 os.execv({str(agent)!r}, ['agent', '--sysfs', {str(host / 'sys')!r},
          '--gpu-proc', {str(host / 'proc')!r}, *sys.argv[1:]])
@@ -39,12 +41,12 @@ os.execv({str(agent)!r}, ['agent', '--sysfs', {str(host / 'sys')!r},
         for device in view['devices'].values():
             for port in device.get('ports', []):
                 del port['txBytes'], port['rxBytes']
-        result.append(dict(host=host, pciMap=view, grant=dict(instance=host.name, podUID=f'private-pod-{i}')))
+        result.append(dict(host=host, pciMap=view, grant=deepcopy(worker['grant'])))
     return result
 
 
 def capture(root, workers, env, pattern):
-    samples = root / f'private-{pattern}'
+    samples = root / f'private-{pattern}-samples'
     samples.mkdir()
     collective = pattern.startswith('xml-')
     for worker in workers:
@@ -72,7 +74,10 @@ def capture(root, workers, env, pattern):
 
 def check(agent, root):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
-    workers = hosts(root, agent, env)
+    example = trial['PYTHON'] + [trial['ROOT'] / 'test/verify-reporting.py', agent, '--example', '--aligned']
+    template = json.loads(call(example, env).stdout)
+    workers = hosts(root, agent, env, template)
+    grant_a = peers['save_cohort'](root, template, 'rotated')
     control, a = capture(root, workers, env, 'rotated')
     inspect = TRIAL + ['inspect', *control]
     if json.loads(call(inspect, env, 1).stdout)['status'] == 'observed':
@@ -82,6 +87,7 @@ def check(agent, root):
             or [w['peerVolume']['txBytes'] for w in report['workers']] != [671088640, 671088640]):
         raise RuntimeError('expected host TX on the two selected ports, not GPU or send counts')
     print('PASS: full host PCI observations joined to a two-pair Pod with no readable IB counters')
+    grant_b = peers['save_cohort'](root, template, 'matched')
     candidate, b = capture(root, workers, env, 'matched')
     pair = TRIAL + ['pair', '--peers', '--control', *control, '--candidate', *candidate[::-1]]
     command = pair + ['--host-counters', a, b]
@@ -94,6 +100,17 @@ def check(agent, root):
     failure(pair, env, 'host_samples_required')
     failure(pair + ['--host-counters', b, a], env, 'invalid_host_sample')
     print('PASS: host-backed peer comparison in rank order; absent or exchanged samples cannot earn a time')
+    mapped = command + ['--peer-cohorts', grant_a, grant_b]
+    joined = json.loads(call(mapped, env).stdout)
+    if (joined['peerRails']['rankRailIndexes'] != [0, 1, 0, 1] or joined['counterSource'] != 'host'
+            or joined['rows'] != result['rows']):
+        raise RuntimeError('independent operator map changed the timing or lost the source')
+    # The worker finished but the authorization did not cover the host read.
+    expired = json.loads(grant_b.read_text())
+    expired['workers'][0]['grant']['expiresAt'] = json.loads((b / 'after-0.json').read_text())['startedAt']
+    with edited({grant_b: expired}):
+        failure(mapped, env, 'unverified_peer_grant')
+    print('PASS: optional peer grants cover the full operator window, not just the child lifetimes')
     check_continuity(command, b, env)
     negative_controls(command, candidate, a, b, env)
     # Exercise the other benchmark and reverse the chronological order.

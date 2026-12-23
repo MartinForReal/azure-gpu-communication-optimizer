@@ -202,6 +202,13 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   and XML. Use checked out-of-place time, never dense bus bandwidth. A
   complete proxy join is allowed here, not in direct AllReduce comparisons.
   Keep the single-worker control and CPU rehearsal separate from network timing.
+  The optional `pair --peers --peer-cohorts` join requires two fresh private
+  assignments valid throughout their respective sample windows. Check the
+  granted GPU order and IB identities against the actual ranks and ports.
+  Report each rank's paired rail separately from each directed setup's two
+  endpoint rails, including a resolved proxy. Compare whole-port counters
+  once, not once per channel. Preserve unknown first switches and known
+  cross-rail outcomes. Omit the join without operator evidence.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 

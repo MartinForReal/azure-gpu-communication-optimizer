@@ -288,9 +288,10 @@ def fingerprint(value):
 def placement_id(request):
     # Stable across attempt IDs, Pod replacement and timestamps. Do not compare
     # leaf names outside the same authority, fabric, inventory generation and rail.
+    # A rail-only replay binds absent leaves as null, never as a leaf match.
     scope = {k: request[k] for k in ('authority', 'generation', 'fabric', 'requiredRails')}
     scope['leaves'] = {
-        w['instance']: {p['rail']: (p['pci'], p['guid'], p['number'], p['leaf'])
+        w['instance']: {p['rail']: (p['pci'], p['guid'], p['number'], p.get('leaf'))
                         for p in w['evidence']['ports'] if p['rail'] in request['requiredRails']}
         for w in request['workers']
     }

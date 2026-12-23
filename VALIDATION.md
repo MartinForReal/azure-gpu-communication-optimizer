@@ -140,6 +140,12 @@ checks establish three different things:
    In a two-channel fixture, removing both endpoints of one channel used to
    leave a valid-looking direction. Now that incomplete direction, unknown
    channel counts and noncontiguous channel sets withhold comparison.
+   For [peer rail verification](docs/peer-matrix.md#4-did-the-selected-ports-belong-to-the-same-rail),
+   the same synthetic four-rank setup yielded zero unequal endpoint pairs
+   with aligned wiring and four with the second worker's rail mapping swapped.
+   This held for both a direct and a relayed exchange. It exercises evidence
+   handling, not physical rewiring. Unknown leaves did not invent a match.
+   Missing ports, stale grants or inconsistent rank order withheld timings.
    This uses synthetic device and log records, not driver calls.
 2. **Real binary, no GPU.** Use the [benchmark builder](docs/nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus)
    with `--with-peers`. The optional local startup check on a CPU host

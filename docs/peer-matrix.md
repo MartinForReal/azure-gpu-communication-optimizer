@@ -157,3 +157,66 @@ python3 -B scripts/nccl-trial.py pair --peers \
   in the real job separately. Hold the application's peer relationships fixed.
   Keep a change only after comparing correctness and elapsed job time including
   retries. Omit the optional test and remove its trial mounts to roll back.
+
+## 4. Did the selected ports belong to the same rail?
+
+**Optional, operator only.** A rank number tells you who exchanged data.
+It does not identify the adapter that sent it. A GPU may send through a
+local proxy. Neither the nearest adapter nor its name establishes a rail.
+
+```text
+Example           Origin       Local relay       Send         Receive
+Rotated 0 → 3     GPU 0   →    GPU 1        →    port Y   →   port Z
+Paired rail         0            1                 1            1
+```
+
+Here rank 0's own pair belongs to rail 0. The **selected** endpoints both
+belong to rail 1. Read the setup in both directions, then check the counters.
+
+For each arm keep the [two-worker operator input](rail-comparison.md#input-contract)
+and [current grants](rail-comparison.md#run-an-opt-in-nic-filter-trial) private.
+This comparison uses those existing records. It does not require a planner,
+a network filter, another claim or an operator file in a Pod.
+
+- Use two retained Pods and grant exactly one dedicated, locally paired IB
+  port per full GPU for this test. Order `gpuPCI` and `gpuUUIDs` by the
+  actual local rank. Include each grant's `authority`, `generation`, `fabric`,
+  `podUID`, `peerInstances` and `peerPodUIDs`. Check the loaded NCCL build
+  and [IB settings](rail-comparison.md#compare-rail-identity-without-changing-ports).
+  Require 2.32.7, `crossNic: 2`, `crossNicUnset: true` and `pxnUnset: true`
+  in `grant.nccl`. Keep the worker and operator adapter names identical.
+- Supply independent PCI, port number and GUID evidence for every required
+  rail. An absent `leaf` leaves the first-switch comparison `unknown`. A
+  missing rail is not an unknown switch: it withholds this comparison.
+- Refresh guest inventories and assignments after the earlier attempt and
+  before each new run. Hold the inventory generation, devices, rail layout
+  and any observed leaves fixed. Each authorization must cover the full
+  sample window, including [operator samples](host-counters.md) when used.
+
+```sh
+python3 -B scripts/nccl-trial.py pair --peers \
+  --control /private/rotated/A /private/rotated/B \
+  --candidate /private/matched/A /private/matched/B \
+  --peer-cohorts /private/rotated/cohort.json /private/matched/cohort.json
+```
+
+Use control, candidate order even if you ran the candidate first. If you
+chose host sampling, also pass `--host-counters` with both sample directories.
+On a complete comparison, read `peerRails`:
+
+- `rankRailIndexes` gives the reference-paired rail for each global rank.
+  Each rail index refers to the zero-based position in `requiredRails`.
+- `directions` groups setup channels by sender, receiver, optional proxy,
+  both endpoint rails and both GPU-direct flags. `crossRailSetups` counts
+  setups with different endpoint rails **including** resolved proxies. This
+  is distinct from the direct-only `crossRail` metric. Different rails are
+  a finding, not a reason to drop an otherwise valid time.
+- `ports` gives the two byte deltas once per granted port. Worker 0 contains
+  global rank 0, regardless of directory order. `leafStatus` compares the
+  two workers on corresponding rails. It does not trace a packet or prove
+  that all ports transferred simultaneously.
+
+Invalid or stale assignments give no joined timings. Unexplained activity
+on other ports also withholds this stricter comparison. Keep `inspect` for
+independent observations. Without `--peer-cohorts`, `pair --peers` does not
+claim verified assignments or physical rail identity.

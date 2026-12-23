@@ -99,7 +99,10 @@ upstream dispatch checks](../VALIDATION.md#peer-matrix-and-cpu-dispatch).
 Keep a rotation with at least four pairs: a two-pair swap cannot detect a
 wrong inverse. Verify both ends of every peer direction and reject a volume
 one byte below the timed payload in either direction. Delete **both** ends of
-one channel while another still joins the same peers. Never reuse a matrix
+one channel while another still joins the same peers. For the [optional rail
+join](peer-matrix.md#4-did-the-selected-ports-belong-to-the-same-rail), keep
+the same logs and reverse only the operator's wiring on one machine. Check
+the relay's send rail, not the origin's paired rail. Never reuse a matrix
 result as an AllReduce or rail-placement comparison.
 
 For [host counters](host-counters.md), run `python3 -B test/verify-host-counters.py bin/agent`.

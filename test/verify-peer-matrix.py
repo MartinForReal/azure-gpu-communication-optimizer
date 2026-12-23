@@ -1,6 +1,8 @@
 """Run the peer trial CLI with synthetic ranks. Never use a live device."""
 
 import argparse
+from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -341,11 +343,149 @@ def multichannel_controls(command, runs, env):
     print('PASS: full cyclic channel stripes only; missing, malformed and foreign geometry withheld')
 
 
+def save_cohort(root, template, pattern):
+    request = deepcopy(template)
+    request['workload'] = pattern
+    observed = datetime.now(timezone.utc).isoformat()
+    for w in request['workers']:
+        grant = w['grant']
+        w['observedAt'] = grant['observedAt'] = observed
+        grant.update(workload=pattern, authority=request['authority'], generation=request['generation'],
+                     fabric=request['fabric'])
+        grant['nccl']['pxnUnset'] = True
+        # This experiment grants one local port per GPU, not a spare.
+        grant['nicPCI'].pop()
+        grant['nicGUIDs'].pop()
+    if pattern == 'matched':
+        request['workers'].reverse()
+    path = root / ('private-' + pattern) / 'cohort.json'
+    path.parent.mkdir()
+    path.write_text(json.dumps(request))
+    return path
+
+
+def check_rails(command, cohorts, env, swapped):
+    comparison = command + ['--peer-cohorts', cohorts['rotated'], cohorts['matched']]
+    reply = call(comparison, env)
+    result = json.loads(reply.stdout)
+    rails = result['peerRails']
+    if (rails['rankRailIndexes'] != [0, 1, 0, 1] or rails['leafStatus'] != 'match'
+            or rails['control']['crossRailSetups'] != 0 or rails['candidate']['crossRailSetups'] != 0
+            or result['rows'][0]['timeChangePct'] != -20):
+        raise RuntimeError('missing actual grant or endpoint rail comparison')
+    # Different local positions can still exchange on the same rail via a relay.
+    for key, dst, proxy, rail in [('control', 3, 1, 1), ('candidate', 2, None, 0)]:
+        arm = rails[key]
+        path, = (d for d in arm['directions'] if d['sender'] == 0)
+        if (path != dict(sender=0, receiver=dst, proxy=proxy, sendRailIndex=rail, receiveRailIndex=rail,
+                         sendGdr=True, receiveGdr=True, channels=1)
+                or [(p['worker'], p['railIndex'], p['txBytes'], p['rxBytes']) for p in arm['ports']]
+                != [(w, r, 335544320, 335544320) for w in range(2) for r in range(2)]):
+            raise RuntimeError('peer rail evidence ignored proxy identity or double-counted a port')
+    if reply.stderr or any(s in reply.stdout for s in ('private-', 'mlx5', 'GPU-', 'worker-', 'pod-', ':00:00.0')):
+        raise RuntimeError('peer report exposed private identities')
+    unknown = {file: json.loads(file.read_text()) for file in cohorts.values()}
+    for request in unknown.values():
+        for w in request['workers']:
+            for port in w['evidence']['ports']:
+                del port['leaf']
+    with edited(unknown):
+        replay = json.loads(call(comparison, env).stdout)
+        if replay['peerRails'] != rails | {'leafStatus': 'unknown'}:
+            raise RuntimeError('a missing first switch changed the independent rail join')
+    alternate = {file: json.loads(file.read_text()) for file in cohorts.values()}
+    for request in alternate.values():
+        peer, = (w for w in request['workers'] if w['instance'] == swapped['instance'])
+        peer['pciMap'] = swapped['pciMap']
+        peer['evidence']['ports'] = swapped['evidence']['ports']
+    with edited(alternate):
+        other = json.loads(call(comparison, env).stdout)
+        mapped = other['peerRails']
+        if (mapped['rankRailIndexes'] != [0, 1, 1, 0] or mapped['leafStatus'] != 'match'
+                or mapped['control']['crossRailSetups'] != 4 or mapped['candidate']['crossRailSetups'] != 4
+                or other['candidateFindings'] != ['different_rail_endpoints']
+                or other['controlFindings'] != ['different_rail_endpoints'] or other['rows'] != result['rows']):
+            raise RuntimeError('rank positions or proxies hid unequal endpoint rails')
+    print('PASS: matching leaf groups can still have different selected rails, including relayed sends')
+    print('PASS: operator grants and setup rails joined independently of worker order or local rank')
+
+
+def cohort_controls(command, cohorts, runs, env):
+    later, earlier = cohorts['rotated'], cohorts['matched']
+    options = ['--peer-cohorts', later, earlier]
+
+    def withheld(changes, reason, argv=None):
+        with edited(changes):
+            reply = call(argv or command + options, env, 1)
+        result = json.loads(reply.stdout)
+        if (result.get('rows') or 'peerRails' in result or reason not in result['reasons'] or reply.stderr
+                or any(v in reply.stdout for v in ('private-', 'GPU-', 'worker-', 'mlx5', ':00:00.0'))):
+            raise RuntimeError('expected peer grant refusal: ' + reason)
+
+    # Neither the physical wiring nor the grant can be inferred from rank order.
+    current = json.loads(later.read_text())
+    old = json.loads(earlier.read_text())
+    end = max(json.loads(p.read_text())['sampleEnd'] for w in runs['rotated'] for p in w.glob('rank-*/record.json'))
+    for change, reason in [({'capacityVerified': False}, 'unverified_peer_grant'),
+                           ({'authority': 'private-other'}, 'unverified_peer_grant'),
+                           ({'peerPodUIDs': ['private-old']}, 'unverified_peer_grant'),
+                           ({'nicGUIDs': ['0' * 16] * 2}, 'unverified_peer_grant'),
+                           ({'expiresAt': end}, 'unverified_peer_grant'),
+                           ({'observedAt': old['workers'][0]['observedAt']}, 'reused_observation')]:
+        altered = deepcopy(current)
+        altered['workers'][1]['grant'].update(change)
+        withheld({later: altered}, reason)
+    changed = deepcopy(current)
+    changed['workers'][0]['grant']['nccl']['pxnUnset'] = False
+    withheld({later: changed}, 'unverified_peer_runtime')
+    withheld({later: later.read_text().replace('pod-worker-1', 'private-replacement')}, 'unmatched_grant')
+    withheld({later: later.read_text().replace('private-leaf-r1', 'private-new')}, 'changed_peer_cohort')
+    withheld({later: later.read_text().replace('"g1"', '"g2"')}, 'changed_peer_cohort')
+    withheld({later: '{"private-key":1,"private-key":2}'}, 'invalid_capture')
+    partial = deepcopy(current)
+    host = partial['workers'][0]
+    host['evidence']['ports'] = [p for p in host['evidence']['ports'] if p['rail'] != 'r0']
+    withheld({later: partial}, 'unverified_peer_rails')
+    # Coherent but reversed across both arms: every local PCI pair is valid,
+    # but the operator assertion contradicts the worker's observed GPU order.
+    reversed_grants = {f: json.loads(f.read_text()) for f in (earlier, later)}
+    for data in reversed_grants.values():
+        for host in data['workers']:
+            for field in ('gpuPCI', 'gpuUUIDs'):
+                host['grant'][field].reverse()
+    withheld(reversed_grants, 'rank_gpu_mismatch')
+    worker = runs['rotated'][1]
+    log = worker / 'rank-3/nccl.log'
+    withheld({log: log.read_text().replace('mlx5_ib7:1/IB', 'mlx5_ib5:1/IB')}, 'hca_set_mismatch')
+    file = worker / 'rank-2/after.json'
+    view = json.loads(file.read_text())
+    view['devices']['0107:00:00.0']['ports'][0]['guid'] = '9876123400004321'
+    withheld({file: view}, 'port_changed')
+    withheld({}, 'invalid_peer_mode', command + options * 2)
+    withheld({}, 'invalid_peer_mode', [arg for arg in command if arg != '--peers'] + options)
+    if 'peerRails' in json.loads(call(command, env).stdout):
+        raise RuntimeError('ordinary peer timings invented an allocation or rail map')
+    print('PASS: grant scope, actual devices, lifetime and unchanged operator evidence gate the entire pair')
+
+
 def verify(root, agent, benchmark):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
     example = trial['PYTHON'] + [trial['ROOT'] / 'test/verify-reporting.py', agent, '--example', '--aligned']
-    workers = json.loads(call(example, env).stdout)['workers']
-    runs = {pattern: capture(root, workers, env, pattern) for pattern in PEERS}
+    template = json.loads(call(example, env).stdout)
+    swapped = json.loads(call(example[:-1], env).stdout)['workers'][1]
+    workers = deepcopy(template['workers'])
+    for worker in workers:
+        # A normal worker capture has no operator rail labels.
+        for key in ('railProfile', 'fabric', 'expiresAt'):
+            del worker['pciMap'][key]
+        for device in worker['pciMap']['devices'].values():
+            for port in device.get('ports', []):
+                del port['rail']
+    runs, cohorts = {}, {}
+    for pattern in PEERS:
+        if pattern != 'local':
+            cohorts[pattern] = save_cohort(root, template, pattern)
+        runs[pattern] = capture(root, workers, env, pattern)
     print('PASS: three single-communicator matrices, no preflight writes, one verified peer per rank')
     for pattern, outputs in runs.items():
         report = json.loads(call(TRIAL + ['inspect', *outputs], env).stdout)
@@ -363,6 +503,8 @@ def verify(root, agent, benchmark):
             or comparison['rows'] != [dict(bytes=16777216, rotatedTimeUs=500, matchedTimeUs=400, timeChangePct=-20)]):
         raise RuntimeError('expected fixed-GPU peer comparison, not AllReduce throughput')
     print('PASS: peer rotation isolated from rank, GPU and worker order')
+    check_rails(command, cohorts, env, swapped)
+    cohort_controls(command, cohorts, runs, env)
     negative_controls(command, runs, env)
     path_controls(command, runs, env)
     multichannel_controls(command, runs, env)

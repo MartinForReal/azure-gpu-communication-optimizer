@@ -66,6 +66,8 @@ def main():
                                  help='compare rotated and matched peer matrices on the same two workers')
     comparison.add_argument('--host-counters', nargs=2, type=Path, action='extend', metavar=('CONTROL', 'CANDIDATE'),
                             help='private operator sample directories for both arms, in that order')
+    comparison.add_argument('--peer-cohorts', nargs=2, type=Path, action='extend', metavar=('ROTATED', 'MATCHED'),
+                            help='with --peers only: verify both attempts against private rail and grant records')
     for arm in ('control', 'candidate'):
         comparison.add_argument('--' + arm, type=Path, nargs='+', required=True, help='one directory per worker')
     for name, count, description in [('placement', 6, 'compare worker placement'),
@@ -97,7 +99,7 @@ def main():
                 from trial_report import inspect, pair
                 result = (inspect(args.workers, host_dirs=args.host_counters) if args.action == 'inspect'
                           else pair(args.control, args.candidate, delivery=args.delivery, peers=args.peers,
-                                    host_dirs=args.host_counters))
+                                    host_dirs=args.host_counters, peer_cohorts=args.peer_cohorts))
             print(json.dumps(result, allow_nan=False))
             return int(result['status'] != 'observed')
         return run(args)

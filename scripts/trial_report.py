@@ -163,7 +163,8 @@ def read_rank(folder, record, reasons, placement):
         require((not unset or cross == 2) and graph['policies'] == expected_policy, 'wrong_effective_cross_nic')
         require(not graph['imported'] and not graph['fallback'] and graph['winners'] <= {0, cross},
                 'uncontrolled_graph')
-        require(graph['groups'] is not None and not graph['conflict'], 'unknown_rail_groups')
+        if not network_peers:
+            require(graph['groups'] is not None and not graph['conflict'], 'unknown_rail_groups')
     if policy.fixed_port:
         require(not graph['policies'] and not graph['imported'] and not graph['fallback']
                 and graph['winners'] <= {0, 2}, 'uncontrolled_graph')
@@ -451,13 +452,16 @@ def check_pruning_control(ranks, logs, reasons, *, require_reduction):
         reasons.add('no_observed_hca_reduction')
 
 
-def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False, window=None):
+def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_reduction=False, window=None):
     worker_count = len({r.worker for r in ranks.values()})
     base = ranks[0].record
     mode = base['mode']
     require(mode in MODES and (base['plan'] is None) == (mode == 'baseline'), 'invalid_mode')
     require(mode == 'baseline' or worker_count == 2, 'unsupported_layout')
     pattern = base.get('peerPattern')
+    if peer_grants is not None:
+        require(pattern in ('matched', 'rotated') and placement_grants is None, 'invalid_peer_mode')
+    grants = peer_grants if peer_grants is not None else placement_grants
     host = any('counterSource' in r.record for r in ranks.values())
     if host or window:
         require(mode == 'baseline' and worker_count == 2 and 'xmlInput' in base and placement_grants is None
@@ -506,7 +510,7 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False, wind
             require(all(first['plan'][k] == base['plan'][k] for k in ('cohort', 'placement', 'crossNic')),
                     'mixed_cohort')
         used_gpus = {result['gpus'][rec['rank']] for _, rec in local}
-        placement = placement_grants[target['instance']] if placement_grants is not None else None
+        placement = grants[target['instance']] if grants is not None else None
         devices = inventory(leader, first, seen, used_gpus, placement, window)
         link_rates.update(devices.rates)
         inventories.append(devices)
@@ -601,7 +605,11 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False, wind
         # A slower route is a possible outcome, not missing evidence. Keep
         # incidental activity visible but never count it toward the floor.
         findings = reasons & {'non_gdr_channel', 'nonlocal_port', 'unexplained_port_activity'}
-        if window:
+        if peer_grants is not None:
+            # Different operator rail endpoints are an observed outcome of
+            # changing peers, not grounds for dropping the slower arm.
+            findings |= reasons & {'different_rail_endpoints'}
+        if window or peer_grants is not None:
             # A longer operator bracket must be isolated on the entire host,
             # whether a particular unselected port is visible in the Pod or not.
             findings.discard('unexplained_port_activity')
@@ -665,7 +673,7 @@ def paired_traffic(control, candidate):
     return {'control': ordered(control), 'candidate': ordered(candidate)}
 
 
-def pair(control, candidate, *, delivery=False, peers=False, host_dirs=None):
+def pair(control, candidate, *, delivery=False, peers=False, host_dirs=None, peer_cohorts=None):
     rosters = roster(control), roster(candidate)
     windows = (None, None)
     if host_dirs:
@@ -673,10 +681,17 @@ def pair(control, candidate, *, delivery=False, peers=False, host_dirs=None):
         windows = tuple(host_counters.window(path, ranks, capture_interval(ranks))
                         for path, ranks in zip(host_dirs, rosters, strict=True))
         host_counters.check_continuity(windows)
-    before = analyze_ranks(rosters[0], require_reduction=True, window=windows[0])
-    after = analyze_ranks(rosters[1], window=windows[1])
     intervals = [(w.start, w.end) for w in windows] if host_dirs else list(map(capture_interval, rosters))
+    grants = None
+    if peer_cohorts:
+        from peer_rails import assignments, report
+        require(peers and len(peer_cohorts) == 2, 'invalid_peer_mode')
+        grants, leaves = assignments(peer_cohorts, rosters, intervals)
+    before = analyze_ranks(rosters[0], require_reduction=True, window=windows[0], peer_grants=grants)
+    after = analyze_ranks(rosters[1], window=windows[1], peer_grants=grants)
     result = compare_arms(before, after, intervals, delivery=delivery, peers=peers)
+    if peer_cohorts and result['status'] == 'observed':
+        result['peerRails'] = report(before, after, leaves)
     if host_dirs:
         result.update(counterSource='host', counterWindowSeconds=dict(
             control=before.report['counterWindowSeconds'], candidate=after.report['counterWindowSeconds']))
