@@ -179,6 +179,16 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   the direct comparisons. Report local P2P and SHM setups separately; neither
   proves NVLink traffic. Only collect GPU-wide payload counter intervals when
   both grants and the operator opt in. Unavailable is not zero.
+- [Peer matrix trial](docs/peer-matrix.md): opt into the pinned MPI
+  `alltoallv_perf` from a guarded baseline. Preserve GPU assignments and
+  one communicator; exchange 16 MiB per rank with one reciprocal peer.
+  Validate each rank's matrix, contiguous worker groups and both directions.
+  Each worker's distinct selected IB ports must cover at least the timed
+  out-of-place payload volume in both directions before comparing times.
+  Compare only rotated versus matched on the same workers, devices, settings
+  and XML. Use checked out-of-place time, never dense bus bandwidth. A
+  complete proxy join is allowed here, not in direct AllReduce comparisons.
+  Keep the single-worker control and CPU rehearsal separate from network timing.
 - [Paired replay](docs/performance-replay.md) screens time to a correct result
   including queueing and retries, separately from path evidence.
 

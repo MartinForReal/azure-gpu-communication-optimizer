@@ -37,7 +37,7 @@ def _summary(status, p2p=None, shm=None, indirect=None, directions=(), *, reason
     return report
 
 
-def local_setup(messages, nvml_by_rank):
+def local_setup(messages, nvml_by_rank, *, peers_only=False):
     """Count P2P and SHM sender setup records, not connected peers or bytes.
 
     The init roster is authoritative; owners without payloads may be omitted.
@@ -69,6 +69,8 @@ def local_setup(messages, nvml_by_rank):
                     or nvml_by_rank.get(receiver) != int(record['dst'])):
                 return _summary('unknown', reason='contradictory_local_setup')
             if is_p2p:
+                if peers_only and record['connection'] != '1':
+                    return _summary('unknown', reason='unexpected_local_connection')
                 if record['pointer']:
                     return _summary('unknown', reason='unsupported_direct_pointer')
                 key = (sender, receiver, record['channel'], record['connection'])

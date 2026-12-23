@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 from typing import NamedTuple
 
+import peer_matrix
 from nccl_channels import NCCL_VERSION, connector_key, parse_graph, parse_rank
 from nccl_local import local_setup
 from nccl_results import parse_results
@@ -123,7 +124,8 @@ def read_rank(folder, record, reasons, placement):
     plan = record['plan']
     try:
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
-        unfiltered = placement is not None or policy.pruning_control
+        network_peers = record.get('peerPattern') in ('matched', 'rotated')
+        unfiltered = placement is not None or policy.pruning_control or network_peers
         log = parse_rank(raw, require_plain_ib=unfiltered, routes=True,
                          fixed_hca=plan['hcaFilter'] if policy.fixed_port else None)
     except (OSError, ValueError):
@@ -142,6 +144,9 @@ def read_rank(folder, record, reasons, placement):
     require(graph['files'] == expected, 'topology_load_mismatch')
     if 'xmlInput' in record:
         check_xml_input(record, graph)
+        if 'peerPattern' in record:
+            require(not graph['pxn'] and not graph['policies'] and not graph['fallback']
+                    and log['filter'] is None, 'uncontrolled_peer_policy')
         policies = graph['policies']
         require(not policies or (len(policies) == 1 and re.fullmatch(r'set by environment to [012]\.', policies[0])),
                 'wrong_effective_cross_nic')
@@ -446,8 +451,18 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     mode = base['mode']
     require(mode in MODES and (base['plan'] is None) == (mode == 'baseline'), 'invalid_mode')
     require(mode == 'baseline' or worker_count == 2, 'unsupported_layout')
+    pattern = base.get('peerPattern')
+    if any('peerPattern' in r.record or peer_matrix.FILE in r.record['files'] for r in ranks.values()):
+        require(pattern in peer_matrix.PATTERNS and mode == 'baseline' and 'xmlInput' in base
+                and placement_grants is None, 'invalid_peer_mode')
+        payload = peer_matrix.matrix(pattern, len(ranks))
+        for rank, (worker, folder, rec) in ranks.items():
+            peer_matrix.check_rank(pattern, len(ranks), rec['localSize'], rank, rec['localRank'])
+            require(worker == ranks[rank - rec['localRank']].worker, 'noncontiguous_workers')
+            require(rec.get('peerPattern') == pattern and evidence(folder / peer_matrix.FILE, rec) == payload,
+                    'changed_peer_matrix')
     try:
-        result = parse_results(evidence(ranks[0].folder / 'stdout.txt', base).decode('utf-8'))
+        result = parse_results(evidence(ranks[0].folder / 'stdout.txt', base).decode('utf-8'), peer=bool(pattern))
     except (OSError, ValueError):
         raise Withheld('invalid_results') from None
     require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
@@ -511,6 +526,8 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
                     activity.append(dict(rank=rank, gpuSlot=devices.gpus[gpu], **delta))
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
             selection = (log['filter'], log['ibPorts'])
+            if pattern:
+                selection += (target['podUID'], log['nvml'], log['netDevices'])
             if 'xmlInput' in record:
                 # Changing the requested policy is a different experiment.
                 # The graph's winning path, in contrast, is an outcome.
@@ -546,12 +563,16 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     for index, (target, worker) in enumerate(zip(targets, workers, strict=True)):
         local = {rank: logs[rank] for rank, rec in ranks.items() if rec.worker == index}
         worker['localTransport'] = local_setup({r: log['localMessages'] for r, log in local.items()},
-                                               {r: log['nvml'] for r, log in local.items()})
+                                               {r: log['nvml'] for r, log in local.items()},
+                                               peers_only=pattern == 'local')
         group = groups[target['instance']]
         worker['railGroupCount'] = len(set(group)) if group else None
         if group is None and MODES[mode].compare_cross_nic:
             reasons.add('unknown_rail_groups')
     digest = base['xmlSha256']
+    if pattern:
+        peers = peer_matrix.peer_ranks(pattern, len(ranks))
+        peer_matrix.check_setup(pattern, peers, workers, edges, relays, reasons)
     report = dict(
         kind='nccl_trial_capture', mode=mode, ranks=len(ranks), nccl=result['nccl'],
         scope='one_worker' if worker_count == 1 else 'two_workers',
@@ -565,6 +586,8 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
         report['nvlinkActivity'] = sorted(activity, key=lambda sample: sample['rank']) if activity else None
     if 'xmlInput' in base:
         report['xmlInput'] = base['xmlInput']
+    if pattern:
+        report.update(kind='peer_matrix_capture', peerPattern=pattern, peerRanks=peers)
     return Analysis(report, base['target']['workload'], int(logs[0]['comm'], 16), inputs, link_rates,
                     edges, groups, nvlink_samples)
 
@@ -602,18 +625,25 @@ def paired_traffic(control, candidate):
     return {'control': ordered(control), 'candidate': ordered(candidate)}
 
 
-def pair(control, candidate, *, delivery=False):
+def pair(control, candidate, *, delivery=False, peers=False):
     rosters = roster(control), roster(candidate)
     before = analyze_ranks(rosters[0], require_reduction=True)
     after = analyze_ranks(rosters[1])
     require(before.workload != after.workload and before.communicator != after.communicator,
             'reused_attempt')
     a, b = before.report, after.report
+    if peers:
+        require((a.get('peerPattern'), b.get('peerPattern')) == ('rotated', 'matched')
+                and a['xmlInput'] == b['xmlInput'], 'unmatched_peer_patterns')
+    else:
+        require('peerPattern' not in a and 'peerPattern' not in b, 'invalid_peer_mode')
     control_mode, candidate_mode = MODES[a['mode']], MODES[b['mode']]
     require(not (control_mode.pairing or candidate_mode.pairing), 'pairing_block_required')
     require(not (control_mode.pxn or candidate_mode.pxn), 'pxn_block_required')
     mode = control_mode.experiment
-    if delivery:
+    if peers:
+        matched = a['topology'] == b['topology']
+    elif delivery:
         matched = mode == 'xml' and (a.get('xmlInput'), b.get('xmlInput')) == ('explicit', 'native')
     elif mode == 'xml':
         matched = (a['topology'] == 'absent' and b['topology'] == 'reference'
@@ -626,6 +656,8 @@ def pair(control, candidate, *, delivery=False):
     require(before.inputs == after.inputs, 'unmatched_inputs')
     require(before.link_rates == after.link_rates and all(map(valid_rate, before.link_rates.values())),
             'link_changed')
+    if peers:
+        return peer_matrix.comparison(a, b)
     grouping_changed = None
     if None not in before.groups.values() and None not in after.groups.values():
         grouping_changed = before.groups != after.groups

@@ -10,6 +10,9 @@ the separate [four-run pairing test](pairing-trial.md). To test a send
 through a second ranked GPU, use the [two-run PXN test](pxn-trial.md).
 Both require the native probe. Neither changes the node agent.
 
+If the application sends directly between corresponding ranks, [compare
+peer matrices](peer-matrix.md). AllReduce does not isolate those exchanges.
+
 ```text
 One worker           GPU 0 ------- GPU 1              control, no IB claim
 Two workers          GPU -> NIC === IB === NIC -> GPU  check both endpoints
@@ -49,7 +52,8 @@ For source-level decisions rather than synthetic log handling, see the
 
 Use a trusted Linux x86-64 build environment, not the installed AGCO agent
 image. The [optional builder](../scripts/build-trial-benchmark.sh) compiles
-**only** MPI `all_reduce_perf` for H100/H200 (`sm_90`). It does not fetch
+MPI `all_reduce_perf` for H100/H200 (`sm_90`) by default. `--with-peers`
+also builds `alltoallv_perf` for the separate peer test. It does not fetch
 packages or install a driver. The operator supplies a clean Git checkout of
 [nccl-tests 2.22.0](https://github.com/NVIDIA/nccl-tests/tree/826b3e67e00e479cba37196806a5e310bf1adb20),
 Git, GNU Make, G++, `readelf`, CUDA Toolkit with `nvcc` and `cuobjdump`, Open MPI

@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 import subprocess
 
+import peer_matrix
 from nccl_channels import GDR_OVERRIDES, PXN_OVERRIDES
+from nccl_results import PEER_TEST
 from trial_input import MAX_INPUT_BYTES, read_input, worker_target
 from trial_profile import (MODES, PROFILE, check_plan, ordered_pairs, pairing_gpu,
                            reference_devices, require, timestamp, valid_id)
@@ -100,12 +102,18 @@ def check_snapshot(snapshot, sku, local_only=False):
                             for pci, device in devices.items()), 'wrong_profile')
 
 
-def environment(folder, plan, *, guarded_xml):
+def environment(folder, plan, *, guarded_xml, peers=False):
     env = os.environ.copy()
     debug = {'NCCL_DEBUG': 'INFO', 'NCCL_DEBUG_SUBSYS': 'INIT,NET,GRAPH,ENV',
              'NCCL_DEBUG_FILE': str(folder / 'nccl.log')}
     restricted = set(debug) | {'NCCL_TOPO_FILE'}
     policy = MODES[plan['mode']] if plan is not None else None
+    if peers:
+        # Test the peer mapping alone. Never replace a user's transport policy.
+        controls = GDR_OVERRIDES | PXN_OVERRIDES | {'NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE',
+                                                   'NCCL_NET', 'NCCL_RUNTIME_CONNECT'}
+        require(controls.isdisjoint(env), 'transport_override')
+        restricted.update(controls)
     if guarded_xml or (policy is not None and (policy.compare_cross_nic or policy.fixed_port)):
         # These tests need live search. Imports skip it and dump paths can
         # collide across ranks or trigger a second XML load.
@@ -128,6 +136,9 @@ def environment(folder, plan, *, guarded_xml):
         with path.open(encoding='utf-8') as f:
             config = f.read(65537)
         config_files.append(config)
+        if peers:
+            require(not any(line.lstrip().startswith('NCCL_TESTS_') for line in config.splitlines()),
+                    'benchmark_override')
         require(len(config) <= 65536 and all(line.partition('=')[0].strip() not in restricted
                                               for line in config.splitlines()), 'config_override')
     require(not any(key.startswith('NCCL_TESTS_') for key in env), 'benchmark_override')
@@ -200,6 +211,7 @@ def run(args):
     policy = MODES[args.mode]
     require((args.mode == 'baseline') == (args.plan is None), 'wrong_input_for_mode')
     require(not args.expect_xml or (len(args.expect_xml) == 1 and args.mode == 'baseline'), 'wrong_xml_mode')
+    require(not args.peer_pattern or (len(args.peer_pattern) == 1 and args.expect_xml), 'wrong_peer_mode')
     require(policy.fixed_port == (args.access_probe is not None), 'wrong_probe_for_mode')
     require(len(args.launch_id or []) == int(policy.fixed_port), 'wrong_pairing_launch')
     plan = load(args.plan) if args.plan else None
@@ -212,16 +224,22 @@ def run(args):
                                 for key in ('RANK', 'SIZE', 'LOCAL_RANK', 'LOCAL_SIZE'))
     require(0 <= rank < world and 0 <= local < size <= 8 and world >= 2
             and (world == 2 * size or (plan is None and world == size)), 'unsupported_layout')
+    executable, arguments = 'all_reduce_perf', ARGS
+    if args.peer_pattern:
+        pattern, = args.peer_pattern
+        peer_matrix.check_rank(pattern, world, size, rank, local)
+        payload = peer_matrix.matrix(pattern, world)
+        executable, arguments = PEER_TEST, peer_matrix.ARGS
     folder = args.output.resolve() / f'rank-{rank}'
     require('%' not in str(folder) and not os.path.lexists(folder), 'invalid_capture_path')
     # Check without writing from `check`. This cannot reserve space or
     # protect against a later remount; run still creates the rank exclusively.
     parent = next((p for p in folder.parents if p.exists()), None)
     require(parent is not None and parent.is_dir() and os.access(parent, os.W_OK | os.X_OK), 'capture_not_writable')
-    require(args.binary.name == 'all_reduce_perf' and args.binary.is_file()
+    require(args.binary.name == executable and args.binary.is_file()
             and os.access(args.binary, os.X_OK), 'invalid_binary')
     identity = target(args.identity_dir)
-    env, setup = environment(folder, plan, guarded_xml=bool(args.expect_xml))
+    env, setup = environment(folder, plan, guarded_xml=bool(args.expect_xml), peers=bool(args.peer_pattern))
     if args.check_libs:
         check_libraries(args.binary, env)
     with args.binary.open('rb') as f:
@@ -250,6 +268,12 @@ def run(args):
         return 0
     os.umask(0o077)
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
+    if args.peer_pattern:
+        path = folder / peer_matrix.FILE
+        with path.open('xb') as matrix:
+            matrix.write(payload)
+        path.chmod(0o400)
+        env[peer_matrix.VARIABLE] = str(path)
     if local == 0:
         (folder / 'before.json').write_text(json.dumps(before))
     with (folder / 'stdout.txt').open('xb') as out, (folder / 'stderr.txt').open('xb') as err:
@@ -258,7 +282,7 @@ def run(args):
             require(start < timestamp(plan['expiresAt']), 'invalid_window')
         # nccl-tests uses the basename of argv[0] in both report markers.
         # Keep an absolute executable path without changing a symlink's name.
-        result = subprocess.run([args.binary.absolute(), *ARGS], env=env, stdout=out, stderr=err)
+        result = subprocess.run([args.binary.absolute(), *arguments], env=env, stdout=out, stderr=err)
     end = datetime.now(timezone.utc)
     captured = True
     if args.nvlink_reader:
@@ -279,5 +303,9 @@ def run(args):
         record['launchId'] = args.launch_id[0]
     if args.expect_xml:
         record['xmlInput'] = args.expect_xml[0]
+    if args.peer_pattern:
+        require(evidence_bytes(path) == payload, 'changed_peer_matrix')
+        record['peerPattern'] = pattern
+        files[peer_matrix.FILE] = hashlib.sha256(payload).hexdigest()
     (folder / 'record.json').write_text(json.dumps(record))
     return int(result.returncode != 0 or not captured)

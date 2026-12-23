@@ -1,0 +1,140 @@
+# Does the choice of peer change the GPU–NIC path?
+
+**Keep the GPUs, adapters and workers fixed. Change only who exchanges
+data.** Try this when corresponding ranks on two workers communicate, for
+example at a pipeline stage boundary. A rank is one process using one GPU.
+This test measures sensitivity to the peer pattern. It does not reorder
+GPUs, set a NIC policy or prove that the application will run faster.
+
+```text
+One worker                   Two workers, one communicator
+                             Matched            Rotated
+GPU 0 ←→ GPU 1               A0 ←→ B0           A0 ←→ B1
+                             A1 ←→ B1           A1 ←→ B0
+```
+
+Every arrow represents 16 MiB in **each direction** per exchange. Start with
+`local`, then alternate `rotated` (control) and `matched` (candidate). A
+matching local rank is not a switch, physical rail or GPU assignment.
+
+## 1. Confirm the pairs
+
+Use an isolated, authorized pair of matching NDv5 H100 or H200 workers.
+Keep the same two Pods for both network arms. Use one full GPU per MPI
+process and [dedicated IB devices](operations.md#dedicated-ib-on-multi-nic-nodes).
+Check access, GPU order and the real rank map first. The tool cannot reserve
+devices or tell whether the pool owner granted exclusive access.
+
+| Pattern | Hosts | GPUs per host | Bidirectional peers |
+| --- | ---: | --- | --- |
+| `local` | 1 | 2, 4 or 8 | First half of the ranks to the second half |
+| `matched` | 2 | 2, 4 or 8 | A rank *i* to B rank *i* |
+| `rotated` | 2 | 2, 4 or 8 | A rank *i* to B rank *(i + 1) modulo GPUs per host* |
+
+Use contiguous global rank blocks, one per host, starting at zero. Preview
+the matrix on a workstation without a cluster. Rows are senders; columns
+are receivers. `--world` counts all processes, not GPUs per host.
+
+```sh
+python3 -B scripts/nccl-trial.py matrix matched --world 4
+```
+
+```text
+0 0 16777216 0
+0 0 0 16777216
+16777216 0 0 0
+0 16777216 0 0
+```
+
+The [pinned upstream matrix test](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/alltoallv.cu#L479-L521)
+groups one send and one receive for each rank here. In contrast,
+[sendrecv_perf](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/sendrecv.cu#L89-L103)
+uses neighbors in a ring. Do not split the communicator into independent
+pairs: that removes the other local GPU ranks that can act as [send
+proxies](pxn-trial.md).
+
+## 2. Run from the launcher, without rebuilding the worker image
+
+On a trusted builder, follow the [toolchain requirements](nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus).
+Use the optional third argument to build **both** pinned executables:
+
+```sh
+sh scripts/build-trial-benchmark.sh "$NCCL_TESTS_ROOT" "$PWD/bin/peer-benchmark" --with-peers
+(cd bin/peer-benchmark && sha256sum -c SHA256SUMS)
+```
+
+Stage the approved `alltoallv_perf` and its notices, AGCO binary, `scripts/`,
+`chart/profiles.json` and `profiles/ndv5-topo.xml` on read-only mounts. The
+worker must permit execution and already have Python 3.10+, compatible MPI,
+CUDA, NCCL 2.32.7 and verbs libraries. Do not change permissions or bind
+arbitrary host libraries to make a test pass. The node agent does not launch
+the benchmark.
+
+Use [independent worker identity files](nccl-trial.md#keep-identity-and-captures-private).
+Set a fresh common workload attempt ID for **each** run. Keep the instance
+and Pod identities fixed. Give each rank a fresh location on a private
+writable volume. Hold the effective XML source fixed. The example assumes
+the native XML is already present; for manual delivery use `explicit` and
+forward the path as in the [rank checks](nccl-trial.md#check-the-environment-that-reaches-each-rank).
+Do not mix in a PXN, GDR, HCA or cross-NIC override.
+
+```bash
+set -euo pipefail
+umask 077
+hosts=/etc/mpi/hostfile       # only the two approved workers
+pattern=rotated              # change to matched for the other arm
+nodes=2                      # for local: one-host file, nodes=1, pattern=local
+per=2
+out=/private/trial/rotated-01 # separate storage per worker; change each attempt
+sku=Standard_ND96isr_H100_v5
+trial() {
+  mpirun --hostfile "$hosts" -np "$((nodes * per))" --map-by "ppr:${per}:node" \
+    --bind-to none --wdir / --timeout 120 \
+    python3 -B /opt/agco/scripts/nccl-trial.py "$1" baseline --sku "$sku" \
+    --peer-pattern "$pattern" --expect-xml native --check-libs \
+    --identity-dir /run/trial/id --output "$out" --agent /opt/agco/bin/agent \
+    --binary /opt/agco/bin/benchmark/alltoallv_perf
+}
+trial check
+trial run
+```
+
+`check` does not create files, start the benchmark or coordinate peers.
+Only `run` writes an identical `peers.txt` in each private rank directory,
+sets `NCCL_TESTS_ALLTOALLV_MATRIX_FILE` for the child and launches the test.
+Keep the launcher's timeout. Stop the whole attempt on any rank failure.
+
+## 3. Compare the right evidence
+
+Retain the two worker directories separately before cleanup. On the operator
+side, inspect each run first. `local` takes one directory, not two.
+
+```sh
+python3 -B scripts/nccl-trial.py inspect /private/rotated/A /private/rotated/B
+python3 -B scripts/nccl-trial.py inspect /private/matched/A /private/matched/B
+python3 -B scripts/nccl-trial.py pair --peers \
+  --control /private/rotated/A /private/rotated/B \
+  --candidate /private/matched/A /private/matched/B
+```
+
+- Check `peerRanks` against the planned destinations. Inspect local setup,
+  `relaySetups`, both ends of each network direction, and both workers' port
+  deltas. `peerVolume` sums each used port once per direction. Two ranks per
+  host need at least 2 × 20 × 16 MiB = **640 MiB each way per host** for the
+  timed out-of-place exchange alone. `insufficient_peer_volume` withholds the
+  comparison. A connector is setup evidence. Counters include warmups and
+  checks; enough bytes do not establish job ownership or a switch route.
+- Read `timeChangePct` as the change from rotated to matched. Negative is
+  shorter. The wrapper requests the maximum of the ranks' average times
+  (`-a 3`), five warmups, 20 iterations and a separate correctness pass.
+  [Matrix mode](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/alltoallv.cu#L398-L476)
+  prints `count=0` even when bytes move. Use the checked out-of-place time,
+  not the unsupported in-place column or the dense `busbw` formula.
+- If either run is incomplete or diagnostic only, do not use a time delta.
+  Check changed inputs, missing directions, non-IB paths and idle counters.
+  A resolved local proxy is a valid outcome for this peer test only.
+- Repeat interleaved trials under the same load. If peer selection matters,
+  test the [rank order](worker-access.md#which-cuda-ordinal-matches-each-rank)
+  in the real job separately. Hold the application's peer relationships fixed.
+  Keep a change only after comparing correctness and elapsed job time including
+  retries. Omit the optional test and remove its trial mounts to roll back.

@@ -94,6 +94,13 @@ parser pins together. Keep the serial-build and dirty-checkout negatives, even
 when Git hides untracked files. A crash after a CUDA message must fail. Never put worker
 captures or real identifiers in fixtures.
 
+For [peer matrices](peer-matrix.md), run the [wrapper, native startup and
+upstream dispatch checks](../VALIDATION.md#peer-matrix-and-cpu-dispatch).
+Keep a rotation with at least four pairs: a two-pair swap cannot detect a
+wrong inverse. Verify both ends of every peer direction and reject a volume
+one byte below the timed payload in either direction. Never reuse a matrix
+result as an AllReduce or rail-placement comparison.
+
 For [PXN](pxn-trial.md), run `python3 -B test/verify-pxn.py bin/agent`. Change
 the device index in the proxy's enumeration without changing the set of ports.
 Reject a timing comparison when the selected connector or local transport

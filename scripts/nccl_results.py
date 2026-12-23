@@ -1,4 +1,4 @@
-"""Read one NDv5 all_reduce_perf stdout report from NVIDIA/nccl-tests v2.22.0."""
+"""Read one checked NDv5 stdout report from NVIDIA/nccl-tests v2.22.0."""
 
 from dataclasses import dataclass
 import io
@@ -7,6 +7,8 @@ import re
 
 
 _REVISION = '826b3e67e00e479cba37196806a5e310bf1adb20'
+PEER_BYTES = 16 << 20
+PEER_TEST = 'alltoallv_perf'
 _VERSION = re.compile(r'# nccl-tests version 2\.22\.0 \(([0-9a-f]{7,40})\) '
                       r'nccl-headers=(2\d{4}) nccl-library=(2\d{4})')
 _RANK = re.compile(r'# Rank (\d+) Group 0 Pid ([1-9]\d{0,9}) on ([\w.-]+) device ([0-7]) '
@@ -92,12 +94,24 @@ def _rows(lines, ranks):
     return rows, correct
 
 
-def _footer(lines, ranks):
+def _peer_row(lines, ranks):
+    # alltoallv.cu sets paramcount to zero for file mode, even with
+    # nonzero traffic. In-place is not checked and busbw uses a dense factor.
+    fields = next(lines, '').split()
+    _require(len(fields) == 13 and fields[:5] == [str(PEER_BYTES), '0', 'uint8', 'none', '-1'])
+    time, _, _, correct = _mode(fields[5:9], ranks)
+    for field in fields[9:12]:
+        _metric(field)
+    _require(fields[12] == 'N/A')
+    return [dict(bytes=PEER_BYTES, timeUs=time)], correct
+
+
+def _footer(lines, ranks, peer):
     bounds = re.fullmatch(r'# Out of bounds values : (0|[1-9]\d{0,9}) (OK|FAILED)', next(lines, ''))
     avg = re.fullmatch(r'# Avg bus bandwidth : (\S+)(?: (OK|FAILED))?', next(lines, ''))
     _require(bounds and avg)
     _metric(avg[1], zero=ranks == 1)
-    _expect(lines, '#', '# Collective test concluded: all_reduce_perf', '#')
+    _expect(lines, '#', '# Collective test concluded: ' + (PEER_TEST if peer else 'all_reduce_perf'), '#')
     # writeErrors() prints a blank line or a diagnostic after finalizeFooter().
     status = next(lines, None)
     _require(status is not None and (not status or status.startswith('# error: ')))
@@ -110,25 +124,28 @@ def _footer(lines, ranks):
     return ok and not failures
 
 
-def _preamble(lines):
+def _preamble(lines, peer=False):
     version = _VERSION.fullmatch(next(lines, ''))
     _require(version and _REVISION.startswith(version[1]))
     # NCCL 2.9+ uses major * 10000 + minor * 100 + patch.
     code = int(version[3])
     _require(int(version[2]) >= 20900 and code >= 20900)
-    _expect(lines, '# Collective test starting: all_reduce_perf',
-            '# nThread 1 nGpus 1 minBytes 16777216 maxBytes 1073741824 step: 4(factor) '
+    if peer:
+        _require(version[2] == version[3] == '23207')
+    maximum = PEER_BYTES if peer else 1073741824
+    _expect(lines, '# Collective test starting: ' + (PEER_TEST if peer else 'all_reduce_perf'),
+            f'# nThread 1 nGpus 1 minBytes 16777216 maxBytes {maximum} step: 4(factor) '
             'warmup iters: 5 iters: 20 agg iters: 1 validation: 1 graph: 0 unalign: 0',
             '#', '# Using devices')
     return int(version[2]), code
 
 
-def check_startup_failure(rank, stdout, stderr, exit_code):
+def check_startup_failure(rank, stdout, stderr, exit_code, *, peer=False):
     """Validate the pinned two-rank negative control. Never a benchmark result."""
     _require(type(rank) is int and rank in (0, 1) and type(exit_code) is int and exit_code in (2, 5))
     lines = _lines(stdout)
     if rank == 0:
-        _require(_preamble(lines) == (23207, 23207))
+        _require(_preamble(lines, peer) == (23207, 23207))
     # nccl-tests src/common.h:91-111 and src/util.cu:781-790.
     if exit_code == 2:  # testCudaError at cudaGetDeviceCount
         failure = re.fullmatch(r"([\w.-]+): Test CUDA failure (?:\S*[/\\])?util\.cu:781 "
@@ -144,15 +161,15 @@ def check_startup_failure(rank, stdout, stderr, exit_code):
         _require(trace[1].split()[0] == failure[1])
 
 
-def parse_results(text: str) -> dict:
+def parse_results(text: str, *, peer=False) -> dict:
     """Parse unstripped stdout. A completed failure is a result, not a parse error."""
     lines = _lines(text)
-    _, code = _preamble(lines)
+    _, code = _preamble(lines, peer)
     nccl = f'{code // 10000}.{code // 100 % 100}.{code % 100}'
     gpus, processes = _devices(lines)
     _expect(lines, '# out-of-place in-place',
             '# size count type redop root time algbw busbw #wrong time algbw busbw #wrong',
             '# (B) (elements) (us) (GB/s) (GB/s) (us) (GB/s) (GB/s)')
-    rows, correct = _rows(lines, len(gpus))
-    footer_ok = _footer(lines, len(gpus))
+    rows, correct = (_peer_row if peer else _rows)(lines, len(gpus))
+    footer_ok = _footer(lines, len(gpus), peer)
     return {'nccl': nccl, 'gpus': gpus, 'processes': processes, 'rows': rows, 'correct': correct and footer_ok}

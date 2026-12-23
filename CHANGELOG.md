@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [Optional peer matrix](docs/peer-matrix.md): compare matched and rotated
+  destinations in one NCCL communicator without changing GPU assignments.
 - [Split-Pod rank order](docs/pod-groups.md#same-rails-wrong-rank-order) and
   [worker CUDA order](docs/worker-access.md#which-cuda-ordinal-matches-each-rank)
   are optional diagnostics. Neither changes GPU visibility or reserves a NIC.

@@ -31,6 +31,7 @@ Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
   [verify the XML mount](docs/user-guide.md).
 - Is the local GPU choice responsible? [Hold both NICs fixed and change one GPU](docs/pairing-trial.md).
 - Two GPU ranks share one eligible NIC? [Run the PXN send-proxy test](docs/pxn-trial.md).
+- Does the choice of peer matter? [Exchange the same bytes with matched and rotated ranks](docs/peer-matrix.md).
 - Same local path, different speeds between workers? [Compare the first
   switches on each rail](docs/rail-comparison.md#compare-worker-placement).
   This offline experiment requires independent fabric evidence.

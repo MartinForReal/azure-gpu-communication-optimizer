@@ -269,13 +269,15 @@ def baseline_args(root, worker, output, binary):
             '--agent', root / 'agent', '--binary', binary]
 
 
-def check_native(root, worker, env, binary):
+def check_native(root, worker, env, binary, *, peer=False):
     """Run the real MPI test through the worker with CUDA devices hidden."""
     launch = env | target(worker) | {'CUDA_VISIBLE_DEVICES': '-1'}
     if 'LD_LIBRARY_PATH' in os.environ:
         launch['LD_LIBRARY_PATH'] = os.environ['LD_LIBRARY_PATH']
     output = root / 'native'
     options = [*baseline_args(root, worker, output, binary), '--check-libs']
+    if peer:
+        options.extend(['--peer-pattern', 'local', '--expect-xml', 'absent'])
     command = LOCAL_MPI + ['-x', 'CUDA_VISIBLE_DEVICES', *TRIAL]
     def start(phase):
         try:
@@ -294,7 +296,7 @@ def check_native(root, worker, env, binary):
         stdout = (folder / 'stdout.txt').read_text()
         stderr = (folder / 'stderr.txt').read_text()
         try:
-            check_startup_failure(rank, stdout, stderr, record['exitCode'])
+            check_startup_failure(rank, stdout, stderr, record['exitCode'], peer=peer)
         except ValueError:
             raise RuntimeError('unexpected startup: check MPI=1, pinned versions and CUDA visibility') from None
     result = call(TRIAL + ['inspect', output], env, 1)

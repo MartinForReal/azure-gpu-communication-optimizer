@@ -109,6 +109,44 @@ glibc 2.41 builder. The Ubuntu builder used glibc 2.39. A source-only header
 copy also lacked a required GPUNetIO header; use the full development package.
 These are observed build constraints, not a platform support matrix.
 
+### Peer matrix and CPU dispatch
+
+The [peer test](docs/peer-matrix.md) keeps one NCCL communicator. It changes
+destinations, **not** the launcher's rank-to-GPU assignment. The following
+checks establish three different things:
+
+1. **Wrapper and analysis.** CI runs `python3 -B test/verify-peer-matrix.py bin/agent`.
+   The synthetic worker verifies the exact CLI, complete matrix, unset
+   overrides and no preflight writes. A paired capture with changed bytes,
+   a replaced Pod, missing direction, ring-only setup, insufficient port
+   volume, error count or failed rank cannot yield a timing comparison.
+   This uses synthetic device and log records, not driver calls.
+2. **Real binary, no GPU.** Use the [benchmark builder](docs/nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus)
+   with `--with-peers`. The optional local startup check on a CPU host
+   uses the same two-rank negative control as AllReduce. Both MPI binaries
+   built with Hopper code, printed the pinned banner and stopped at device
+   enumeration with CUDA hidden. Neither was credited as a completed run.
+3. **Upstream dispatch, CPU payload.** The [test adapter](test/peer-dispatch.cc)
+   compiles the pinned [alltoallv host implementation](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/alltoallv.cu#L479-L521)
+   directly. It checks matrix parsing, counts and the actual grouped send and
+   receive calls. Test functions record the arguments instead of linking
+   NCCL. Local MPI then transfers and verifies every byte of the selected
+   16 MiB payload. Two processes exercised the local pattern; 4, 8 and 16
+   processes each exercised both matched and rotated patterns on one machine.
+   No GPU transport, cross-host route or performance result was measured.
+
+For checks 2 and 3 use the same trusted CUDA, NCCL and Open MPI build paths
+and runtime search paths as the builder. Run as a non-root user with an
+Open MPI launcher on an isolated Linux CPU host. The dispatch test uses
+up to 16 localhost processes and requires `nvcc`, `g++`, `nm`, CUDA runtime
+registration and MPI. It does not install packages or load a GPU driver
+to transfer data.
+
+```sh
+python3 -B test/verify-peer-matrix.py bin/agent --benchmark "$PWD/bin/peer-benchmark/alltoallv_perf"
+sh test/run-peer-dispatch.sh "$NCCL_TESTS_ROOT"
+```
+
 ### Two-worker SSH rehearsal
 
 **Check the remote rank's environment before spending a GPU window.** A
