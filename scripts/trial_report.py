@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 from typing import NamedTuple
 
+import host_counters
 import peer_matrix
 from nccl_channels import NCCL_VERSION, connector_key, parse_graph, parse_rank
 from nccl_local import local_setup
@@ -195,7 +196,7 @@ def read_rank(folder, record, reasons, placement):
     return log
 
 
-def inventory(folder, record, seen, used_gpus, placement):
+def inventory(folder, record, seen, used_gpus, placement, window):
     before, after = (read_input(io.BytesIO(evidence(folder / name, record)))
                      for name in ('before.json', 'after.json'))
     plan = record['plan']
@@ -222,6 +223,10 @@ def inventory(folder, record, seen, used_gpus, placement):
         visible = [{pci for pci, dev in view['devices'].items() if dev['kind'] == 'ib'}
                    for view in (before, after)]
         require(visible[0] == visible[1], 'changed_visible_ports')
+    measured = None
+    if window:
+        host = window.hosts[record['target']['instance']]
+        measured = host_counters.measurements(host, before, after, used_gpus)
     ports, gpus, identities, rates = {}, {}, {}, {}
     nics = mapped_nics(record, placement)
     for pci, device in after['devices'].items():
@@ -252,7 +257,7 @@ def inventory(folder, record, seen, used_gpus, placement):
         # consistently down outsider still needs valid, idle counters.
         down = MODES[record['mode']].pxn and pci not in nics and port['state'] == '1: DOWN'
         require((port['state'] == '4: ACTIVE' or down) and port['layer'] == 'InfiniBand', 'port_changed')
-        delta = counter_delta(prior, port, ungranted_down=down)
+        delta = measured[pci] if measured is not None else counter_delta(prior, port, ungranted_down=down)
         # Historical placement evidence can label granted ports, but must
         # not hide activity on any other visible port in a baseline capture.
         nic = nics.get(pci)
@@ -420,10 +425,10 @@ def rail_traffic(ranks, edges, workers):
 
 
 def capture_interval(ranks):
-    """Include peer-counter sampling, not just the overlapping child lifetimes."""
-    peers = 'peerPattern' in ranks[0].record
-    start = min(timestamp(r.record['sampleStart' if peers else 'startedAt']) for r in ranks.values())
-    end = max(timestamp(r.record['sampleEnd' if peers else 'endedAt']) for r in ranks.values())
+    """Include counter sampling, not just the overlapping child lifetimes."""
+    sampled = 'peerPattern' in ranks[0].record or 'counterSource' in ranks[0].record
+    start = min(timestamp(r.record['sampleStart' if sampled else 'startedAt']) for r in ranks.values())
+    end = max(timestamp(r.record['sampleEnd' if sampled else 'endedAt']) for r in ranks.values())
     require(end <= datetime.now(timezone.utc), 'invalid_run_order')
     return start, end
 
@@ -446,13 +451,17 @@ def check_pruning_control(ranks, logs, reasons, *, require_reduction):
         reasons.add('no_observed_hca_reduction')
 
 
-def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
+def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False, window=None):
     worker_count = len({r.worker for r in ranks.values()})
     base = ranks[0].record
     mode = base['mode']
     require(mode in MODES and (base['plan'] is None) == (mode == 'baseline'), 'invalid_mode')
     require(mode == 'baseline' or worker_count == 2, 'unsupported_layout')
     pattern = base.get('peerPattern')
+    host = any('counterSource' in r.record for r in ranks.values())
+    if host or window:
+        require(mode == 'baseline' and worker_count == 2 and 'xmlInput' in base and placement_grants is None
+                and all(r.record.get('counterSource') == 'host' for r in ranks.values()), 'wrong_host_counter_mode')
     if any('peerPattern' in r.record or peer_matrix.FILE in r.record['files'] for r in ranks.values()):
         require(pattern in peer_matrix.PATTERNS and mode == 'baseline' and 'xmlInput' in base
                 and placement_grants is None, 'invalid_peer_mode')
@@ -463,8 +472,6 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
                                    global_rank=rank, local_rank=rec['localRank'])
             require(worker == ranks[rank - rec['localRank']].worker, 'noncontiguous_workers')
             require(rec.get('peerBinarySha256') == base['peerBinarySha256'], 'unmatched_peer_build')
-            require(timestamp(rec['sampleStart']) <= timestamp(rec['startedAt'])
-                    and timestamp(rec['endedAt']) <= timestamp(rec['sampleEnd']), 'invalid_counter_window')
             require(rec.get('peerPattern') == pattern and evidence(folder / peer_matrix.FILE, rec) == payload,
                     'changed_peer_matrix')
     try:
@@ -472,12 +479,17 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     except (OSError, ValueError):
         raise Withheld('invalid_results') from None
     require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
-    if pattern:
+    if pattern or host:
+        for _, _, rec in ranks.values():
+            require(timestamp(rec['sampleStart']) <= timestamp(rec['startedAt'])
+                    and timestamp(rec['endedAt']) <= timestamp(rec['sampleEnd']), 'invalid_counter_window')
         processes = result['processes']
         require(len({(p.host.lower(), p.pid) for p in processes.values()}) == len(ranks) and
                 all(type(r.record['childPid']) is int and r.record['childPid'] == processes[i].pid
                     for i, r in ranks.items()), 'wrong_rank_process')
     reasons = set()
+    if host and not window:
+        reasons.add('host_samples_required')
     logs, inventories, seen = {}, [], set()
     activity, nvlink_samples = [], {}
     targets, inputs, groups, link_rates = [], {}, {}, {}
@@ -495,7 +507,7 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
                     'mixed_cohort')
         used_gpus = {result['gpus'][rec['rank']] for _, rec in local}
         placement = placement_grants[target['instance']] if placement_grants is not None else None
-        devices = inventory(leader, first, seen, used_gpus, placement)
+        devices = inventory(leader, first, seen, used_gpus, placement, window)
         link_rates.update(devices.rates)
         inventories.append(devices)
         used, pids = set(), set()
@@ -589,6 +601,10 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
         # A slower route is a possible outcome, not missing evidence. Keep
         # incidental activity visible but never count it toward the floor.
         findings = reasons & {'non_gdr_channel', 'nonlocal_port', 'unexplained_port_activity'}
+        if window:
+            # A longer operator bracket must be isolated on the entire host,
+            # whether a particular unselected port is visible in the Pod or not.
+            findings.discard('unexplained_port_activity')
         reasons -= findings
     report = dict(
         kind='nccl_trial_capture', mode=mode, ranks=len(ranks), nccl=result['nccl'],
@@ -603,6 +619,8 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
         report['nvlinkActivity'] = sorted(activity, key=lambda sample: sample['rank']) if activity else None
     if 'xmlInput' in base:
         report['xmlInput'] = base['xmlInput']
+    if window:
+        report.update(counterSource='host', counterWindowSeconds=(window.end - window.start).total_seconds())
     if pattern:
         report.update(kind='peer_matrix_capture', peerPattern=pattern, peerRanks=peers,
                       peerChannels=dict(total=geometry[0], perPeer=geometry[1]) if geometry else None,
@@ -611,8 +629,11 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
                     edges, groups, nvlink_samples)
 
 
-def inspect(roots):
-    return analyze_ranks(roster(roots)).report
+def inspect(roots, *, host_dirs=None):
+    ranks = roster(roots)
+    require(not host_dirs or len(host_dirs) == 1, 'invalid_host_sample')
+    window = host_counters.window(host_dirs[0], ranks, capture_interval(ranks)) if host_dirs else None
+    return analyze_ranks(ranks, window=window).report
 
 
 def connector_delta(a, b):
@@ -644,10 +665,25 @@ def paired_traffic(control, candidate):
     return {'control': ordered(control), 'candidate': ordered(candidate)}
 
 
-def pair(control, candidate, *, delivery=False, peers=False):
+def pair(control, candidate, *, delivery=False, peers=False, host_dirs=None):
     rosters = roster(control), roster(candidate)
-    before = analyze_ranks(rosters[0], require_reduction=True)
-    after = analyze_ranks(rosters[1])
+    windows = (None, None)
+    if host_dirs:
+        require(len(host_dirs) == 2, 'invalid_host_sample')
+        windows = tuple(host_counters.window(path, ranks, capture_interval(ranks))
+                        for path, ranks in zip(host_dirs, rosters, strict=True))
+        host_counters.check_continuity(windows)
+    before = analyze_ranks(rosters[0], require_reduction=True, window=windows[0])
+    after = analyze_ranks(rosters[1], window=windows[1])
+    intervals = [(w.start, w.end) for w in windows] if host_dirs else list(map(capture_interval, rosters))
+    result = compare_arms(before, after, intervals, delivery=delivery, peers=peers)
+    if host_dirs:
+        result.update(counterSource='host', counterWindowSeconds=dict(
+            control=before.report['counterWindowSeconds'], candidate=after.report['counterWindowSeconds']))
+    return result
+
+
+def compare_arms(before, after, intervals, *, delivery, peers):
     require(before.workload != after.workload and before.communicator != after.communicator,
             'reused_attempt')
     a, b = before.report, after.report
@@ -670,7 +706,7 @@ def pair(control, candidate, *, delivery=False, peers=False):
     else:
         matched = (control_mode.arm, candidate_mode.arm) == ('control', 'candidate')
     require(matched and mode == candidate_mode.experiment and a['ranks'] == b['ranks'], 'unmatched_arms')
-    earlier, later = sorted(map(capture_interval, rosters))
+    earlier, later = sorted(intervals)
     require(earlier[1] <= later[0], 'invalid_run_order')
     require(before.inputs == after.inputs, 'unmatched_inputs')
     require(before.link_rates == after.link_rates and all(map(valid_rate, before.link_rates.values())),

@@ -7,7 +7,7 @@ import json
 import re
 
 from locality_plan import attested_nccl_settings, trial_plan, valid_rails
-from trial_profile import PROFILE, counter_delta, reference_devices, timestamp, valid_id, valid_rate
+from trial_profile import PROFILE, counter_delta, reference_devices, timestamp, valid_gpu_uuid, valid_id, valid_rate
 
 
 def interval(observation, expiry, now):
@@ -35,9 +35,7 @@ def index_ports(report, reference, seen_ids):
             raise ValueError('profile group')
         if kind == 'gpu':
             uuid = device.get('uuid')
-            if (not isinstance(uuid, str) or not re.fullmatch(
-                    r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', uuid, re.I)
-                    or uuid.lower() in seen_ids or not int(uuid[4:].replace('-', ''), 16)):
+            if not valid_gpu_uuid(uuid) or uuid.lower() in seen_ids:
                 raise ValueError('missing or ambiguous GPU identity')
             seen_ids.add(uuid.lower())
             continue

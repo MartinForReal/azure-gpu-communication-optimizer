@@ -63,6 +63,7 @@ jobs:
           sh -n test/run-peer-dispatch.sh
           python3 -B test/verify-trial.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-peer-matrix.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-host-counters.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-placement.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B -m unittest discover -s test -p 'test_*.py'
 

@@ -75,6 +75,15 @@ left eight active ports and the ordinary diagnostic `check` still passed.
 `--check-ports` blocked both `check` and `run` before creating any capture.
 A readable zero passed. No IB device was needed for the one-worker control.
 
+`python3 -B test/verify-host-counters.py bin/agent` exercises the separate
+[operator sampling path](docs/host-counters.md). Two synthetic full PCI trees
+feed the Linux reader. Simulated worker views contain two pairs each and no
+IB counters. A guarded AllReduce and a peer comparison passed with complete
+operator samples. A discontinuity between individually valid intervals,
+wrong target, changed endpoint, hidden activity, mixed sources, missing
+volume or overlapping collection windows withheld timings. This did not
+reproduce a real Linux RDMA namespace or transfer GPU data.
+
 These additional offline checks use the same synthetic host inventory:
 
 - `python3 -B test/verify-pod-groups.py bin/agent` compares [multiple Pods per

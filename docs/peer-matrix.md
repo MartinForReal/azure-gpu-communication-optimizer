@@ -106,6 +106,8 @@ trial run
 
 `check` verifies the executable on each rank. It does not create files,
 start the benchmark or coordinate peers.
+If the worker can see IB identities but no counters, use the separate
+[operator procedure](host-counters.md) for both arms or stop.
 Only `run` writes an identical `peers.txt` in each private rank directory,
 sets `NCCL_TESTS_ALLTOALLV_MATRIX_FILE` for the child and launches the test.
 Keep the launcher's timeout. Stop the whole attempt on any rank failure.

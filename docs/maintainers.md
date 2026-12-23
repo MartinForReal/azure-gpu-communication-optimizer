@@ -102,6 +102,11 @@ one byte below the timed payload in either direction. Delete **both** ends of
 one channel while another still joins the same peers. Never reuse a matrix
 result as an AllReduce or rail-placement comparison.
 
+For [host counters](host-counters.md), run `python3 -B test/verify-host-counters.py bin/agent`.
+Keep the restricted worker view and full synthetic host tree separate.
+Shift a whole interval down by one counter unit without changing its delta.
+The single observation is plausible; the comparison must fail.
+
 For [PXN](pxn-trial.md), run `python3 -B test/verify-pxn.py bin/agent`. Change
 the device index in the proxy's enumeration without changing the set of ports.
 Reject a timing comparison when the selected connector or local transport

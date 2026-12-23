@@ -115,6 +115,11 @@ def valid_id(value):
             and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', value))
 
 
+def valid_gpu_uuid(value):
+    return (isinstance(value, str) and re.fullmatch(r'GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', value, re.I)
+            and int(value[4:].replace('-', ''), 16) != 0)
+
+
 def timestamp(value):
     # Go time.Time uses Z and up to nine fractional digits; support Python 3.10.
     if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'

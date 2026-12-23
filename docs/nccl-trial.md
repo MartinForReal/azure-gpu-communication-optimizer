@@ -227,8 +227,10 @@ not just an interactive container shell.
   control needs no IB port. `no_ib_ports` or `unverified_ib_port` means to
   check visibility, identity, link state and rate. `ib_counters_unavailable`
   means the rank cannot read both byte counters. Zero is readable; missing
-  is not. The ordinary diagnostic command without this option still works.
-  Passing the check cannot establish a grant or prove traffic.
+  is not. Passing the check cannot establish a grant or prove traffic.
+  If **all** counter fields are absent but identities are visible, see
+  [measure on the two VMs](host-counters.md). The ordinary diagnostic
+  command without either option still works.
 - `--expect-xml` is optional and for `baseline` only. `unexpected_xml_input`
   means the source or digest does not match. Use one method per attempt. Do
   not import graphs or write topology or graph dumps in these runs. Retain

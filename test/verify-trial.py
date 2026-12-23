@@ -80,7 +80,7 @@ def rank_evidence(gpus, rank, log, control=False):
 def stand_in(folder, rank, log, results, expected=None, cross=None, *, device=None, pxn=None):
     # Real overlapping worker processes. Do not synthesize timestamps in good runs.
     (folder / f'input-{rank}.json').write_text(json.dumps([expected, cross, log, results, device, pxn]))
-    return executable(folder / 'all_reduce_perf', """import json, os, time
+    return executable(folder / 'all_reduce_perf', """import json, os, re, time
 from pathlib import Path
 rank = int(os.environ['OMPI_COMM_WORLD_RANK'])
 world = int(os.environ['OMPI_COMM_WORLD_SIZE'])
@@ -93,6 +93,8 @@ assert os.getenv('NCCL_PXN_DISABLE') == pxn
 if device is not None or pxn is not None:
     assert os.environ['CUDA_VISIBLE_DEVICES'] == '7,6'
 barrier = Path(os.environ['FIXTURE_WORLD'])
+if 'FIXTURE_PIDS' in os.environ:
+    (barrier / f'pid-{rank}').write_text(str(os.getpid()))
 (barrier / f'ready-{rank}').touch()
 for _ in range(500):
     if all((barrier / f'ready-{r}').exists() for r in range(world)):
@@ -100,6 +102,10 @@ for _ in range(500):
     time.sleep(0.01)
 else:
     raise RuntimeError('synthetic rendezvous failed')
+if 'FIXTURE_PIDS' in os.environ:
+    log = re.sub(r':\\d+:123 ', f':{os.getpid()}:123 ', log)
+    results = re.sub(r'(#\\s+Rank\\s+(\\d+) Group\\s+0 Pid)\\s+\\d+',
+                     lambda m: m[1] + ' ' + (barrier / ('pid-' + m[2])).read_text(), results)
 Path(os.environ['NCCL_DEBUG_FILE']).write_text(log)
 (folder / 'completed').touch()
 print(results, end='')
@@ -113,7 +119,7 @@ def concurrent(jobs):
             proc.result()
 
 
-def rehearse(root, bundle, env, mode, *, placement_attempt=None, xml_input=None):
+def rehearse(root, bundle, env, mode, *, placement_attempt=None, xml_input=None, host_counters=False):
     """Create private captures through the public commands, with swapped or aligned wiring."""
     bundle = deepcopy(bundle)
     workers = bundle['workers']
@@ -143,6 +149,8 @@ def rehearse(root, bundle, env, mode, *, placement_attempt=None, xml_input=None)
             source = ['baseline', '--sku', worker['pciMap']['sku']]
             if xml_input:
                 source.extend(['--expect-xml', xml_input])
+            if host_counters:
+                source.append('--host-counters')
         else:
             flag = {'rail': '--suggest-rail-ids', 'prune': '--suggest-hcas',
                     'cross': '--compare-cross-nic'}[mode.split('-')[0]]
@@ -155,7 +163,7 @@ def rehearse(root, bundle, env, mode, *, placement_attempt=None, xml_input=None)
 from pathlib import Path
 root = Path(__file__).parent
 snapshot = json.loads((root / 'snapshot.json').read_text())
-if (root / 'completed').exists():
+if (root / 'completed').exists() and 'txBytes' in snapshot['devices']['0107:00:00.0']['ports'][0]:
     for pci in ('0107:00:00.0', '0108:00:00.0'):
         port = snapshot['devices'][pci]['ports'][0]
         port['txBytes'] += 40000
@@ -197,6 +205,8 @@ print(json.dumps(snapshot))
             log, results = rank_evidence(gpu, rank, log, arm == 'control')
             bench = stand_in(folder, rank, log, results, expected, cross)
             job['FIXTURE_WORLD'] = str(root / mode)
+            if host_counters:
+                job['FIXTURE_PIDS'] = '1'
             cmd = TRIAL + ['run', *source, '--agent', probe, '--binary', bench, '--output', outputs[index]]
             jobs.append((cmd, job))
     concurrent(jobs)
@@ -723,10 +733,40 @@ os.execv({str(agent)!r}, ['agent', '--sysfs', {str(root / 'sys')!r},
     job = env | rank_env(worker, 0)
     command = TRIAL + ['check', *baseline_args(root, worker, root / 'out', binary)]
     port = root / 'sys/bus/pci/devices/0101:00:00.0/infiniband/mlx5_ib0/ports/1'
+    # A separate operator can take a private, time-bounded reading. This is
+    # not a benchmark, and the observer gets its own target identity.
+    observer = root / 'before.json'
+    sample = TRIAL + ['sample', 'before', '--sku', reporting['SKU'], '--agent', root / 'agent', '--output', observer]
+    result = call(sample, env | target(worker))
+    raw = observer.read_bytes()
+    view = json.loads(raw)
+    if (result.stdout or result.stderr or observer.stat().st_mode & 0o777 != 0o600
+            or view['target'] != worker['grant'] or view['phase'] != 'before'
+            or view['startedAt'] >= view['endedAt']
+            or view['pciMap']['devices']['0101:00:00.0']['ports'][0]['txBytes'] != 68):
+        raise RuntimeError('operator snapshot missing its private target, clock or PCI observation')
+    call(sample, env | target(worker), 1)
+    if observer.read_bytes() != raw:
+        raise RuntimeError('host reading overwritten')
+    unnamed = root / 'no-extension'
+    call([*sample[:-1], unnamed], env | target(worker), 1)
+    gpu_file = root / 'proc/000c:00:00.0/information'
+    good_gpu = gpu_file.read_text()
+    gpu_file.write_text('GPU UUID: unknown')
+    call([*sample[:-1], root / 'invalid.json'], env | target(worker), 1)
+    gpu_file.write_text(good_gpu)
+    if unnamed.exists() or (root / 'invalid.json').exists():
+        raise RuntimeError('unusable operator export was written')
+    guarded = command + ['--expect-xml', 'explicit', '--host-counters']
+    withhold_launch(guarded, job, 'mixed_counter_sources')
     rx = port / 'counters/port_rcv_data'
     rx.unlink()  # Verbs and link identity can be visible without PMA counters.
+    refused = call([*sample[:-1], root / 'missing.json'], env | target(worker), 1)
+    if (root / 'missing.json').exists() or refused.stdout or 'private-' in refused.stderr:
+        raise RuntimeError('incomplete operator capture saved or disclosed')
     call(command, job)  # Preserve ordinary diagnostic captures.
     withhold_launch(command + ['--check-ports'], job, 'ib_counters_unavailable')
+    withhold_launch(guarded, job, 'mixed_counter_sources')
     rx.write_text('0')  # A readable zero is not a missing counter.
     call(command + ['--check-ports'], job)
     for name, value, reason in [('counters/port_xmit_data', str(2**62), 'ib_counters_unavailable'),
@@ -739,9 +779,17 @@ os.execv({str(agent)!r}, ['agent', '--sysfs', {str(root / 'sys')!r},
         path.write_text(value)
         withhold_launch(command + ['--check-ports'], job, reason)
         path.write_text(good)
+    for counter in (root / 'sys/bus/pci/devices').glob('01*/infiniband/*/ports/1/counters/port_*_data'):
+        counter.unlink()
+    call(guarded, job)
+    call(guarded + ['--check-ports'], job, 2)
+    withhold_launch(command + ['--host-counters'], job, 'wrong_host_counter_mode')
+    withhold_launch(guarded, env | rank_env(worker, 0, size=2), 'wrong_host_counter_mode')
+    withhold_launch(command + ['--check-ports'], job, 'ib_counters_unavailable')
     for vendor in (root / 'sys/bus/pci/devices').glob('01*/vendor'):
         vendor.write_text('0x1234')
     withhold_launch(command + ['--check-ports'], job, 'no_ib_ports')
+    withhold_launch(guarded, job, 'no_ib_ports')
     local = env | rank_env(worker, 0, size=2)
     call(command + ['--check-ports'], local)
     if (root / 'out').exists():

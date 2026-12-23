@@ -102,7 +102,7 @@ def check_snapshot(snapshot, sku, local_only=False):
                             for pci, device in devices.items()), 'wrong_profile')
 
 
-def check_ports(snapshot, plan):
+def check_ports(snapshot, plan, *, host_counters=False):
     devices = {pci: dev for pci, dev in snapshot['devices'].items()
                if dev['kind'] == 'ib' and monitored_nic(pci, plan)}
     require(devices, 'no_ib_ports')
@@ -120,8 +120,11 @@ def check_ports(snapshot, plan):
                 and (down or (port['state'] == '4: ACTIVE' and valid_rate(port.get('rate')))), 'unverified_ib_port')
         seen.add(guid)
         adapters.add(name)
-        require(valid_counter(port.get('txBytes')) and valid_counter(port.get('rxBytes')),
-                'ib_counters_unavailable')
+        if host_counters:
+            require('txBytes' not in port and 'rxBytes' not in port, 'mixed_counter_sources')
+        else:
+            require(valid_counter(port.get('txBytes')) and valid_counter(port.get('rxBytes')),
+                    'ib_counters_unavailable')
 
 
 def environment(folder, plan, *, guarded_xml, peers=False):
@@ -245,6 +248,7 @@ def run(args):
                                 for key in ('RANK', 'SIZE', 'LOCAL_RANK', 'LOCAL_SIZE'))
     require(0 <= rank < world and 0 <= local < size <= 8 and world >= 2
             and (world == 2 * size or (plan is None and world == size)), 'unsupported_layout')
+    require(not args.host_counters or (args.expect_xml and world == 2 * size), 'wrong_host_counter_mode')
     executable, arguments = 'all_reduce_perf', ARGS
     if args.peer_pattern:
         pattern, = args.peer_pattern
@@ -277,8 +281,8 @@ def run(args):
     sample_start = datetime.now(timezone.utc)
     before = capture(agent, sku)
     check_snapshot(before, sku, world == size)
-    if args.check_ports and world != size:
-        check_ports(before, plan)
+    if (args.check_ports or args.host_counters) and world != size:
+        check_ports(before, plan, host_counters=args.host_counters)
     if plan is not None:
         check_plan(plan, args.mode, identity, size, before, datetime.now(timezone.utc))
         if policy.fixed_port:
@@ -334,10 +338,13 @@ def run(args):
         record['launchId'] = args.launch_id[0]
     if args.expect_xml:
         record['xmlInput'] = args.expect_xml[0]
+    if args.host_counters:
+        record['counterSource'] = 'host'
+    if args.host_counters or args.peer_pattern:
+        record.update(childPid=result.pid, sampleStart=sample_start.isoformat(), sampleEnd=sample_end.isoformat())
     if args.peer_pattern:
         require(evidence_bytes(path) == payload, 'changed_peer_matrix')
-        record.update(peerPattern=pattern, peerBinarySha256=binary_hash.hexdigest(), childPid=result.pid,
-                      sampleStart=sample_start.isoformat(), sampleEnd=sample_end.isoformat())
+        record.update(peerPattern=pattern, peerBinarySha256=binary_hash.hexdigest())
         files[peer_matrix.FILE] = hashlib.sha256(payload).hexdigest()
     (folder / 'record.json').write_text(json.dumps(record))
     return int(result.returncode != 0 or not captured)

@@ -163,6 +163,11 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   Report both peer contrasts per anchor only with complete matching controls,
   distinct attempts and authorization covering every run. Never substitute
   this descriptive comparison for a scheduling result.
+  For a two-worker guarded baseline only, [operator samples](docs/host-counters.md)
+  can supply counters when all worker readings are absent. Require explicit
+  opt-in on every rank, both hosts, a full identity and time join, and the
+  same source for both arms. No host mount, inference of allocation or
+  silent substitution for a reset, zero or partial worker reading.
   In the separate [pairing crossover](docs/pairing-trial.md) use two verified
   pairs per worker but one MPI rank and one active HCA per host. Check both
   plans against one launcher-supplied ID. Verify the granted GPU ordinals and

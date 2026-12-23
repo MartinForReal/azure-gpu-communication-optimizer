@@ -58,7 +58,7 @@ def rank_outputs(pattern, job, rank):
     return log, stdout
 
 
-def capture(root, workers, env, pattern):
+def capture(root, workers, env, pattern, *, host_counters=False):
     folder = root / pattern
     folder.mkdir()
     peers = PEERS[pattern]
@@ -74,7 +74,7 @@ def capture(root, workers, env, pattern):
 from pathlib import Path
 root = Path(__file__).parent
 view = json.loads((root / 'snapshot.json').read_text())
-if (root / 'started').exists():
+if (root / 'started').exists() and 'txBytes' in view['devices']['0107:00:00.0']['ports'][0]:
     for pci in ('0107:00:00.0', '0108:00:00.0'):
         port = view['devices'][pci]['ports'][0]
         port['txBytes'] += 335544320
@@ -113,10 +113,12 @@ sys.stdout.write(re.sub(r'(#\s+Rank\s+(\d+) Group\s+0 Pid)\s+\d+', lambda m: m[1
             args = ['baseline', '--sku', worker['pciMap']['sku'], '--agent', agent,
                     '--binary', binary, '--output', output, '--peer-sha256', hashlib.sha256(binary.read_bytes()).hexdigest(),
                     '--expect-xml', 'explicit', '--peer-pattern', pattern]
+            if host_counters:
+                args.append('--host-counters')
             call(TRIAL + ['check', *args], job)
-            if rank == 1:
+            if rank == 1 and not host_counters:
                 call(TRIAL + ['check', *args[:-5], '0' * 64, *args[-4:]], job, 1)
-            if rank == 0:
+            if rank == 0 and not host_counters:
                 for key in ('NCCL_TESTS_ALLTOALLV_MATRIX_FILE', 'NCCL_TESTS_ALLTOALLV_MATRIX_SCALE',
                             'NCCL_TESTS_SPLIT', 'NCCL_IB_HCA', 'NCCL_PXN_DISABLE', 'NCCL_CROSS_NIC'):
                     call(TRIAL + ['check', *args], job | {key: 'private-value'}, 1)
