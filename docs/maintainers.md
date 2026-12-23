@@ -107,6 +107,8 @@ result as an AllReduce or rail-placement comparison.
 
 For [host counters](host-counters.md), run `python3 -B test/verify-host-counters.py bin/agent`.
 Keep the restricted worker view and full synthetic host tree separate.
+Distinguish missing files from all reads failing in the real PCI reader.
+Expose the same idle outsider to both arms before changing its traffic.
 Shift a whole interval down by one counter unit without changing its delta.
 The single observation is plausible; the comparison must fail.
 

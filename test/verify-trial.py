@@ -51,6 +51,13 @@ def executable(path, body):
     return path
 
 
+def pci_reader(root, agent):
+    return executable(root / 'agent', f'''import os, sys
+os.execv({str(agent)!r}, ['agent', '--sysfs', {str(root / 'sys')!r},
+         '--gpu-proc', {str(root / 'proc')!r}, *sys.argv[1:]])
+''')
+
+
 def rank_env(worker, rank, size=4):
     return dict(target(worker), OMPI_COMM_WORLD_RANK=str(rank), OMPI_COMM_WORLD_SIZE=str(size),
                 OMPI_COMM_WORLD_LOCAL_RANK=str(rank % 2), OMPI_COMM_WORLD_LOCAL_SIZE='2',
@@ -723,10 +730,7 @@ def check_ports(agent, root, env):
     # Read the real agent's worker view, not a hand-built JSON approximation.
     reporting = runpy.run_path(str(ROOT / 'test/verify-reporting.py'))
     reporting['fixture'](root)
-    executable(root / 'agent', f'''import os, sys
-os.execv({str(agent)!r}, ['agent', '--sysfs', {str(root / 'sys')!r},
-         '--gpu-proc', {str(root / 'proc')!r}, *sys.argv[1:]])
-''')
+    pci_reader(root, agent)
     binary = executable(root / 'all_reduce_perf', 'raise SystemExit(79)')
     worker = {'pciMap': {'sku': reporting['SKU']},
               'grant': dict(instance='private-host', podUID='private-pod', workload='private-attempt')}
@@ -779,9 +783,27 @@ os.execv({str(agent)!r}, ['agent', '--sysfs', {str(root / 'sys')!r},
         path.write_text(value)
         withhold_launch(command + ['--check-ports'], job, reason)
         path.write_text(good)
-    for counter in (root / 'sys/bus/pci/devices').glob('01*/infiniband/*/ports/1/counters/port_*_data'):
+    # A complete read failure must never authorize a different counter source.
+    counters = list((root / 'sys/bus/pci/devices').glob('01*/infiniband/*/ports/1/counters/port_*_data'))
+    if len(counters) != 16:
+        raise RuntimeError('expected eight synthetic IB ports')
+    for bad in ('unavailable', str(2**62)):
+        for counter in counters:
+            counter.write_text(bad)
+        withhold_launch(guarded, job, 'unverified_counter_absence')
+    for counter in counters:
         counter.unlink()
+        counter.mkdir()  # Open succeeds; read fails, including as root.
+    withhold_launch(guarded, job, 'unverified_counter_absence')
+    for counter in counters:
+        counter.rmdir()
+    rx.write_text('invalid')  # Missing TX and failed RX is not a missing pair.
+    withhold_launch(guarded, job, 'unverified_counter_absence')
+    rx.unlink()
     call(guarded, job)
+    for group in {counter.parent for counter in counters}:
+        group.rmdir()
+    call(guarded, job)  # A namespace may omit the entire counter group.
     call(guarded + ['--check-ports'], job, 2)
     withhold_launch(command + ['--host-counters'], job, 'wrong_host_counter_mode')
     withhold_launch(guarded, env | rank_env(worker, 0, size=2), 'wrong_host_counter_mode')
@@ -1048,6 +1070,13 @@ def check_pairs(root, workers, bundle, env):
         raise RuntimeError('unchanged rank-local paths presented as a gain')
     if comparison['railGroupingChanged'] is not False:
         raise RuntimeError('distinct group relabeling shown as a grouping change')
+    # Counter-source evidence must never contradict the observed bytes.
+    for arm, phase in ((control, 'before'), (workers, 'after')):
+        sample = arm[0] / f'rank-0/{phase}.json'
+        snapshot = json.loads(sample.read_text())
+        snapshot['devices']['0108:00:00.0']['ports'][0]['countersAbsent'] = True
+        with edited({sample: snapshot}):
+            withheld_pair(pair, env, 'invalid_counter_interval')
     # The control directories were reversed. Worker 0 in both summaries must
     # still be the host of rank 0, not the first path on the command line.
     traffic = comparison.get('railTraffic')

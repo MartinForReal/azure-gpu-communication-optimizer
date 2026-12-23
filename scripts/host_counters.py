@@ -83,6 +83,12 @@ def window(directory, ranks, interval):
     return Window(min(starts), max(ends), hosts)
 
 
+def checked_delta(device, port, reason):
+    delta = counter_delta(device, port)
+    require(delta is not None and device['ports'][0]['rate'] == port['rate'], reason)
+    return delta
+
+
 def check_continuity(windows):
     first, second = sorted(windows, key=lambda w: w.start)
     require(first.end <= second.start, 'invalid_run_order')
@@ -94,8 +100,7 @@ def check_continuity(windows):
                 require(device['uuid'] == following[pci]['uuid'], 'host_gpu_mismatch')
                 continue
             port, = following[pci]['ports']
-            require(counter_delta(device, port) is not None and device['ports'][0]['rate'] == port['rate'],
-                    'host_counter_discontinuity')
+            checked_delta(device, port, 'host_counter_discontinuity')
 
 
 def measurements(host, before, after, used_gpus):
@@ -112,8 +117,7 @@ def measurements(host, before, after, used_gpus):
                         'host_gpu_mismatch')
             continue
         port, = last['ports']
-        delta = counter_delta(device, port)
-        require(delta is not None and device['ports'][0]['rate'] == port['rate'], 'invalid_host_interval')
+        delta = checked_delta(device, port, 'invalid_host_interval')
         if pci not in before['devices']:
             require(not any(delta.values()), 'unexplained_host_traffic')
             continue

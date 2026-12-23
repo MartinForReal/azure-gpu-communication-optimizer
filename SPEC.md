@@ -140,7 +140,9 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   launch. An optional `--check-libs` checks the trusted benchmark's startup
   dependencies on the rank. `--check-ports` optionally requires valid IB
   identities, link rates and both readable counters on the ports monitored
-  for network trials. Keep GPU-only checks independent of IB. A guarded XML baseline requires a single input
+  for network trials. A down, ungranted PXN control port need not report
+  a link rate, but must stay down and idle with readable counters. Keep
+  GPU-only checks independent of IB. A guarded XML baseline requires a single input
   (`absent`, `explicit` or `native`) and matching NCCL evidence on every rank.
   Only `pair --delivery` compares explicit and native delivery of identical
   reference bytes. It cannot identify who mounted the file, measure container
@@ -164,7 +166,8 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   distinct attempts and authorization covering every run. Never substitute
   this descriptive comparison for a scheduling result.
   For a two-worker guarded baseline only, [operator samples](docs/host-counters.md)
-  can supply counters when all worker readings are absent. Require explicit
+  can supply counters only when the worker reader confirms both files absent
+  on each monitored port. Failed reads and omitted values are not proof. Require explicit
   opt-in on every rank, both hosts, a full identity and time join, and the
   same source for both arms. No host mount, inference of allocation or
   silent substitution for a reset, zero or partial worker reading.

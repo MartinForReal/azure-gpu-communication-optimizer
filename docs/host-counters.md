@@ -1,8 +1,9 @@
 # The Pod can open IB. Can it measure traffic?
 
 **Use the worker's counters when possible.** If the Pod can identify its
-InfiniBand (IB) ports but **all** their TX and RX readings are absent, an
-authorized operator can measure the same ports on the two Linux VMs. Do
+InfiniBand (IB) ports but **both counter files are absent on every port**, an
+authorized operator can measure the same ports on the two Linux VMs. Here
+**host** means the AKS node (the Linux guest), not the physical server. Do
 not change the image, grant privileges or expose the host filesystem to the
 Pod. This is a source-only trial, not an installed service.
 
@@ -23,12 +24,12 @@ with `--check-ports` on each worker. Check the actual rank, not an init
 container or an interactive shell.
 
 - **Readable, including zero:** keep `--check-ports`. You do not need a host sample.
-- **No counters on either worker:** use the procedure below only if the
+- **Both files absent on both workers:** use the procedure below only if the
   operator can see the full, active NDv5 inventory on each VM. Use isolated
   workers with [dedicated IB devices](operations.md#dedicated-ib-on-multi-nic-nodes).
   Verify the allocation, permission to measure and isolation independently.
-- **Partial readings, changed addresses, missing identities or no authorized
-  host view:** stop. Do not substitute zeros, Ethernet statistics or a
+- **Partial readings, failed reads, changed addresses, missing identities or
+  no authorized host view:** stop. Do not substitute zeros, Ethernet statistics or a
   different device. A failed measurement does not imply a failed transfer.
 
 Why this can happen: Linux can create a [compatibility view](https://github.com/torvalds/linux/blob/v6.18/drivers/infiniband/core/device.c#L956-L1006)
@@ -42,8 +43,11 @@ This works for **two** matching NDv5 workers in [guarded XML trials](nccl-trial.
 and [peer matrices](peer-matrix.md). Keep the same counter source for both
 arms. Use synchronized clocks. Run `check` first. For `check` and `run`,
 replace `--check-ports` with `--host-counters` and keep `--expect-xml`.
-This explicitly requires *absent* worker counters, not failed or idle deltas.
-It does not run anything on a host.
+The worker reader must report `countersAbsent: true` for each monitored port.
+It sets this only when opening **both** files returns “not found”. Permission
+errors, bad numbers, overflows and older snapshots with omitted fields do not
+qualify (`unverified_counter_absence`). Any readable value, even zero, blocks
+substitution (`mixed_counter_sources`). The worker never starts a host process.
 
 On **each VM**, in an existing trusted operator context, use the same source
 revision and the [independently verified identity](nccl-trial.md#keep-identity-and-captures-private)

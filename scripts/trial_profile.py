@@ -141,7 +141,8 @@ def valid_counter(value):
 def counter_delta(device, current, *, ungranted_down=False):
     previous, = device['ports']
     expected = '1: DOWN' if ungranted_down else '4: ACTIVE'
-    if (previous.get('state') != expected or previous.get('layer') != 'InfiniBand'
+    if (any(p.get('countersAbsent', False) is not False for p in (previous, current))
+            or previous.get('state') != expected or previous.get('layer') != 'InfiniBand'
             or any(previous.get(k) != current.get(k) for k in ('adapter', 'number', 'guid', 'rail'))):
         return None
     delta = {}

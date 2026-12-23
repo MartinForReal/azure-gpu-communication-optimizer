@@ -227,8 +227,10 @@ not just an interactive container shell.
   control needs no IB port. `no_ib_ports` or `unverified_ib_port` means to
   check visibility, identity, link state and rate. `ib_counters_unavailable`
   means the rank cannot read both byte counters. Zero is readable; missing
-  is not. Passing the check cannot establish a grant or prove traffic.
-  If **all** counter fields are absent but identities are visible, see
+  is not. An ungranted PXN control port can be down without a rate. It must
+  still have a stable identity and readable counters, and stay down and idle.
+  Passing the check cannot establish a grant or prove traffic.
+  If **both files** are absent on every monitored port but identities are visible, see
   [measure on the two VMs](host-counters.md). The ordinary diagnostic
   command without either option still works.
 - `--expect-xml` is optional and for `baseline` only. `unexpected_xml_input`

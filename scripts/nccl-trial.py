@@ -55,6 +55,8 @@ def main():
         worker.add_argument('--launch-id', action='append', help='common launcher value for all fixed-port ranks')
         worker.add_argument('--binary', type=Path, required=True, help='trusted all_reduce_perf or peer alltoallv_perf')
     report = actions.add_parser('inspect', help='inspect one or two private worker captures offline', allow_abbrev=False)
+    # Keep the former help prefixes without abbreviating the new counter source.
+    report.add_argument('--h', '--he', '--hel', action='help', help=argparse.SUPPRESS)
     report.add_argument('workers', nargs='+', type=Path, help='one directory per worker in this run')
     report.add_argument('--host-counters', type=Path, action='append', metavar='DIR',
                         help='one private directory containing all four operator samples')

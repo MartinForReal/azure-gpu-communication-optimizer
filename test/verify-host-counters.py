@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 from tempfile import TemporaryDirectory
 
 
@@ -30,17 +31,14 @@ def hosts(root, agent, env, template):
         for gid in host.glob('sys/bus/pci/devices/*/infiniband/*/ports/1/gids/0'):
             guid = inventory[gid.parents[5].name]['ports'][0]['guid']
             gid.write_text(f'fe80::{int(guid, 16):x}')
-        reader = trial['executable'](host / 'agent', f'''import os, sys
-os.execv({str(agent)!r}, ['agent', '--sysfs', {str(host / 'sys')!r},
-         '--gpu-proc', {str(host / 'proc')!r}, *sys.argv[1:]])
-''')
+        pod = root / f'private-view-{i}'
+        shutil.copytree(host, pod, ignore=shutil.ignore_patterns('counters'))
+        trial['pci_reader'](host, agent)
+        reader = trial['pci_reader'](pod, agent)
         view = json.loads(call([reader, '--pci-map', '--sku', SKU], env).stdout)
         view['profileMatched'] = False
         keep = ('000b:00:00.0', '000c:00:00.0', '0107:00:00.0', '0108:00:00.0')
         view['devices'] = {k: view['devices'][k] for k in keep}
-        for device in view['devices'].values():
-            for port in device.get('ports', []):
-                del port['txBytes'], port['rxBytes']
         result.append(dict(host=host, pciMap=view, grant=deepcopy(worker['grant'])))
     return result
 
@@ -74,6 +72,11 @@ def capture(root, workers, env, pattern):
 
 def check(agent, root):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
+    help_text = call(TRIAL + ['inspect', '--help'], env).stdout
+    if not help_text or any(call(TRIAL + ['inspect', opt], env).stdout != help_text
+                            for opt in ('--h', '--he', '--hel')):
+        raise RuntimeError('inspect help no longer accepts its old prefixes')
+    call(TRIAL + ['inspect', root, '--host', root], env, 2)
     example = trial['PYTHON'] + [trial['ROOT'] / 'test/verify-reporting.py', agent, '--example', '--aligned']
     template = json.loads(call(example, env).stdout)
     workers = hosts(root, agent, env, template)
@@ -112,7 +115,7 @@ def check(agent, root):
         failure(mapped, env, 'unverified_peer_grant')
     print('PASS: optional peer grants cover the full operator window, not just the child lifetimes')
     check_continuity(command, b, env)
-    negative_controls(command, candidate, a, b, env)
+    negative_controls(command, control, candidate, a, b, env)
     # Exercise the other benchmark and reverse the chronological order.
     candidate, b = capture(root, workers, env, 'xml-candidate')
     control, a = capture(root, workers, env, 'xml-control')
@@ -152,7 +155,7 @@ def check_continuity(command, later, env):
             path.write_bytes(value)
 
 
-def negative_controls(command, candidate, a, b, env):
+def negative_controls(command, control, candidate, a, b, env):
     entry = b / 'after-1.json'
     raw = entry.read_bytes()
     value = json.loads(raw)
@@ -188,9 +191,17 @@ def negative_controls(command, candidate, a, b, env):
     for name in ('before.json', 'after.json'):
         file = candidate[0] / 'rank-0' / name
         snap = json.loads(file.read_text())
-        snap['devices']['0108:00:00.0']['ports'][0]['rxBytes'] = 0
+        port = snap['devices']['0108:00:00.0']['ports'][0]
+        port['rxBytes'] = 0
         with edited({file: snap}):
             failure(command, env, 'mixed_counter_sources')
+        del port['rxBytes'], port['countersAbsent']
+        # Older readers and failed reads omit the byte fields too.
+        with edited({file: snap}):
+            failure(command, env, 'unverified_counter_absence')
+        port['countersAbsent'] = 1
+        with edited({file: snap}):
+            failure(command, env, 'unverified_counter_absence')
     both = {}
     for name in ('before.json', 'after.json'):
         file = candidate[1] / 'rank-2' / name
@@ -202,14 +213,18 @@ def negative_controls(command, candidate, a, b, env):
     # Native IB can expose ungranted ports in sysfs. Making an outsider
     # visible to the Pod must not legalize traffic on that port.
     visible = {}
-    for name in ('before.json', 'after.json'):
-        file = candidate[1] / 'rank-2' / name
-        snap = json.loads(file.read_text())
-        extra = deepcopy(value['pciMap']['devices']['0103:00:00.0'])
-        del extra['ports'][0]['txBytes'], extra['ports'][0]['rxBytes']
-        snap['devices']['0103:00:00.0'] = extra
-        visible[file] = snap
+    extra = deepcopy(value['pciMap']['devices']['0103:00:00.0'])
+    del extra['ports'][0]['txBytes'], extra['ports'][0]['rxBytes']
+    extra['ports'][0]['countersAbsent'] = True
+    for arm in (control, candidate):
+        for name in ('before.json', 'after.json'):
+            file = arm[1] / 'rank-2' / name
+            snap = json.loads(file.read_text())
+            snap['devices']['0103:00:00.0'] = extra
+            visible[file] = snap
     with edited(visible):
+        if not json.loads(call(command, env).stdout)['rows']:
+            raise RuntimeError('idle visible outsider blocked a complete pair')
         bad = deepcopy(value)
         bad['pciMap']['devices']['0103:00:00.0']['ports'][0]['txBytes'] = 72
         try:
@@ -218,7 +233,7 @@ def negative_controls(command, candidate, a, b, env):
             report = json.loads(call(inspect, env, 1).stdout)
             if 'unexplained_port_activity' not in report['reasons']:
                 raise RuntimeError('unselected host traffic did not invalidate the interval')
-            failure(command, env, 'unmatched_inputs')
+            failure(command, env, 'unexplained_port_activity')
         finally:
             entry.write_bytes(raw)
     # Rank lifetimes and worker samples are disjoint, but the first

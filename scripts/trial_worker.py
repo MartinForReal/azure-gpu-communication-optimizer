@@ -122,8 +122,10 @@ def check_ports(snapshot, plan, *, host_counters=False):
         adapters.add(name)
         if host_counters:
             require('txBytes' not in port and 'rxBytes' not in port, 'mixed_counter_sources')
+            require(port.get('countersAbsent') is True, 'unverified_counter_absence')
         else:
-            require(valid_counter(port.get('txBytes')) and valid_counter(port.get('rxBytes')),
+            require(port.get('countersAbsent', False) is False
+                    and valid_counter(port.get('txBytes')) and valid_counter(port.get('rxBytes')),
                     'ib_counters_unavailable')
 
 
