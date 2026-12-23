@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 from tempfile import TemporaryDirectory
@@ -13,6 +14,8 @@ from tempfile import TemporaryDirectory
 trial = runpy.run_path(str(Path(__file__).with_name('verify-trial.py')))
 TRIAL, call, edited = (trial[key] for key in ('TRIAL', 'call', 'edited'))
 PEERS = {'matched': [2, 3, 0, 1], 'rotated': [3, 2, 1, 0], 'local': [1, 0]}
+GEOMETRY = '4 coll channels, 4 collnet channels, 0 nvls channels, 1 p2p channels, 1 p2p channels per peer'
+TWO_CHANNELS = GEOMETRY.replace('1 p2p channels, 1 p2p', '4 p2p channels, 2 p2p')
 
 
 def rank_outputs(pattern, job, rank):
@@ -31,7 +34,14 @@ def rank_outputs(pattern, job, rank):
         proxy = f'({rank ^ 1})' if pattern == 'rotated' else ''
         lines.extend([f'Channel 00/1 : {rank}[0] -> {peer}[0] [send] via NET/IB/{peer % 2}{proxy}/GDRDMA/Shared',
                       f'Channel 00/1 : {peer}[0] -> {rank}[0] [receive] via NET/IB/{rank % 2}/GDRDMA/Shared/flush=None'])
-    log = trial['sample_log'](rank, len(peers), gpu[rank], None, adapters, lines)
+    log = trial['sample_log'](rank, len(peers), gpu[rank], None, adapters, lines[:2])
+    entries = log.splitlines(keepends=True)
+    owner, init = entries[-1].split('NCCL INFO ', 1)
+    prefix = owner + 'NCCL INFO '
+    entries[-1:] = [prefix + f'[Rank {rank}] ' + init.replace('Init COMPLETE', 'Init START'),
+                   prefix + GEOMETRY + '\n', prefix + init]
+    # Runtime P2P connect emits these during the first grouped call, after Init.
+    log = ''.join(entries + [prefix + line + '\n' for line in lines[2:]])
     if pattern == 'rotated':
         log = log.replace('commId 0xabc', 'commId 0xdef')
     log, stdout = trial['rank_evidence'](gpu, rank, log, pattern == 'rotated')
@@ -262,6 +272,73 @@ def path_controls(command, runs, env):
     print('PASS: only peer setups count; known poor paths stay visible; ignored dense columns do not gate time')
 
 
+def multichannel_controls(command, runs, env):
+    def twice(roots):
+        return {f: ''.join(
+            line.replace('00/1', '02/1') + line.replace('00/1', '03/1') if 'Channel 00/1' in line
+            else line.replace(GEOMETRY, TWO_CHANNELS) for line in f.read_text().splitlines(keepends=True))
+                for root in roots for f in root.glob('rank-*/nccl.log')}
+
+    def withhold(argv, changes, reason, *, pair=True):
+        with edited(changes):
+            result = json.loads(call(argv, env, 1).stdout)
+        if (result['status'] == 'observed' or (pair and result.get('rows')) or reason not in result['reasons']
+                or any(private in json.dumps(result) for private in ('mlx5', 'worker-', '0xabc', 'foreign-fixture'))):
+            raise RuntimeError('expected private refusal for ' + reason)
+
+    two_channels = twice(runs['rotated'] + runs['matched'])
+    withhold(command, twice(runs['matched']), 'changed_peer_channels')
+    with edited(two_channels):
+        report = json.loads(call(command, env).stdout)
+        if report['candidate']['ib'] != 16 or report['control']['ib'] != 16 or not report['rows']:
+            raise RuntimeError('complete two-channel peer capture was withheld')
+
+    def change_matched_edge(transform):
+        return {f: ''.join(transform(line) if 'Channel 03/1' in line and '0[7] -> 2[7]' in line
+                           else line for line in text.splitlines(keepends=True))
+                if f.parent.parent in runs['matched'] else text for f, text in two_channels.items()}
+
+    withhold(command, change_matched_edge(lambda _: ''), 'unverified_network_peers')
+    for invalid_channel in ('00', '04'):
+        withhold(command, change_matched_edge(lambda line: line.replace('03/1', invalid_channel + '/1')),
+                 'unverified_network_peers')
+    # The base isn't implicit in the captured MPI rank order. A valid stripe may wrap.
+    with edited({f: text.replace('Channel 02/1', 'Channel 00/1') for f, text in two_channels.items()}):
+        call(command, env)
+
+    file = runs['matched'][0] / 'rank-0/nccl.log'
+    text = two_channels[file]
+    for changed, reason in (
+        (text.replace(TWO_CHANNELS, TWO_CHANNELS.replace('4 p2p channels', '8 p2p channels')),
+         'unverified_peer_channel_geometry'),
+        (''.join(line for line in text.splitlines(keepends=True) if TWO_CHANNELS not in line),
+         'unverified_peer_channel_geometry'),
+        (''.join(line for line in text.splitlines(keepends=True) if ' - Init START' not in line),
+         'unverified_peer_channel_geometry'),
+        (text.replace(TWO_CHANNELS, TWO_CHANNELS.replace('4 p2p channels', '3 p2p channels')), 'invalid_rank_log'),
+        (text.replace(TWO_CHANNELS, TWO_CHANNELS.replace('2 p2p channels per peer', '8 p2p channels per peer')),
+         'invalid_rank_log'),
+        (re.sub(r'^.*p2p channels per peer\n', lambda m: m[0] * 2, text, flags=re.M), 'invalid_rank_log'),
+        (re.sub(r'^([^:]+)(:.*p2p channels per peer)$', r'foreign-fixture\2', text, flags=re.M), 'invalid_rank_log'),
+        (re.sub(r'\[0\]( NCCL INFO .*p2p channels per peer)', r'[1]\1', text), 'invalid_rank_log'),
+    ):
+        if changed == text:
+            raise RuntimeError('peer geometry fixture mutation did not apply')
+        withhold(command, two_channels | {file: changed}, reason)
+
+    local = runs['local']
+    inspect = TRIAL + ['inspect', *local]
+    local_channels = twice(local)
+    with edited(local_channels):
+        report = json.loads(call(inspect, env).stdout)
+        if report['workers'][0]['localTransport']['p2p'] != 4:
+            raise RuntimeError('complete two-channel local peer capture was withheld')
+    file = local[0] / 'rank-0/nccl.log'
+    partial = ''.join(line for line in local_channels[file].splitlines(keepends=True) if 'Channel 03/1' not in line)
+    withhold(inspect, local_channels | {file: partial}, 'unverified_local_peers', pair=False)
+    print('PASS: full cyclic channel stripes only; missing, malformed and foreign geometry withheld')
+
+
 def verify(root, agent, benchmark):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
     example = trial['PYTHON'] + [trial['ROOT'] / 'test/verify-reporting.py', agent, '--example', '--aligned']
@@ -286,6 +363,7 @@ def verify(root, agent, benchmark):
     print('PASS: peer rotation isolated from rank, GPU and worker order')
     negative_controls(command, runs, env)
     path_controls(command, runs, env)
+    multichannel_controls(command, runs, env)
     if benchmark:
         trial['check_native'](root / 'local/worker-0', workers[0], env, benchmark.resolve(strict=True), peer=True)
 

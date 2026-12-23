@@ -96,7 +96,7 @@ trial() {
   mpirun --hostfile "$hosts" -np "$((nodes * per))" --map-by "ppr:${per}:node" \
     --bind-to none --wdir / --timeout 120 \
     python3 -B /opt/agco/scripts/nccl-trial.py "$1" baseline --sku "$sku" \
-    --peer-pattern "$pattern" --peer-sha256 "$sha" --expect-xml native --check-libs \
+    --peer-pattern "$pattern" --peer-sha256 "$sha" --expect-xml native --check-libs --check-ports \
     --identity-dir /run/trial/id --output "$out" --agent /opt/agco/bin/agent \
     --binary /opt/agco/bin/benchmark/alltoallv_perf
 }
@@ -123,8 +123,14 @@ python3 -B scripts/nccl-trial.py pair --peers \
   --candidate /private/matched/A /private/matched/B
 ```
 
-- Check `peerRanks` against the planned destinations. Inspect local setup,
-  `relaySetups`, both ends of each network direction, and both workers' port
+- Check `peerRanks` against the planned destinations. Retain the complete
+  `INIT` log on every rank. NCCL declares its [channel counts](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/init.cc#L1968-L1969)
+  during initialization. Each direction needs the full [set of peer setup
+  channels](https://github.com/NVIDIA/nccl/blob/351f33fd087e0c4d0cfb99f1c61dc13da7996c28/src/enqueue/enqueue.cc#L2796-L2828),
+  not just one surviving send and receive. Compare `peerChannels` across
+  the arms. A missing declaration or a different count withholds the pair.
+  These are setup records, not per-channel traffic measurements.
+- Inspect local setup, `relaySetups`, both ends of each network direction, and both workers' port
   deltas. `peerVolume` sums each used port once per direction. Two ranks per
   host need at least 2 × 20 × 16 MiB = **640 MiB each way per host** for the
   timed out-of-place exchange alone. `insufficient_peer_volume` withholds the

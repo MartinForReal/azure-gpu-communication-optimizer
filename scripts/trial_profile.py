@@ -124,6 +124,15 @@ def timestamp(value):
     return datetime.fromisoformat(value.replace('Z', '+00:00'))
 
 
+def monitored_nic(pci, plan):
+    # Baselines and fixed-port controls also check ungranted ports for activity.
+    return plan is None or MODES[plan['mode']].fixed_port or pci in plan['nics']
+
+
+def valid_counter(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
 def counter_delta(device, current, *, ungranted_down=False):
     previous, = device['ports']
     expected = '1: DOWN' if ungranted_down else '4: ACTIVE'
@@ -133,7 +142,7 @@ def counter_delta(device, current, *, ungranted_down=False):
     delta = {}
     for key in ('txBytes', 'rxBytes'):
         start, end = previous.get(key), current.get(key)
-        if type(start) is not int or type(end) is not int or not 0 <= start <= end < 2**64:
+        if not valid_counter(start) or not valid_counter(end) or end < start:
             return None
         delta[key] = end - start
     return delta

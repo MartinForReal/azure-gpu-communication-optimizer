@@ -69,6 +69,12 @@ and a genuine one-worker reduction in a two-worker job still pass. These
 checks verify joins, not concurrent transfers.
 Use [the trial runbook](docs/nccl-trial.md) for the remaining hardware gate.
 
+The [port preflight](docs/nccl-trial.md#check-the-environment-that-reaches-each-rank)
+uses the real PCI reader on a synthetic Linux tree. Removing one RX counter
+left eight active ports and the ordinary diagnostic `check` still passed.
+`--check-ports` blocked both `check` and `run` before creating any capture.
+A readable zero passed. No IB device was needed for the one-worker control.
+
 These additional offline checks use the same synthetic host inventory:
 
 - `python3 -B test/verify-pod-groups.py bin/agent` compares [multiple Pods per
@@ -122,6 +128,9 @@ checks establish three different things:
    overlapping samples, a missing direction, ring-only setup, insufficient
    port volume, an error count or a failed rank cannot yield a comparison.
    Extra ring setup cannot substitute for or erase valid peer directions.
+   In a two-channel fixture, removing both endpoints of one channel used to
+   leave a valid-looking direction. Now that incomplete direction, unknown
+   channel counts and noncontiguous channel sets withhold comparison.
    This uses synthetic device and log records, not driver calls.
 2. **Real binary, no GPU.** Use the [benchmark builder](docs/nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus)
    with `--with-peers`. The optional local startup check on a CPU host

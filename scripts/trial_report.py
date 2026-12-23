@@ -13,7 +13,7 @@ from nccl_local import local_setup
 from nccl_results import parse_results
 from trial_input import read_input
 from trial_profile import (MODES, PROFILE, Withheld, check_granted_devices, check_plan,
-                           counter_delta, pairing_gpu, require, timestamp, valid_id, valid_rate)
+                           counter_delta, monitored_nic, pairing_gpu, require, timestamp, valid_id, valid_rate)
 from trial_worker import NATIVE_XML, check_snapshot, evidence_bytes, load
 
 
@@ -235,7 +235,7 @@ def inventory(folder, record, seen, used_gpus, placement):
                 identities[pci] = uuid
                 gpus[pci] = slot
             continue
-        if local_only or (plan is not None and pci not in plan['nics'] and not fixed_port):
+        if local_only or not monitored_nic(pci, plan):
             continue
         previous, = prior['ports']
         port, = device['ports']
@@ -571,11 +571,12 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     if not result['correct']:
         reasons.add('incorrect_result')
     counts, workers, edges, relays = transport(ranks, logs, inventories, mode, reasons)
+    local_channels = {} if pattern == 'local' else None
     for index, (target, worker) in enumerate(zip(targets, workers, strict=True)):
         local = {rank: logs[rank] for rank, rec in ranks.items() if rec.worker == index}
         worker['localTransport'] = local_setup({r: log['localMessages'] for r, log in local.items()},
                                                {r: log['nvml'] for r, log in local.items()},
-                                               peers_only=pattern == 'local')
+                                               peers_only=pattern == 'local', channel_sets=local_channels)
         group = groups[target['instance']]
         worker['railGroupCount'] = len(set(group)) if group else None
         if group is None and MODES[mode].compare_cross_nic:
@@ -583,7 +584,8 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     digest = base['xmlSha256']
     if pattern:
         peers = peer_matrix.peer_ranks(pattern, len(ranks))
-        peer_matrix.check_setup(pattern, peers, workers, edges, relays, reasons)
+        geometry = peer_matrix.geometry(logs)
+        peer_matrix.check_setup(pattern, peers, workers, edges, relays, reasons, geometry, local_channels)
         # A slower route is a possible outcome, not missing evidence. Keep
         # incidental activity visible but never count it toward the floor.
         findings = reasons & {'non_gdr_channel', 'nonlocal_port', 'unexplained_port_activity'}
@@ -603,6 +605,7 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
         report['xmlInput'] = base['xmlInput']
     if pattern:
         report.update(kind='peer_matrix_capture', peerPattern=pattern, peerRanks=peers,
+                      peerChannels=dict(total=geometry[0], perPeer=geometry[1]) if geometry else None,
                       pathFindings=sorted(findings))
     return Analysis(report, base['target']['workload'], int(logs[0]['comm'], 16), inputs, link_rates,
                     edges, groups, nvlink_samples)

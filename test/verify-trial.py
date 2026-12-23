@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -530,6 +531,7 @@ def check_cross(root, aligned, env):
 
 def check(agent, root, mpi, benchmark):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
+    check_ports(agent, root / 'ports', env)
     bundle = json.loads(call(PYTHON + [ROOT / 'test/verify-reporting.py', agent, '--example'], env).stdout)
     aligned = check_cross_plans(agent, bundle, env)
     check_cross(root, aligned, env)
@@ -615,6 +617,19 @@ print('private-results')
     call(preflight, job | {'NCCL_GRAPH_FILE': '/operator/graph.xml'})
     if call(preflight, job).stdout or capture.exists():
         raise RuntimeError('preflight launched a benchmark')
+    # Rail plans monitor their granted set. An unmapped baseline monitors
+    # every visible port, including a device outside this plan.
+    snapshot = deepcopy(second['pciMap'])
+    ungranted = next(d for pci, d in snapshot['devices'].items() if d['kind'] == 'ib' and pci not in plan['nics'])
+    del ungranted['ports'][0]['txBytes']
+    (root / 'snapshot.json').write_text(json.dumps(snapshot))
+    call(preflight + ['--check-ports'], job)
+    withhold_launch(TRIAL + ['check', *baseline_args(root, second, capture, bench), '--check-ports'],
+                    job, 'ib_counters_unavailable')
+    del snapshot['devices'][next(iter(plan['nics']))]['ports'][0]['rxBytes']
+    (root / 'snapshot.json').write_text(json.dumps(snapshot))
+    withhold_launch(preflight + ['--check-ports'], job, 'ib_counters_unavailable')
+    (root / 'snapshot.json').write_text(json.dumps(second['pciMap']))
     # A missing output mount in a read-only worker can fail only after
     # other workers have launched. Detect it without writing a test file.
     private_parent = root / 'private-output'
@@ -692,6 +707,46 @@ def withhold_launch(options, env, reason):
         result = call(cmd, env, 1)
         if result.stdout or result.stderr != f'benchmark withheld: {reason}\n' or output.exists():
             raise RuntimeError(f'{reason} did not withhold a private launch')
+
+
+def check_ports(agent, root, env):
+    # Read the real agent's worker view, not a hand-built JSON approximation.
+    reporting = runpy.run_path(str(ROOT / 'test/verify-reporting.py'))
+    reporting['fixture'](root)
+    executable(root / 'agent', f'''import os, sys
+os.execv({str(agent)!r}, ['agent', '--sysfs', {str(root / 'sys')!r},
+         '--gpu-proc', {str(root / 'proc')!r}, *sys.argv[1:]])
+''')
+    binary = executable(root / 'all_reduce_perf', 'raise SystemExit(79)')
+    worker = {'pciMap': {'sku': reporting['SKU']},
+              'grant': dict(instance='private-host', podUID='private-pod', workload='private-attempt')}
+    job = env | rank_env(worker, 0)
+    command = TRIAL + ['check', *baseline_args(root, worker, root / 'out', binary)]
+    port = root / 'sys/bus/pci/devices/0101:00:00.0/infiniband/mlx5_ib0/ports/1'
+    rx = port / 'counters/port_rcv_data'
+    rx.unlink()  # Verbs and link identity can be visible without PMA counters.
+    call(command, job)  # Preserve ordinary diagnostic captures.
+    withhold_launch(command + ['--check-ports'], job, 'ib_counters_unavailable')
+    rx.write_text('0')  # A readable zero is not a missing counter.
+    call(command + ['--check-ports'], job)
+    for name, value, reason in [('counters/port_xmit_data', str(2**62), 'ib_counters_unavailable'),
+                                ('gids/0', 'fe80::2', 'unverified_ib_port'),  # same as another HCA
+                                ('gids/0', '', 'unverified_ib_port'),
+                                ('rate', '100 Gb/sec (4X NDR)', 'unverified_ib_port'),
+                                ('state', '1: DOWN', 'unverified_ib_port')]:
+        path = port / name
+        good = path.read_text()
+        path.write_text(value)
+        withhold_launch(command + ['--check-ports'], job, reason)
+        path.write_text(good)
+    for vendor in (root / 'sys/bus/pci/devices').glob('01*/vendor'):
+        vendor.write_text('0x1234')
+    withhold_launch(command + ['--check-ports'], job, 'no_ib_ports')
+    local = env | rank_env(worker, 0, size=2)
+    call(command + ['--check-ports'], local)
+    if (root / 'out').exists():
+        raise RuntimeError('port preflight created a capture')
+    print('PASS: actual PCI reader; network preflight checks identities, rates and readable counters, including zero')
 
 
 def check_loader(baseline, local, root):

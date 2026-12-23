@@ -138,7 +138,9 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   `check` must not launch. Only `run` starts a fixed checked AllReduce in the
   worker. Check that the capture destination has a writable ancestor before
   launch. An optional `--check-libs` checks the trusted benchmark's startup
-  dependencies on the rank. A guarded XML baseline requires a single input
+  dependencies on the rank. `--check-ports` optionally requires valid IB
+  identities, link rates and both readable counters on the ports monitored
+  for network trials. Keep GPU-only checks independent of IB. A guarded XML baseline requires a single input
   (`absent`, `explicit` or `native`) and matching NCCL evidence on every rank.
   Only `pair --delivery` compares explicit and native delivery of identical
   reference bytes. It cannot identify who mounted the file, measure container
@@ -183,7 +185,10 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
   `alltoallv_perf` from a guarded baseline. Preserve GPU assignments and
   one communicator; exchange 16 MiB per rank with one reciprocal peer.
   Check one approved executable digest on every rank. Join the child PID,
-  matrix, contiguous worker groups and both directions. Include counter
+  matrix, contiguous worker groups and both directions. Require a consistent
+  P2P channel declaration during Init and a complete cyclic set of declared
+  channels on each directed peer. This does not identify the schedule base
+  or which channels carried bytes. Include counter
   sampling in nonoverlap checks. Ignore unrelated ring setup. Report known
   suboptimal paths separately from incomplete evidence.
   Each worker's distinct selected IB ports must cover at least the timed

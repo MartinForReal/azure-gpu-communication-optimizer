@@ -12,8 +12,8 @@ import peer_matrix
 from nccl_channels import GDR_OVERRIDES, PEER_OVERRIDES, PXN_OVERRIDES
 from nccl_results import PEER_TEST
 from trial_input import MAX_INPUT_BYTES, read_input, worker_target
-from trial_profile import (MODES, PROFILE, check_plan, ordered_pairs, pairing_gpu,
-                           reference_devices, require, timestamp, valid_id)
+from trial_profile import (MODES, PROFILE, check_plan, monitored_nic, ordered_pairs, pairing_gpu,
+                           reference_devices, require, timestamp, valid_counter, valid_id, valid_rate)
 
 
 ARGS = '-b 16M -e 1G -f 4 -g 1 -t 1 -w 5 -n 20 -c 1 -d float -o sum'.split()
@@ -100,6 +100,28 @@ def check_snapshot(snapshot, sku, local_only=False):
     devices, reference = snapshot['devices'], reference_devices()
     require(devices and all(reference[pci] == (device['kind'], device['localityGroup'])
                             for pci, device in devices.items()), 'wrong_profile')
+
+
+def check_ports(snapshot, plan):
+    devices = {pci: dev for pci, dev in snapshot['devices'].items()
+               if dev['kind'] == 'ib' and monitored_nic(pci, plan)}
+    require(devices, 'no_ib_ports')
+    seen, adapters = set(), set()
+    for pci, device in devices.items():
+        require(len(device.get('ports', ())) == 1, 'unverified_ib_port')
+        port, = device['ports']
+        guid, name = port.get('guid'), port.get('adapter')
+        # An ungranted PXN control port may be down. It must still have
+        # readable counters: replay checks that it stayed idle.
+        down = plan and MODES[plan['mode']].pxn and pci not in plan['nics'] and port['state'] == '1: DOWN'
+        require(port['layer'] == 'InfiniBand' and type(port['number']) is int and port['number'] == 1
+                and guid and re.fullmatch('[a-f0-9]{16}', guid) and int(guid, 16) and guid not in seen
+                and valid_id(name) and name not in adapters
+                and (down or (port['state'] == '4: ACTIVE' and valid_rate(port.get('rate')))), 'unverified_ib_port')
+        seen.add(guid)
+        adapters.add(name)
+        require(valid_counter(port.get('txBytes')) and valid_counter(port.get('rxBytes')),
+                'ib_counters_unavailable')
 
 
 def environment(folder, plan, *, guarded_xml, peers=False):
@@ -255,6 +277,8 @@ def run(args):
     sample_start = datetime.now(timezone.utc)
     before = capture(agent, sku)
     check_snapshot(before, sku, world == size)
+    if args.check_ports and world != size:
+        check_ports(before, plan)
     if plan is not None:
         check_plan(plan, args.mode, identity, size, before, datetime.now(timezone.utc))
         if policy.fixed_port:

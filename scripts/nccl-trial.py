@@ -37,6 +37,8 @@ def main():
                             help='required only with --peer-pattern: approved alltoallv_perf SHA-256')
         worker.add_argument('--check-libs', action='store_true',
                             help='check the trusted MPI benchmark dependencies with the x86-64 glibc loader')
+        worker.add_argument('--check-ports', action='store_true',
+                            help='check two-worker IB port identities, rates and byte counters before launch')
         worker.add_argument('--output', type=Path, required=True, help='private, fresh directory for this attempt')
         worker.add_argument('--agent', type=Path, required=True, help='trusted AGCO binary with --pci-map')
         worker.add_argument('--access-probe', type=Path, help='trusted agco-access-probe for fixed-port trials')

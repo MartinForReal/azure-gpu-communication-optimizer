@@ -36,12 +36,31 @@ def check_rank(pattern, *, world_size, local_size, global_rank, local_rank):
             'unsupported_peer_layout')
 
 
-def check_setup(pattern, peers, workers, edges, relays, reasons):
+def geometry(logs):
+    declarations = {log.get('p2pGeometry') for log in logs.values()}
+    return declarations.pop() if len(declarations) == 1 else None
+
+
+def _complete_stripes(channels, expected, geometry):
+    total, per_peer = geometry
+    # NCCL device.h:256-258 maps part to (base + part) modulo total. The
+    # rank roster alone does not attest to NCCL's topology-dependent base.
+    return channels.keys() == expected and all(
+        len(stripe) == per_peer and all(0 <= channel < total for channel in stripe)
+        and (per_peer == total or sum((channel - 1) % total not in stripe for channel in stripe) == 1)
+        for stripe in channels.values())
+
+
+def check_setup(pattern, peers, workers, edges, relays, reasons, geometry, local_channels):
     expected = set(enumerate(peers))
+    if geometry is None:
+        reasons.add('unverified_peer_channel_geometry')
     if pattern == 'local':
         local = workers[0]['localTransport']
         # SHM setup does not identify the connection index at this pin.
         if local['status'] != 'observed' or local['shm'] or set(map(tuple, local['directions'])) != expected:
+            reasons.add('unverified_local_peers')
+        elif geometry is not None and not _complete_stripes(local_channels, expected, geometry):
             reasons.add('unverified_local_peers')
         return
     # The pinned P2P preconnect uses connection 1 (NCCL group.cc:222).
@@ -50,6 +69,12 @@ def check_setup(pattern, peers, workers, edges, relays, reasons):
             or {(src, dst) for _, _, src, dst in edges} != expected):
         reasons.add('unverified_network_peers')
         return
+    if geometry is not None:
+        channels = {}
+        for channel, _, src, dst in edges:
+            channels.setdefault((src, dst), set()).add(channel)
+        if not _complete_stripes(channels, expected, geometry):
+            reasons.add('unverified_network_peers')
     if relays:
         # A resolved send via a local GPU is an outcome of this test, never
         # permission to treat it as a direct connector in another comparison.
@@ -76,6 +101,8 @@ def comparison(rotated, matched):
     # A different destination is the experiment. Do not compare like-keyed
     # connectors or convert a sparse matrix into dense collective bandwidth.
     reasons = sorted(set(rotated['reasons']) | set(matched['reasons']))
+    if not reasons and rotated['peerChannels'] != matched['peerChannels']:
+        reasons = ['changed_peer_channels']
     rows = []
     if not reasons:
         a, b = rotated['rows'][0]['timeUs'], matched['rows'][0]['timeUs']

@@ -30,6 +30,10 @@ _INIT = re.compile(
     r'comm 0x[0-9a-fA-F]{1,16} rank (?P<rank>\d+) nranks (?P<world>\d+) '
     r'cudaDev (?P<cuda>\d+) nvmlDev (?P<nvml>\d+) busId (?P<bus>[0-9a-fA-F]{1,9}) '
     r'commId (?P<comm>0x[0-9a-fA-F]{1,16})) - Init (?P<phase>START|COMPLETE)', re.ASCII)
+# src/init.cc:1968-1969 (inside Init), src/graph/paths.cc:991-1018.
+_P2P_CHANNELS = re.compile(
+    r'\d+ coll channels, \d+ collnet channels, \d+ nvls channels, '
+    r'([1-9]\d?) p2p channels, ([1-9]\d?) p2p channels per peer', re.ASCII)
 
 # src/transport/net_ib/init.cc:276-278,638-678. Keep discovery indexes, even for RoCE.
 _DEVICE = re.compile(r'\[(\d+)\]([A-Za-z0-9_.-]+):([1-9]\d*)(?::(\d+))?/(IB|RoCE)', re.ASCII)
@@ -242,7 +246,8 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
     A complete Init is required. Discovery and local channels alone are not
     NET evidence. Invalid or ambiguous evidence raises a log-free ValueError.
     """
-    start = init = hca_filter = summary = None
+    start = init = hca_filter = summary = p2p = None
+    p2p_in_init = False
     virtual = []
     local_messages = []
     selected = set()
@@ -274,6 +279,15 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
             else:
                 init = match
                 process = owner
+        elif peer_trial and (' p2p channels' in message or ' coll channels,' in message):
+            geometry = _P2P_CHANNELS.fullmatch(message)
+            if p2p is not None or not geometry or init is not None:
+                raise ValueError('invalid peer channel declaration')
+            total, per_peer = map(int, geometry.groups())
+            if not 1 <= per_peer <= total <= 64 or total & (total - 1) or per_peer & (per_peer - 1):
+                raise ValueError('invalid peer channel geometry')
+            p2p = (total, per_peer, cuda)
+            p2p_in_init = start is not None
         elif message.startswith('NCCL_IB_HCA set by environment to '):
             # Generic ENV traces aren't the native plugin's once-only read
             # (src/transport/net_ib/init.cc:464-465). Still disqualify an
@@ -342,6 +356,10 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
     result = dict(rank=rank, world=world, gpu=_gpu(init['bus']), comm=init['comm'],
                   process=process, cuda=_number(init['cuda']), nvml=_number(init['nvml']),
                   filter=hca_filter, ibPorts=ib_ports, channels=channels)
+    if peer_trial:
+        if p2p is not None and p2p[2] != init['cuda']:
+            raise ValueError('foreign peer channel declaration')
+        result['p2pGeometry'] = p2p[:2] if p2p_in_init else None
     if routes:
         result['netDevices'] = ports
         result['localMessages'] = local_messages

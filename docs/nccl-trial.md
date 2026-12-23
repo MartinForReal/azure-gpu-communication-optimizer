@@ -174,7 +174,7 @@ trial() {
   mpirun --hostfile "$hosts" -np "$((nodes * per))" --map-by "ppr:${per}:node" \
     --bind-to none --wdir / --timeout 120 "${mpi_env[@]}" \
     python3 -B /opt/agco/scripts/nccl-trial.py \
-    "$1" "${arm[@]}" --check-libs --identity-dir /run/trial/id --output "$out" \
+    "$1" "${arm[@]}" --check-libs --check-ports --identity-dir /run/trial/id --output "$out" \
     --agent /opt/agco/bin/agent --binary /opt/nccl_tests/build/all_reduce_perf
 }
 trial check
@@ -221,6 +221,14 @@ not just an interactive container shell.
   path seen by each rank. Prefer installed paths. Do not copy arbitrary
   launcher paths to workers. This does not check GPU access, the kernel
   driver, the worker's verbs provider or exact library versions.
+- `--check-ports` checks the ports that replay will measure. Use it on both
+  `check` and `run`. A two-worker baseline or fixed-port test checks every
+  visible native IB port. Other plans check the granted ports. A one-worker
+  control needs no IB port. `no_ib_ports` or `unverified_ib_port` means to
+  check visibility, identity, link state and rate. `ib_counters_unavailable`
+  means the rank cannot read both byte counters. Zero is readable; missing
+  is not. The ordinary diagnostic command without this option still works.
+  Passing the check cannot establish a grant or prove traffic.
 - `--expect-xml` is optional and for `baseline` only. `unexpected_xml_input`
   means the source or digest does not match. Use one method per attempt. Do
   not import graphs or write topology or graph dumps in these runs. Retain

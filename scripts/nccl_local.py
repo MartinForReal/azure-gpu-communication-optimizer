@@ -37,13 +37,15 @@ def _summary(status, p2p=None, shm=None, indirect=None, directions=(), *, reason
     return report
 
 
-def local_setup(messages, nvml_by_rank, *, peers_only=False):
+def local_setup(messages, nvml_by_rank, *, peers_only=False, channel_sets=None):
     """Count P2P and SHM sender setup records, not connected peers or bytes.
 
     The init roster is authoritative; owners without payloads may be omitted.
     A bad local record withholds the whole summary. SHM does not print a
     connection index, so repeated SHM lines count as records, not unique
     connectors. The caller owns communicator/attempt and process validation.
+    An optional private output collects validated P2P channel IDs by direction;
+    these IDs are not included in the public summary.
     """
     if (not isinstance(messages, dict) or not isinstance(nvml_by_rank, dict) or not nvml_by_rank
             or any(not _valid_index(rank) or not _valid_index(nvml) for rank, nvml in nvml_by_rank.items())
@@ -90,4 +92,7 @@ def local_setup(messages, nvml_by_rank, *, peers_only=False):
         if len(nvml_by_rank) == 1:
             return _summary('not_applicable', 0, 0, 0)
         return _summary('unknown')
+    if channel_sets is not None:
+        for sender, receiver, channel, _ in connections:
+            channel_sets.setdefault((sender, receiver), set()).add(int(channel))
     return _summary('observed', p2p, shm, indirect, directions)

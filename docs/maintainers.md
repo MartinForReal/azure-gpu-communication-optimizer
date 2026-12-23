@@ -98,7 +98,8 @@ For [peer matrices](peer-matrix.md), run the [wrapper, native startup and
 upstream dispatch checks](../VALIDATION.md#peer-matrix-and-cpu-dispatch).
 Keep a rotation with at least four pairs: a two-pair swap cannot detect a
 wrong inverse. Verify both ends of every peer direction and reject a volume
-one byte below the timed payload in either direction. Never reuse a matrix
+one byte below the timed payload in either direction. Delete **both** ends of
+one channel while another still joins the same peers. Never reuse a matrix
 result as an AllReduce or rail-placement comparison.
 
 For [PXN](pxn-trial.md), run `python3 -B test/verify-pxn.py bin/agent`. Change
