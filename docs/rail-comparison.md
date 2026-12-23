@@ -12,6 +12,7 @@ reference pair   allocated port        rail ID   operator evidence
 ```
 
 **Try it:** [offline example](#offline-replay) | [real inputs](#input-contract) |
+[worker placement](#compare-worker-placement) | [SHARP snapshot](sharp-leaves.md) |
 [rail identity](#compare-rail-identity-without-changing-ports) |
 [cross-NIC policy](#compare-cross-nic-policy) |
 [run and inspect the benchmark](nccl-trial.md) |
@@ -105,8 +106,80 @@ check consistency, not authenticity. Use synchronized clocks.
   above the initial value between samples cannot be detected here.
 
 Exit 0 means a report, **not** a match. Inspect `status`, `reason` when present,
-`differentRailIndexes` (zero-based) and `expiresAt`. Malformed input exits 2
-without echoing it. Keep the independent fabric gate even if evidence is absent.
+`differentRailIndexes` (zero-based) and `expiresAt`. A fresh guest inventory
+with matching scope and identities can establish `ineligible` / `required_port_down`
+even when the separate switch observation has expired or its port list is
+malformed. In that case `evidence` reports `unknown` and a second reason.
+A stale guest capture cannot establish a down port. With active ports, expired
+leaf data gives `unknown` and a malformed port list exits 2 without echoing
+the input. This exception for a down link is for the ordinary diagnostic
+report only. A malformed list still exits 2 for split-Pod and fixed-port
+planning commands. None of these cases supplies a filter. Keep the fabric
+gate separate.
+
+## Compare worker placement
+
+For an opt-in scheduling preference, see [peer placement](peer-placement.md).
+That hint compares the complete inventory. The experiment below checks a
+specific set of rails, grants and workers, not a node label.
+
+**Does sharing the first switch on each rail help this job?** Test the same
+four eligible NDv5 workers in six separate two-worker runs. Do not compare
+just the fastest and slowest pair: one slow machine can skew that result.
+
+```text
+Worker index      0     1     2     3
+Rail 0 leaf       A     C     A     C
+Rail 1 leaf       B     D     B     D
+
+Same leaves       (0,2) (1,3)
+Different leaves  (0,1) (0,3) (1,2) (2,3)
+```
+
+Rehearse without a cluster using the real inventory command on synthetic devices:
+
+```sh
+python3 -B test/verify-reporting.py bin/agent --placement-example |
+  python3 -B scripts/compare-rails.py --placement-pairs
+```
+
+The whole group reports `status: different`. Only `placement.status: candidate`
+returns `same` and `different` arrays of zero-based input indexes. They describe
+this snapshot only. Regenerate after any change or expiry. This is not a
+four-worker benchmark, launch plan, scheduler policy or prediction of hop count.
+
+For real inputs, use the [private comparison request](#input-contract) and
+the [grant checks](#run-an-opt-in-nic-filter-trial) below. If you have an approved
+[SHARP snapshot](sharp-leaves.md), you can fill missing leaf IDs before comparing.
+Do not invent rail numbers from interface names. Require:
+
+- Exactly four distinct workers and at least two required rails. Within each
+  worker, the required rails use distinct leaves. Two pairs match on **every**
+  requested rail. The two groups share **no** leaves. A shared-switch fabric
+  or partial overlap is not this experiment.
+- The same ordered GPU and NIC PCI grants, local adapter mapping, PCI-to-rail
+  layout and [attested NCCL settings](#compare-rail-identity-without-changing-ports).
+  On each required rail, all four reports must show the same adapter name and
+  positive link `rate` in `Gb/sec` (including the link mode when present).
+  Grant only the paired NICs. Hold workload, XML, rank order, message sizes and
+  competing load fixed independently; the tool cannot verify them at launch.
+- For this mode each `grant` must also attest the same `authority`, `fabric`
+  and `generation` as this request. Include the worker's `podUID` and all
+  three `peerPodUIDs` in `peerInstances` order.
+  Recheck authority, capacity and reachability for each real run. A missing
+  mapping or stale grant must not turn into a placement preference.
+
+When `placement.status` is `withheld`, check its reason and the top-level
+status. Do not launch from this output. The existing worker plans still require
+matching leaves; do not use them or the fixed-placement `pair` command for this
+contrast. The operator runs each pair separately, interleaves repeats and checks
+correctness, actual endpoints and isolated port deltas. Compare each worker's
+same-leaf result against its two other peers. Report failures, time including
+queue and retries, and variation across repeats. A difference in this small
+sample is a reason to investigate, not evidence for a scheduling default.
+Use the [six-pair replay](nccl-trial.md#compare-six-worker-pairs) to check
+the completed block. For multiple Pods on one node, use the separate
+[peer-role check](pod-groups.md) before measuring any traffic.
 
 ## Run an opt-in NIC filter trial
 
@@ -125,7 +198,9 @@ attempt identity and supply each worker's independent `grant` record. See
   every peer if the cohort changes, even within one workload attempt.
 - `authorized`, `reachable` and `capacityVerified` set to true only after
   independently confirming fabric authorization, peer connectivity and the
-  necessary exclusive capacity for the job. Confirm `hostNamesVerified` (same
+  necessary exclusive capacity for the job. For a [multi-NIC node](operations.md#dedicated-ib-on-multi-nic-nodes),
+  a shared plugin slot or a process-level HCA filter cannot justify
+  `capacityVerified`. Confirm `hostNamesVerified` (same
   HCA names inside the worker) and `hcaFilterUnset` (no HCA override in either
   environment or NCCL config). The tool checks attestations, not live state.
   Leave them unset when uncertain. Recheck immediately before launch.
@@ -171,8 +246,8 @@ worker 2: r0=6, r1=7     =mlx5_ib6:1,mlx5_ib7:1       =mlx5_ib6:1:0,mlx5_ib7:1:1
 ```
 
 Use the same [input contract](#input-contract), grants and exact peer checks
-as above. For this experiment only, every worker must add an `nccl` object
-inside its `grant`. The synthetic example supplies these declarations:
+as above. Rail identity, cross-NIC and placement comparisons require each
+worker's `grant.nccl` object. The synthetic example supplies these declarations:
 
 ```json
 {"version":"2.32.7","net":"built-in-ib","crossNic":2,"unmerged":true,"singlePlaneVerified":true,

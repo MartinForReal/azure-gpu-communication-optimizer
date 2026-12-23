@@ -21,10 +21,22 @@ Workload -> Kubernetes -> GPU and IB drivers -> containerd -> NCCL
                                           AGCO supplies XML
 ```
 
+- Running a multi-NIC IB trial? [Reserve dedicated adapters](docs/operations.md#dedicated-ib-on-multi-nic-nodes), not shared slots.
 - Wrong GPU or NIC assigned? Check the [workload's DRA rules](docs/dra-scheduling.md).
   These examples work without AGCO.
+- Several Pods share a node? [Check access and compare rail assignments by peer](docs/pod-groups.md).
+- Cannot rebuild the training image? [Stage the optional rank check](docs/worker-access.md).
+- Both devices open, but GPU memory registration fails? [Test the assigned pair](docs/memory-registration.md).
 - Right devices, wrong path? [Check the port](docs/diagnostics.md) and
   [verify the XML mount](docs/user-guide.md).
+- Is the local GPU choice responsible? [Hold both NICs fixed and change one GPU](docs/pairing-trial.md).
+- Two GPU ranks share one eligible NIC? [Run the PXN send-proxy test](docs/pxn-trial.md).
+- Does the choice of peer matter? [Exchange the same bytes with matched and rotated ranks](docs/peer-matrix.md).
+- Same local path, different speeds between workers? [Compare the first
+  switches on each rail](docs/rail-comparison.md#compare-worker-placement).
+  This offline experiment requires independent fabric evidence.
+- Have a current switch map for every port? [Prefer a peer's group](docs/peer-placement.md)
+  using the existing scheduler. Keep eligibility and device requests separate.
 
 ## Hardware results: 16 H200 GPUs over InfiniBand
 
@@ -45,7 +57,9 @@ In a **separate** two-rank test with eight GPUs per rank, 1 GiB in-place bus
 bandwidth was 459.52 GB/s with AGCO versus 153.30 GB/s with no XML. The roughly
 3× difference is relative to missing topology, **not** the manual ConfigMap.
 
-Kevin tested `v0.1.0-alpha.4` in native opt-in mode on December 15, 2026.
+Kevin tested `v0.1.0-alpha.4` in native opt-in mode with the shared RDMA
+device plugin on December 15, 2026. This was an XML delivery test, not a
+comparison of shared and dedicated devices.
 These measurements are not a rerun of v0.1.0 or a qualification of other
 SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 
@@ -60,7 +74,9 @@ SKUs, DRA-only allocation, automatic policy, or NIXL/vLLM tuning.
 | Debug a missing mount or roll back | [Operations reference](docs/operations.md) |
 | Prefer profile-matched nodes or measure per-port traffic | [Optional NFD and metrics](docs/node-discovery.md) (source build) |
 | Compare expected, assigned and observed paths | [Read-only diagnostics](docs/diagnostics.md) (source build) |
+| Check rank order without rebuilding a GPU image | [Split-Pod grants](docs/pod-groups.md#same-rails-wrong-rank-order) · [Visible CUDA order](docs/worker-access.md#which-cuda-ordinal-matches-each-rank) (source tools) |
 | Ask Kubernetes for a matched GPU and IB adapter | [Native DRA examples](docs/dra-scheduling.md) (no agent) |
+| Plan a placement test without changing the scheduler | [Rail comparison](docs/rail-comparison.md) · [Optional SHARP input](docs/sharp-leaves.md) (source tools) |
 | Stage the Linux binary in a node image instead of Helm | [AgentBaker packaging](docs/agentbaker.md#stage-the-image-offline) |
 | Run CI checks or prepare a release | [Maintainer guide](docs/maintainers.md) |
 
@@ -194,7 +210,8 @@ to the regular injection policy. Test the exact framework build before rollout.
 
 | `gpu-topology.aks.azure.com/inference` | Adjustment |
 | --- | --- |
-| `nixl` | Set `NIXL_UCX_NET_DEVICES` only for one GPU with a matching active IB port. |
+| `nixl` | Set `NIXL_UCX_NET_DEVICES` for one GPU. Requires a NIXL build that reads the scoped prefix. |
+| `ucx` (source only) | Also requires `allowUCX=true`. Set process-wide `UCX_NET_DEVICES` for a single-GPU worker. |
 | `vllm` | Set `VLLM_GPU_NIC_PCIE_MAPPING` and `VLLM_NIC_SELECTION_VARS=UCX_NET_DEVICES:1` for worker-side selection. |
 
 Only an XML bridge with one GPU and one HCA is a pair. NDv4's shared bridges
@@ -203,7 +220,7 @@ device to NRI by path **and** device number. No device access is granted. An
 existing NIC selection variable cancels tuning. Use only where host IB device
 names and PCI identities are visible unchanged in the workload. UCX restrictions
 can reduce multi-rail performance. Validate GPU subsets and all-to-all reachability
-before enabling on real jobs. Do not set both strategies in one container.
+before enabling on real jobs. Choose [one strategy for the actual consumer](docs/user-guide.md#nixl-or-vllm-experimental).
 
 ## Operator boundaries and rollback
 

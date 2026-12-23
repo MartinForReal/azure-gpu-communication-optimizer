@@ -5,9 +5,19 @@ connector setup, not traffic, and cannot attest to the loaded binary or XML.
 """
 
 import re
+from typing import NamedTuple
 
+if __package__:
+    from .nccl_local import local_kind
+else:
+    from nccl_local import local_kind
 
 NCCL_VERSION = '2.32.7'
+GDR_OVERRIDES = frozenset({'NCCL_NET_GDR_LEVEL', 'NCCL_IB_GDR_LEVEL', 'NCCL_NET_GDR_READ', 'NCCL_NET_GDR_C2C'})
+PXN_OVERRIDES = frozenset({'NCCL_PXN_DISABLE', 'NCCL_P2P_PXN_LEVEL', 'NCCL_PXN_C2C',
+                           'NCCL_P2P_DISABLE', 'NCCL_P2P_LEVEL', 'NCCL_NVB_DISABLE'})
+PEER_OVERRIDES = GDR_OVERRIDES | PXN_OVERRIDES | {'NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE',
+                                                 'NCCL_NET', 'NCCL_RUNTIME_CONNECT'}
 
 
 # src/debug.cc:358-393 samples the logging thread's CUDA device. Proxy threads
@@ -21,6 +31,10 @@ _INIT = re.compile(
     r'comm 0x[0-9a-fA-F]{1,16} rank (?P<rank>\d+) nranks (?P<world>\d+) '
     r'cudaDev (?P<cuda>\d+) nvmlDev (?P<nvml>\d+) busId (?P<bus>[0-9a-fA-F]{1,9}) '
     r'commId (?P<comm>0x[0-9a-fA-F]{1,16})) - Init (?P<phase>START|COMPLETE)', re.ASCII)
+# src/init.cc:1968-1969 (inside Init), src/graph/paths.cc:991-1018.
+_P2P_CHANNELS = re.compile(
+    r'\d+ coll channels, \d+ collnet channels, \d+ nvls channels, '
+    r'([1-9]\d?) p2p channels, ([1-9]\d?) p2p channels per peer', re.ASCII)
 
 # src/transport/net_ib/init.cc:276-278,638-678. Keep discovery indexes, even for RoCE.
 _DEVICE = re.compile(r'\[(\d+)\]([A-Za-z0-9_.-]+):([1-9]\d*)(?::(\d+))?/(IB|RoCE)', re.ASCII)
@@ -106,7 +120,7 @@ _IMPLICIT_ID = 1 << 16
 
 def parse_graph(text, adapters, tagged):
     """Use only messages owned by this process, never text embedded in a log payload."""
-    filled, files, policies = [], [], []
+    filled, files, xml_settings, policies, pxn = [], [], [], [], []
     fallback = imported = False
     winners = set()
     for _, _, message in _messages(text):
@@ -114,8 +128,13 @@ def parse_graph(text, adapters, tagged):
             filled.append(message.removeprefix('ncclTopoPopulateNics : Filled '))
         elif message.startswith('Loading topology file '):
             files.append(message.removeprefix('Loading topology file '))
+        elif message.partition(' ')[0] == 'NCCL_TOPO_FILE':
+            # src/graph/topo.cc:2006-2012 logs only the explicit selection.
+            xml_settings.append(message)
         elif message.startswith('NCCL_CROSS_NIC '):
             policies.append(message.removeprefix('NCCL_CROSS_NIC '))
+        elif message.partition(' ')[0] in PXN_OVERRIDES or message.startswith('PXN Disabled as plugin'):
+            pxn.append(message)
         elif re.fullmatch(r'Could not find a path for pattern [0-9]+, falling back to simple order', message):
             fallback = True
         elif (message.startswith('NCCL_GRAPH_FILE set by environment to ')
@@ -124,7 +143,8 @@ def parse_graph(text, adapters, tagged):
         elif match := re.match(r'Pattern [0-9]+, crossNic ([0-9]+), nChannels [1-9][0-9]*,', message):
             winners.add(_number(match[1]))
     groups, conflict = _rail_groups(filled, adapters, tagged)
-    return dict(files=files, policies=policies, fallback=fallback, imported=imported, winners=winners,
+    return dict(files=files, xmlSettings=xml_settings, policies=policies, pxn=pxn, fallback=fallback,
+                imported=imported, winners=winners,
                 groups=groups, conflict=conflict)
 
 
@@ -221,17 +241,36 @@ def _messages(text):
         yield process, cuda, message
 
 
-def parse_rank(text: str) -> dict:
+class PeerChannelGeometry(NamedTuple):
+    total: int
+    per_peer: int
+
+
+def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=False, peer_trial=False) -> dict:
     """Return one rank's identity, optional HCA setting and NET records in log order.
 
     A complete Init is required. Discovery and local channels alone are not
     NET evidence. Invalid or ambiguous evidence raises a log-free ValueError.
     """
-    start = init = hca_filter = summary = None
+    start = init = hca_filter = summary = p2p = p2p_cuda = None
     virtual = []
+    local_messages = []
     selected = set()
     records = []
     for owner, cuda, message in _messages(text):
+        # A truncated local record may be classified independently, but a
+        # mixed line must not conceal a contradictory or malformed NET path.
+        if 'NET' not in message and local_kind(message):
+            if routes:
+                local_messages.append(message)
+            continue
+        # A distance override is a different experiment even if the expected
+        # HCA is still selected (src/graph/paths.cc:295,542).
+        key = message.partition(' ')[0]
+        if peer_trial and key in PEER_OVERRIDES:
+            raise ValueError('unexpected peer transport override')
+        if fixed_hca is not None and key in GDR_OVERRIDES:
+            raise ValueError('unexpected GDR override')
         if ' - Init ' in message:
             match = _INIT.fullmatch(message)
             if (not match or init or match['cuda'] != cuda
@@ -245,9 +284,23 @@ def parse_rank(text: str) -> dict:
             else:
                 init = match
                 process = owner
+        elif peer_trial and (' p2p channels' in message or ' coll channels,' in message):
+            geometry = _P2P_CHANNELS.fullmatch(message)
+            if p2p_cuda is not None or not geometry or init is not None:
+                raise ValueError('invalid peer channel declaration')
+            total, per_peer = map(int, geometry.groups())
+            if not 1 <= per_peer <= total <= 64 or total & (total - 1) or per_peer & (per_peer - 1):
+                raise ValueError('invalid peer channel geometry')
+            p2p_cuda = cuda
+            if start is not None:
+                p2p = PeerChannelGeometry(total, per_peer)
         elif message.startswith('NCCL_IB_HCA set by environment to '):
             # Generic ENV traces aren't the native plugin's once-only read
-            # (src/transport/net_ib/init.cc:464-465).
+            # (src/transport/net_ib/init.cc:464-465). Still disqualify an
+            # experiment that explicitly requires no override of any kind.
+            if require_plain_ib or (fixed_hca is not None and message.removeprefix(
+                    'NCCL_IB_HCA set by environment to ') not in (fixed_hca, fixed_hca + '.')):
+                raise ValueError('unexpected HCA override')
             continue
         elif message.startswith('NCCL_IB_HCA '):
             setting = re.fullmatch(r'NCCL_IB_HCA set to (\S+)', message)
@@ -265,13 +318,14 @@ def parse_rank(text: str) -> dict:
         elif message.startswith('Assigned NET plugin '):
             selected.add(message.removeprefix('Assigned NET plugin ').removesuffix(' to comm'))
         elif message.startswith('Channel ') or 'via NET/' in message:
-            # Ring lists and local P2P/SHM setups have no NET endpoint.
-            if 'NET' not in message and ('->' not in message or ' via P2P/' in message
-                                         or ' via SHM/' in message):
+            # Ring membership lists have no NET endpoint.
+            if 'NET' not in message and '->' not in message:
                 continue
             match = _CHANNEL.fullmatch(message)
             if not match:
                 raise ValueError('malformed NET channel')
+            if peer_trial and match['connection'] != '1':
+                continue  # the matrix uses NCCL's peer connector, not a ring
             records.append(match)
 
     if not init:
@@ -284,16 +338,35 @@ def parse_rank(text: str) -> dict:
     rank = _number(init['rank'], world - 1)
     nvml = _number(init['nvml'])
     ports = _ib_ports(summary, virtual) if summary is not None else {}
+    # Check the complete discovery list before reducing it to selected paths.
+    if (require_plain_ib or fixed_hca is not None) and any(
+            tag is not None or link != 'IB' for _, _, tag, link in ports.values()):
+        raise ValueError('expected untagged native IB only')
     ib_ports = {f'{name}:{port}' for name, port, _, link in ports.values() if link == 'IB'}
+    if fixed_hca is not None and (hca_filter != fixed_hca or ib_ports != {fixed_hca.removeprefix('=')}):
+        raise ValueError('expected one fixed HCA')
     channels = []
     seen = set()
     for record in records:
         channel = _channel(record, rank, world, nvml, ports)
+        if routes:
+            # net.cc passes this index to the proxy unchanged. A name alone
+            # cannot verify that the proxy process resolved the same port.
+            channel['netIndex'] = _number(record['device'])
+            channel['setup'] = dict(mapping=record['gdr'], flush=record['flush'], shared=bool(record['shared']))
         key = connector_key(channel)
         if key in seen:
             raise ValueError('duplicate NET channel')
         seen.add(key)
         channels.append(channel)
-    return dict(rank=rank, world=world, gpu=_gpu(init['bus']), comm=init['comm'],
-                process=process, cuda=_number(init['cuda']), nvml=_number(init['nvml']),
-                filter=hca_filter, ibPorts=ib_ports, channels=channels)
+    result = dict(rank=rank, world=world, gpu=_gpu(init['bus']), comm=init['comm'],
+                  process=process, cuda=_number(init['cuda']), nvml=_number(init['nvml']),
+                  filter=hca_filter, ibPorts=ib_ports, channels=channels)
+    if peer_trial:
+        if p2p_cuda is not None and p2p_cuda != init['cuda']:
+            raise ValueError('foreign peer channel declaration')
+        result['p2pGeometry'] = p2p
+    if routes:
+        result['netDevices'] = ports
+        result['localMessages'] = local_messages
+    return result

@@ -89,6 +89,9 @@ echo '{"gpuPCI":"0008:00:00.0","nicPCI":"0104:00:00.0","observedPort":"mlx5_ib3:
 
 Compare `txBytes` and `rxBytes` on the same port before and after an isolated
 run. These cumulative counters cover **all users of that port**. Missing or
-overflowing counters are omitted, not zero. Discard reset intervals. Use
+overflowing counters are omitted, not zero. Only `countersAbsent: true`
+identifies two missing counter files; omitted bytes alone can mean a failed
+read. See [operator sampling](host-counters.md) for the limited fallback.
+Discard reset intervals. Use
 [controlled benchmarks](aks-infiniband-pilot.md) to test bandwidth; neither
 port counters nor matching addresses prove an application's data path alone.

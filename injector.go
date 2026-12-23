@@ -24,6 +24,7 @@ type injector struct {
 	mode                      string
 	autoInject                bool
 	inference                 bool
+	allowUCX                  bool
 	excluded                  map[string]bool
 	ready                     atomic.Bool
 	requested, skipped, tuned atomic.Uint64
@@ -83,7 +84,7 @@ func allocated(s *snapshot, c *api.Container) ([]string, map[string]string) {
 }
 
 func tune(a *api.ContainerAdjustment, s *snapshot, c *api.Container, mode string, gpus []string, verbs map[string]string) {
-	if mode != "vllm" && mode != "nixl" {
+	if mode != "vllm" && mode != "nixl" && mode != "ucx" {
 		return
 	}
 	if hasEnv(c, "UCX_NET_DEVICES", "NIXL_UCX_NET_DEVICES", "VLLM_GPU_NIC_PCIE_MAPPING", "VLLM_NIC_SELECTION_VARS") {
@@ -101,7 +102,23 @@ func tune(a *api.ContainerAdjustment, s *snapshot, c *api.Container, mode string
 		a.AddEnv("VLLM_GPU_NIC_PCIE_MAPPING", strings.Join(pairs, ","))
 		a.AddEnv("VLLM_NIC_SELECTION_VARS", "UCX_NET_DEVICES:1")
 	} else if len(gpus) == 1 {
-		a.AddEnv("NIXL_UCX_NET_DEVICES", s.Local[gpus[0]].Name)
+		port := s.Local[gpus[0]]
+		key := "NIXL_UCX_NET_DEVICES"
+		if mode == "ucx" {
+			// The wider setting requires a single declaration of the paired
+			// verbs device, even when repeated entries have the same dev_t.
+			found := false
+			for _, d := range c.GetLinux().GetDevices() {
+				if d.GetPath() == port.Device {
+					if found {
+						return
+					}
+					found = true
+				}
+			}
+			key = "UCX_NET_DEVICES"
+		}
+		a.AddEnv(key, port.Name)
 	}
 }
 
@@ -150,7 +167,11 @@ func (p *injector) adjust(pod *api.PodSandbox, c *api.Container) (*api.Container
 	a := &api.ContainerAdjustment{}
 	if p.inference {
 		mode, _ := marker(ann, "inference")
-		tune(a, s, c, mode, gpus, verbs)
+		// The process-wide UCX setting is separately enabled and cannot be
+		// requested by the legacy annotation alone.
+		if mode != "ucx" || (p.allowUCX && ann[domain+"inference"] == "ucx") {
+			tune(a, s, c, mode, gpus, verbs)
+		}
 	}
 	dest := nativePath
 	if p.mode == "explicit" {

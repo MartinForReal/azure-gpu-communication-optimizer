@@ -28,6 +28,7 @@ jobs:
         run: |
           unformatted=$(gofmt -l ./*.go)
           if [[ -n "$unformatted" ]]; then echo "$unformatted"; exit 1; fi
+          test -z "$(gofmt -l ./cmd/agco-access)"
           go mod tidy -diff
           go vet ./...
           go test -race -shuffle=on -cover ./...
@@ -55,9 +56,38 @@ jobs:
         run: |
           python3 test/verify-diagnostics.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-reporting.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-pod-groups.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-leaf-group.py bin/release/v0.0.0-ci/agco-linux-amd64
           sh -n scripts/build-trial-benchmark.sh
+          sh -n scripts/check-nccl-tests.sh
+          sh -n test/run-peer-dispatch.sh
           python3 -B test/verify-trial.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-peer-matrix.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-host-counters.py bin/release/v0.0.0-ci/agco-linux-amd64
+          python3 -B test/verify-placement.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B -m unittest discover -s test -p 'test_*.py'
+
+      - name: Check native UCX settings, worker access and GPU pairing without hardware
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libibverbs-dev libucx0
+          python3 -B test/verify-ucx-binding.py bin/release/v0.0.0-ci/agco-linux-amd64
+          # Use only development headers and a link-time stub. Check the archive
+          # against the CUDA 12.8.1 redistrib manifest before extracting it.
+          export CUDA_HOME="$RUNNER_TEMP/access-cuda"
+          mkdir "$CUDA_HOME"
+          curl -fsSL --retry 3 https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz -o "$RUNNER_TEMP/cudart.tar.xz"
+          echo "8d566b5fe745c46842dc16945cf36686227536decd2302c372be86da37faca68  $RUNNER_TEMP/cudart.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/cudart.tar.xz" -C "$CUDA_HOME" --strip-components=1
+          ln -s lib "$CUDA_HOME/lib64"
+          sh scripts/build-worker-access.sh "$RUNNER_TEMP/worker-tools"
+          sh test/verify-access-probe.sh bin/release/v0.0.0-ci/agco-linux-amd64 "$RUNNER_TEMP/worker-tools/agco-access"
+          # Separate optional reader. Link against the CUDA 12.8.1 stub;
+          # exercise the process protocol with CPU-only synthetic counters.
+          curl -fsSL --retry 3 https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/linux-x86_64/cuda_nvml_dev-linux-x86_64-12.8.90-archive.tar.xz -o "$RUNNER_TEMP/nvml.tar.xz"
+          echo "d68109dcbf59691909c05b01213e5c3d19b4b27f7e7c18e42c6adc0a7f4f6f31  $RUNNER_TEMP/nvml.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/nvml.tar.xz" -C "$CUDA_HOME" --strip-components=1
+          sh test/verify-nvlink-reader.sh bin/release/v0.0.0-ci/agco-linux-amd64
 
   chart:
     name: Helm configuration and policy validation

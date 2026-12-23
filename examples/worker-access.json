@@ -1,0 +1,30 @@
+{
+  "volumes": [
+    {"name": "agco-access", "emptyDir": {"sizeLimit": "32Mi"}}
+  ],
+  "initContainers": [
+    {
+      "name": "stage-agco-access",
+      "image": "example.invalid/agco-access-stager@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "securityContext": {
+        "runAsNonRoot": true,
+        "runAsUser": 65532,
+        "runAsGroup": 65532,
+        "allowPrivilegeEscalation": false,
+        "readOnlyRootFilesystem": true,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"}
+      },
+      "volumeMounts": [{"name": "agco-access", "mountPath": "/out"}]
+    }
+  ],
+  "containers": [
+    {
+      "name": "worker",
+      "env": [
+        {"name": "AGCO_TRIAL_POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}}
+      ],
+      "volumeMounts": [{"name": "agco-access", "mountPath": "/opt/agco-access", "readOnly": true}]
+    }
+  ]
+}

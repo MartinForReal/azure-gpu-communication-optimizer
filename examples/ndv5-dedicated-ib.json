@@ -1,0 +1,28 @@
+{
+  "apiVersion": "resource.k8s.io/v1",
+  "kind": "ResourceClaimTemplate",
+  "metadata": {"name": "ndv5-dedicated-ib"},
+  "spec": {
+    "spec": {
+      "devices": {
+        "requests": [
+          {
+            "name": "ib",
+            "exactly": {
+              "deviceClassName": "rdma.kubernetes.azure.com",
+              "count": 8,
+              "selectors": [
+                {"cel": {"expression": "device.driver == \"dra.net\" && !device.allowMultipleAllocations"}},
+                {"cel": {"expression": "cel.bind(n, device.attributes[\"dra.net\"], \"rdma\" in n && n.rdma == true && (!(\"encapsulation\" in n) || n.encapsulation == \"infiniband\"))"}},
+                {"cel": {"expression": "cel.bind(n, device.attributes[\"dra.net\"], \"pciAddress\" in n && n.pciAddress in [\"0101:00:00.0\", \"0102:00:00.0\", \"0103:00:00.0\", \"0104:00:00.0\", \"0105:00:00.0\", \"0106:00:00.0\", \"0107:00:00.0\", \"0108:00:00.0\"])"}}
+              ]
+            }
+          }
+        ],
+        "constraints": [
+          {"requests": ["ib"], "distinctAttribute": "dra.net/pciAddress"}
+        ]
+      }
+    }
+  }
+}

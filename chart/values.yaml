@@ -7,6 +7,7 @@ injection:
   # auto applies to all non-excluded namespaces on matching nodes, not just labeled ones.
   policy: opt-in
 inference: false
+allowUCX: false # Process-wide binding for Pods requesting inference=ucx; requires inference.
 # Optional node inventory and per-port monitoring, independent of injection.
 ibMetrics: false
 nfd:

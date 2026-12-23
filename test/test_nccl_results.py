@@ -15,7 +15,7 @@ finally:
 GPUS = ['000c:00:00.0', '000a:00:00.0', '000c:00:00.0', '000a:00:00.0']
 
 
-def sample_output(gpus: list[str], nccl=23207) -> str:
+def sample_output(gpus: list[str], nccl=23207, *, time_scale=1) -> str:
     """One synthetic host per global rank, with canonical function-zero BDFs."""
     # src/util.cu:729-747, 774-814, 879-897. CUDA prints no PCI function.
     lines = [
@@ -41,6 +41,7 @@ def sample_output(gpus: list[str], nccl=23207) -> str:
         size = mib << 20
         line = f'{size:12}  {size // 4:12}     float     sum      -1'
         for us in (out_us, in_us):
+            us *= time_scale
             alg = size / (1000 * us)
             bus = alg * factor
             total += bus

@@ -69,6 +69,12 @@ class GraphRailGroups(unittest.TestCase):
 
 
 class RankLogTest(unittest.TestCase):
+    def test_local_prefix_cannot_hide_an_explicit_net_marker(self):
+        local = 'Channel 00/0 : 0[0] -> 1[1] via P2P/CUMEM'
+        for payload in (local, local.replace('P2P/CUMEM', 'SHM/direct')):
+            self.assert_rejected(sample_log(0, 4, _GPU, None, ['mlx5_ib7:1'], [
+                _SEND, payload + ' via NET/IB/0/GDRDMA']))
+
     def assert_rejected(self, log):
         with self.assertRaises(ValueError) as error:
             parse_rank(log)

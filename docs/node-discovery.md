@@ -5,7 +5,7 @@ Azure PCI inventory. Leave allocation to Kubernetes. A matching inventory
 is not evidence of free ports, working RDMA, successful injection or bandwidth.
 
 ```text
-Azure XML + guest PCI devices -> AGCO -> features.d/agco -> existing NFD -> node affinity
+Azure XML + guest PCI devices -> AGCO -> features.d/agco -> existing NFD -> affinity preferences
                                 |       (optional trusted rail map)
                                 +-----> /metrics -> per-port rates
 Driver ResourceSlices + workload claim -> scheduler -> device grant -> NCCL chooses paths
@@ -100,6 +100,81 @@ entry shown; incomplete by design, replace the timestamp and all values):
   **same layout**, not same free ports or same leaf switch. The NFD deadline
   never exceeds the inventory deadline. The next refresh can renew just the
   local facts. No automatic NCCL rail pinning or driver changes.
+
+### Optional leaf group for peer Pods
+
+To prefer peers attached to the same first switch on **each of eight rails**,
+use `feature.node.kubernetes.io/agco-leaf-group` as the `topologyKey` of a
+[preferred Pod affinity term](peer-placement.md) selecting those peers. Compare
+values only for equality. Different groups need not be disjoint; a missing
+label means unknown.
+This is not proof of reachability, capacity, device allocation or performance.
+Keep required eligibility rules separate. AGCO does not schedule Pods or create
+claims.
+
+Opt in per node by adding `leafSet` alongside `sku`, `fabric`, `expiresAt` and
+`ports` in the **same** `--rail-inventory` file. No new mount, permissions or
+daemon. This fragment extends the example above (one of eight entries shown
+in each required map):
+
+```json
+{
+  "leafSet": {
+    "authority": "source-a7",
+    "generation": "revision-b2",
+    "observedAt": "2029-12-31T23:30:00Z",
+    "gpuUUIDsByPCI": {"0008:00:00.0": "GPU-00000000-0000-4000-8000-000000000004"},
+    "leavesByGUID": {"0123456789abcdef": "id-c3"}
+  }
+}
+```
+
+- The fabric operator is authoritative. Authenticate the source, verify the
+  **current machine instance** and refresh after replacement or rewiring. Use
+  the same authority, generation and ID scheme across peers. AGCO cannot
+  establish provenance or observe the switches from PCI or adapter order.
+- `gpuUUIDsByPCI` must bind **all eight** canonical guest GPU PCI addresses to
+  their current GPU UUIDs, as observed in the guest `--pci-map` without rail
+  input. Use `GPU-` followed by 8-4-4-4-12 hex digits. IDs must be nonzero,
+  distinct and match at each address, ignoring letter case. Replacing a GPU
+  at the same address invalidates the old snapshot. Do not copy the example.
+- Require a complete NDv5 match and one native InfiniBand port (port 1,
+  `4: ACTIVE`) on each single-port HCA. Map exactly the eight local nonzero
+  GUIDs to either eight distinct leaf IDs or **one verified shared leaf**.
+  In both layouts supply all eight rail IDs and all eight attachments. Do
+  not copy a single observation to the other ports. Partially shared layouts
+  get no hint. The separate [four-worker comparison](rail-comparison.md#compare-worker-placement)
+  still needs distinct leaves per rail. Use unique, case-sensitive JSON keys
+  throughout the opted-in file. Missing, extra, duplicate or null
+  fields are invalid. Rail-only files still accept legacy key casing; spelling
+  `leafSet` differently or setting it to null is **not** an opt-out.
+- Use opaque authority, generation and leaf IDs: 1–128 ASCII letters, digits,
+  dots, underscores or hyphens, starting with a letter or digit. The existing
+  fabric and rail syntax still applies. No `unknown`, `none` or `null` in any
+  of these IDs (case-insensitive). Require `observedAt <= now < expiresAt` and
+  at most 24 hours from observation to expiry. Use RFC 3339 with `T` and either
+  `Z` or a numeric offset, and at most nine fractional digits.
+
+`--pci-map` adds only `leafGroup` to the rail report. NFD gets the identical
+32 lowercase hex digits: a versioned SHA-256 prefix over SKU, XML digest,
+fabric, authority, generation and sorted (rail, leaf) pairs. Local PCI wiring,
+adapter names, GPU UUIDs, GUIDs, input order and timestamps do not affect it.
+Neither output adds raw leaves, authority or generation. **Protect the input and the
+diagnostic report.** Labels reveal group membership and hashes of predictable
+IDs can be guessed. Use non-identifying, hard-to-guess tokens and review who
+can read labels before enabling this.
+
+For a matched port reporting `1: DOWN`, `--pci-map` reports `ineligible` on
+stderr. A missing or unverified port, unknown state or multiple ports report
+`unknown` instead. Both fail without a partial report. On the next refresh,
+invalid evidence withdraws operator hints but keeps independently verified local
+facts. Correcting the evidence restores the hints without a restart.
+The feature file expires at the earlier of three minutes or `expiresAt`;
+allow for NFD reconciliation. Omit `leafSet` to keep
+rail-only reporting, including before rollback to an agent that rejects the
+new field. To exercise the CLI and daemon without hardware, run
+`python3 -B test/verify-leaf-group.py bin/agent` on Linux. Add `--export PATH`
+to save one short-lived synthetic feature file for a separate reader test.
 
 ## Observe the ports
 

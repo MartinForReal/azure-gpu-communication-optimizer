@@ -102,6 +102,9 @@ func (m pciMapReport) features(t *topology, now time.Time) string {
 	if m.RailProfile != "" && now.Before(until) {
 		fmt.Fprintln(&b, featurePrefix+"rail-profile="+m.RailProfile)
 		fmt.Fprintln(&b, featurePrefix+"fabric-group="+m.Fabric)
+		if m.LeafGroup != "" {
+			fmt.Fprintln(&b, featurePrefix+"leaf-group="+m.LeafGroup)
+		}
 	}
 	return b.String()
 }

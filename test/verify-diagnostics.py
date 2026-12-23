@@ -11,6 +11,18 @@ import tempfile
 def check_examples(args):
     examples = Path(__file__).resolve().parents[1] / 'examples'
     model = json.loads(subprocess.check_output([*args, '--profile', '--pci-map']))['devices']
+    template = json.loads((examples / 'ndv5-dedicated-ib.json').read_text())
+    devices = template['spec']['spec']['devices']
+    request, = devices['requests']
+    rule = request['exactly']
+    addresses = sorted(bdf for bdf, dev in model.items() if dev['kind'] == 'ib')
+    expressions = [s['cel']['expression'] for s in rule.get('selectors', [])]
+    if (rule['count'] != len(addresses) or rule.get('adminAccess')
+            or sorted(re.findall(r'"([0-9a-f]{4}:00:00\.0)"', ' '.join(expressions))) != addresses
+            or not any('!device.allowMultipleAllocations' in expr for expr in expressions)
+            or devices.get('constraints') != [{'requests': [request['name']], 'distinctAttribute': 'dra.net/pciAddress'}]):
+        raise RuntimeError('dedicated-IB example must request every NDv5 NIC once without sharing')
+
     for mode in ('derived', 'exact'):
         template = json.loads((examples / f'ndv5-{mode}.json').read_text())
         requests = template['spec']['spec']['devices']['requests']

@@ -1,8 +1,8 @@
 # Pair a GPU with an InfiniBand adapter without AGCO
 
-**Already getting the right devices? Keep the existing claim.** Do not add a
-second claim or change the network driver to mount an NCCL file. A second
-request can reserve extra devices or leave the Pod pending.
+**Already getting the right dedicated devices? Keep the existing claim.**
+Do not add a second claim or change the network driver to mount an NCCL file.
+A second request can reserve extra devices or leave the Pod pending.
 
 ## Who makes the decision?
 
@@ -19,16 +19,85 @@ Pod -> template ------> controller creates one claim       publish device invent
 ```
 
 A Pod can also reference an existing ResourceClaim directly. In that case
-there is no template to expand. A derived attribute is a calculation inside
-a request, not a new resource. It changes how the scheduler compares devices,
-not who creates the claim. AGCO does neither job.
+there is no template to expand. For [multi-NIC trials](operations.md#dedicated-ib-on-multi-nic-nodes),
+give each worker Pod an independent IB claim. Do not reuse one network claim
+across workers. A derived attribute is a calculation inside a request, not a
+new resource. It changes how the scheduler compares devices, not who creates
+the claim. AGCO does neither job.
+
+## Reserve all eight NDv5 adapters
+
+**One worker Pod using the whole node:** request all eight verified guest IB
+functions. The [network-only example](../examples/ndv5-dedicated-ib.json) is
+for an NDv5 H100 or H200 worker with a separate GPU allocation. It replaces
+the network request, not the GPU request.
+
+```text
+7 dedicated + 1 shareable         → wait
+7 dedicated + 1 duplicate address → wait
+8 dedicated, distinct addresses   → allocate the set → NCCL chooses paths
+```
+
+- Use the [managed DRANET procedure](https://learn.microsoft.com/en-us/azure/aks/managed-support-for-dranet)
+  to verify the pool, `rdma.kubernetes.azure.com` class and `dra.net` driver.
+  This example uses `resource.k8s.io/v1`. Confirm the API server and scheduler
+  support [DRAConsumableCapacity](https://kubernetes.io/docs/concepts/resource-management/dynamic-resource-allocation/dra-features/#consumable-capacity).
+  AKS managed networking alone does not establish support for this selector.
+- [`!device.allowMultipleAllocations`](https://github.com/kubernetes/kubernetes/blob/v1.37.0/staging/src/k8s.io/api/resource/v1/types.go#L1685-L1699)
+  rejects devices advertised as shareable.
+  [`distinctAttribute`](https://github.com/kubernetes/kubernetes/blob/v1.37.0/staging/src/k8s.io/api/resource/v1/types.go#L1912-L1933)
+  requires different `dra.net/pciAddress` values **within
+  this claim**. The allowlist is the eight addresses in the [NDv5 profile](../profiles/ndv5-topo.xml).
+  Neither rule disables a classic device plugin. Different claims can select
+  aliases of the same function even within one pool. Verify one publisher
+  and one allocatable identity per function.
+- Check native InfiniBand on **each** allowed function before using this
+  example. The selector requires RDMA and rejects explicit non-IB encapsulation.
+  An IB-only virtual function can lack that attribute. Missing encapsulation
+  is not proof of IB. Confirm link layer, active port and PCI identity in
+  the worker too. If you cannot verify them, do not use the result.
+- Reference `ndv5-dedicated-ib` from the [worker Pod and container](#use-a-template-with-your-workload)
+  on the intended NDv5 pool. Check that admission preserved the constraint
+  and selectors. Require eight ordinary results with no `shareID` or admin
+  access. Resolve their driver, pool and device IDs to the expected set.
+  Do not fall back to a count-only request.
+  See the [synthetic scheduler test](../VALIDATION.md#scheduler-validation).
+
+**Two workers on one node:** for four adapters each, copy the template with
+`metadata.name: ndv5-four-ib` and set `spec.spec.devices.requests[0].exactly.count`
+to `4`. Keep all selectors and the distinct-address constraint. Reference the
+new template from both Pods so Kubernetes creates **two** claims. Verify the
+two PCI sets have no overlap and together cover all eight expected addresses.
+This does not place the Pods on one node or select which four each gets. If
+GPU locality matters, use the [pairing rules](#how-the-association-works)
+instead of choosing by count. Do not request the same adapters twice.
 
 ## Choose a rule only if pairing is missing
 
-For **one exclusive full GPU and one exclusive IB adapter** on a verified
-NDv5 layout, use two requests in **one** claim. Independent claims cannot
-share this constraint. If both drivers expose the same trusted locality key,
-use `matchAttribute` on that key directly. Otherwise:
+For **one exclusive full GPU and one exclusive IB adapter**, use two requests
+in **one** claim. Independent claims cannot share a `matchAttribute` constraint.
+The pairing examples below assume exclusive device classes. If the NIC class
+also offers shareable devices, require an additional NIC selector
+`!device.allowMultipleAllocations` where supported, or use an operator-verified
+exclusive class. A locality match is not an exclusivity check.
+
+**Trusted PCIe roots:** use [pcie-root-v1](../examples/pcie-root.json) only
+when both drivers publish the [standard `resource.kubernetes.io/pcieRoot`](https://kubernetes.io/docs/reference/node/dra-standard-device-attributes/)
+and you have verified its meaning on this platform. Both requests require a
+`pci<domain>:<bus>` string because two empty strings would also compare equal.
+The scheduler compares the roots directly, without an alpha gate or a mapping
+from endpoint addresses. A shared root does not prove exact PCIe neighbors or
+GPUDirect RDMA.
+
+The NIC must also report `dra.net/rdma: true` and `dra.net/encapsulation: infiniband`.
+[DRANET v1.6.0](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/pkg/inventory/db.go#L983-L1002)
+gets encapsulation from a network interface and publishes the root only if
+discovery succeeds. An IB-only virtual function (VF) can lack that interface.
+The [GB300 sample](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/examples/azure_aks_examples/gb300/resourceslice-dranet.yaml)
+reports RDMA and a PCI address but neither encapsulation nor `pcieRoot`. The
+strict template excludes a VF missing **either** field.
+
+If guest roots are missing or misleading on a verified NDv5 layout:
 
 - **Any compatible pair:** the [derived example](../examples/ndv5-derived.json)
   maps each driver's guest PCI address to a group with CEL. The scheduler
@@ -79,9 +148,11 @@ constraint per pair, for example `[gpu-a, nic-a]` and `[gpu-b, nic-b]`.
 Do not put `count: 2` on both sides of one match: that requires all four
 devices to share a group. For a full node with every endpoint already granted,
 let NCCL use the topology to choose paths. DRA does not bind ranks to ports.
-Inter-node fabric eligibility is a separate check: where available, a shared
-`azure.dra.net/interconnectSubgroupId` selector can restrict the NICs of all
-workers to a chosen [IB fabric](https://github.com/kubernetes-sigs/dranet/tree/main/examples/azure_aks_examples).
+Across nodes, use [`azure.dra.net/interconnectSubgroupId`](https://github.com/kubernetes-sigs/dranet/blob/8cce7acd14067158875212e8c575d42172baee8d/pkg/cloudprovider/azure/azure.go)
+only to filter for subgroup membership where you have verified the mapping.
+A match does not establish IB fabric eligibility, identify a physical rail or
+leaf, or prove end-to-end reachability. For several Pods on the same host,
+[check who received each pair and which peers can use it](pod-groups.md).
 
 ## Where can I add data?
 
@@ -171,8 +242,8 @@ and the [scheduler controls](../VALIDATION.md#scheduler-validation).
 
 1. Inspect `kubectl get deviceclasses` and `kubectl get resourceslices -o yaml`
    on the validation cluster. Confirm that each class selects only eligible
-   devices and the NIC class selects native IB. Adapt the sample class names
-   `gpu.nvidia.com` and `dranet.net`, PCI keys, string formats, and any required
+   devices and the NIC class selects native IB. Adapt the pairing sample class
+   names `gpu.nvidia.com` and `dranet.net`, PCI keys, string formats, and any required
    driver-specific configuration. Unknown addresses must not match. These
    files are examples, not driver installation or network configuration.
 2. Validate the chosen template in the workload namespace. For example:
@@ -181,8 +252,10 @@ and the [scheduler controls](../VALIDATION.md#scheduler-validation).
    kubectl --context "${CTX:?}" -n "${NS:?}" create --dry-run=server -o yaml -f examples/ndv5-derived.json
    ```
 
-   Confirm both `derivedAttributes` entries and `matchAttribute` survive.
-   A dry run alone does not test scheduling. If the gate is unavailable,
+   For the derived example, confirm both `derivedAttributes` entries and
+   `matchAttribute` survive. For `pcie-root-v1`, use `-f examples/pcie-root.json`
+   instead and check both requests' selectors and the root `matchAttribute`.
+   A dry run alone does not test scheduling. If `DRADerivedAttributes` is off,
    use the exact example or a driver-provided common attribute.
 3. Manage the chosen template with your workload deployment. Reference it
    in the **Pod spec**, for example under `spec.template.spec` of a Job:
@@ -193,7 +266,7 @@ and the [scheduler controls](../VALIDATION.md#scheduler-validation).
      node.kubernetes.io/instance-type: Standard_ND96isr_H100_v5
    resourceClaims:
    - name: pair
-     resourceClaimTemplateName: ndv5-derived  # or ndv5-exact
+     resourceClaimTemplateName: ndv5-derived  # or ndv5-exact, pcie-root-v1
    containers:
    - name: worker
      image: registry.k8s.io/pause:3.10  # replace with your workload

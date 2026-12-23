@@ -140,11 +140,11 @@ def check_worker_filters(bundle):
     select('candidate', None, mode='--suggest-hcas', request=unchanged)
 
 
-def check_comparison(report, other_report, example):
-    a, b = make_worker(report, 1), make_worker(report, 2)
-    b['evidence']['ports'].reverse()
+def synthetic_request(report, count=2):
+    workers = [make_worker(report, index + 1) for index in range(count)]
+    workers[1]['evidence']['ports'].reverse()
     request = dict(workload='job-a', fabric='lab', authority='operator', generation='g1',
-                   requiredRails=['r0', 'r1'], workers=[a, b])
+                   requiredRails=['r0', 'r1'], workers=workers)
 
     for w in request['workers']:
         w['grant'] = dict(gpuPCI=['000c:00:00.0', '000b:00:00.0'],
@@ -157,6 +157,141 @@ def check_comparison(report, other_report, example):
                           peerPodUIDs=['pod-' + p['instance'] for p in request['workers'] if p is not w],
                           expiresAt=w['pciMap']['expiresAt'])
         bind_grant_ids(w)
+    return request
+
+
+def placement_example(report):
+    request = synthetic_request(report, 4)
+    drop_extra_grants(request['workers'])
+    for i, worker in enumerate(request['workers']):
+        for key in ('authority', 'generation', 'fabric'):
+            worker['grant'][key] = request[key]
+        worker['grant']['nccl'] = nccl_runtime()
+        if i in (1, 3):
+            for port in worker['evidence']['ports']:
+                port['leaf'] = 'private-leaf-alt-' + port['rail']
+    return request
+
+
+def check_placement(report, other_report, unused_swap):
+    request = placement_example(report)
+
+    def compare(data):
+        result = subprocess.run(COMMAND + ['--placement-pairs'], input=json.dumps(data),
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode or result.stderr:
+            raise RuntimeError(f'placement comparison failed with exit {result.returncode}')
+        if any(value in result.stdout for value in ('private-leaf', 'worker-', 'GPU-', ':00:00.0', 'mlx5', 'hcaFilter')):
+            raise RuntimeError('placement output must contain only anonymous comparisons')
+        return json.loads(result.stdout)
+
+    response = compare(request)
+    if response['status'] != 'different' or response['placement'] != {
+            'status': 'candidate', 'same': [[0, 2], [1, 3]],
+            'different': [[0, 1], [0, 3], [1, 2], [2, 3]]}:
+        raise RuntimeError('expected six anonymous two-worker comparisons, not a four-worker run')
+
+    # Report indexes are local to the request, not machine identities.
+    workers = request['workers']
+    ordered = request | {'workers': [workers[i] for i in (0, 2, 3, 1)]}
+    if compare(ordered)['placement']['same'] != [[0, 1], [2, 3]]:
+        raise RuntimeError('pair membership changed when workers were reordered')
+    # Preserve the ordinary match gate even if placement analysis is possible.
+    suggestion = json.loads(subprocess.check_output(COMMAND + ['--suggest-hcas'], input=json.dumps(request),
+                                                    text=True, timeout=10))
+    if suggestion['trial']['status'] != 'withheld' or 'placement' in suggestion:
+        raise RuntimeError('cross-leaf comparison must never authorize an HCA filter')
+
+    def withheld(data, case):
+        result = compare(data)['placement']
+        if result['status'] != 'withheld' or 'same' in result or 'different' in result:
+            raise RuntimeError(f'placement pairs not withheld for {case}')
+
+    for key in ('authority', 'generation', 'fabric'):
+        changed = deepcopy(request)
+        grant = changed['workers'][2]['grant']
+        grant[key] = 'other-scope'
+        withheld(changed, 'mismatched grant ' + key)
+        del grant[key]
+        withheld(changed, 'missing grant ' + key)
+
+    broken = deepcopy(request)
+    broken['workers'][2]['grant']['reachable'] = False
+    withheld(broken, 'unreachable peer')
+
+    replaced = deepcopy(request)
+    replaced['workers'][3]['grant']['podUID'] = 'pod-replacement'
+    withheld(replaced, 'replaced Pod')
+
+    # Even if all leaves match within each pair, different layouts or
+    # different grants would change more than the placement variable.
+    for layout in (other_report, unused_swap):
+        changed = deepcopy(request)
+        changed['workers'][2] = placement_example(layout)['workers'][2]
+        if compare(changed)['status'] != 'different':
+            raise RuntimeError('wiring control must be valid on its own')
+        withheld(changed, 'swapped PCI-to-rail layout')
+    for value in (None, '100 Gb/sec (4X EDR)'):
+        changed = deepcopy(request)
+        port = ib_port(changed['workers'][0])
+        if value is None:
+            del port['rate']
+        else:
+            port['rate'] = value
+        withheld(changed, 'unknown or unequal rate on a required port')
+    for value in ('unknown', '0 Gb/sec', '400 GB/s', '400 Gb/sec (4X UNKNOWN)', '400 Gb/sec (4X HDR)'):
+        changed = deepcopy(request)
+        for worker in changed['workers']:
+            ib_port(worker)['rate'] = value
+        withheld(changed, 'equal invalid link rates')
+    changed = deepcopy(request)
+    changed['workers'][0]['grant']['nicPCI'].append('0101:00:00.0')
+    bind_grant_ids(changed['workers'][0])
+    withheld(changed, 'additional granted adapter')
+    changed = deepcopy(request)
+    changed['workers'][3]['grant']['gpuPCI'].reverse()
+    bind_grant_ids(changed['workers'][3])
+    withheld(changed, 'changed GPU order')
+    changed = deepcopy(request)
+    changed['workers'][0]['grant']['nccl']['crossNic'] = 0
+    withheld(changed, 'changed transport policy')
+
+    partial = deepcopy(request)
+    for i in (1, 3):
+        next(p for p in partial['workers'][i]['evidence']['ports'] if p['rail'] == 'r0')['leaf'] = 'private-leaf-r0'
+    withheld(partial, 'one common leaf between groups')
+    shared = deepcopy(request)
+    for worker in shared['workers']:
+        ports = worker['evidence']['ports']
+        next(p for p in ports if p['rail'] == 'r1')['leaf'] = next(p['leaf'] for p in ports if p['rail'] == 'r0')
+    withheld(shared, 'one first switch for multiple rails')
+    changed = deepcopy(request)
+    ib_port(changed['workers'][1])['adapter'] = 'mlx5_ib25'
+    withheld(changed, 'changed local HCA layout')
+
+    for section, field, value in [('grant', 'peerInstances', ['worker-1']),
+                                  ('grant', 'capacityVerified', False),
+                                  ('grant', 'expiresAt', workers[0]['observedAt']),
+                                  ('evidence', 'generation', 'g2'),
+                                  ('evidence', 'ports', []),
+                                  ('pciMap', 'profileMatched', False)]:
+        changed = deepcopy(request)
+        changed['workers'][2][section][field] = value
+        withheld(changed, field)
+    down = deepcopy(request)
+    ib_port(down['workers'][0])['state'] = '1: DOWN'
+    withheld(down, 'down link')
+    one_group = deepcopy(request)
+    for w in one_group['workers']:
+        for p in w['evidence']['ports']:
+            p['leaf'] = 'private-leaf-' + p['rail']
+    withheld(one_group, 'one group')
+    withheld(request | {'workers': workers[:3]}, 'three workers')
+
+
+def check_comparison(report, other_report, example):
+    request = synthetic_request(report)
+    a, b = request['workers']
     switched = make_worker(other_report, 2)
     switched['grant'] = deepcopy(b['grant'])
     switched['grant']['nccl'] = nccl_runtime()
@@ -202,7 +337,7 @@ def check_comparison(report, other_report, example):
     past = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
     future = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
     for field, value in [('generation', 'old'), ('authority', 'other'), ('instance', 'replaced'),
-                         ('observedAt', future), ('expiresAt', past), ('fabric', 'other')]:
+                         ('observedAt', future), ('fabric', 'other')]:
         stale = deepcopy(b)
         stale['evidence'][field] = value
         compare('unknown', workers=[a, stale])
@@ -235,20 +370,51 @@ def check_comparison(report, other_report, example):
     compare('unknown', workers=[a, duplicate])
     down = deepcopy(b)
     ib_port(down)['state'] = '1: DOWN'
-    compare('ineligible', workers=[a, down])
+    down_verdict = {'status': 'ineligible', 'reason': 'required_port_down'}
+    if compare('ineligible', workers=[a, down]) != down_verdict:
+        raise RuntimeError('down link with complete evidence changed the ordinary report')
     compare('match', workers=[a, down], requiredRails=['r1'])
-    compare('ineligible', workers=[a, c, down])
+    incomplete = compare('ineligible', workers=[a, c, down])
+    if incomplete.get('evidence') != {'status': 'unknown', 'reason': 'missing_leaf'}:
+        raise RuntimeError('a known down port masked missing leaf evidence')
     for value in [None, '3: ARMED', '']:
         invalid = deepcopy(b)
         ib_port(invalid)['state'] = value
         compare('unknown', workers=[a, invalid])
 
     # Fail closed for malformed input without reflecting the source in logs.
+    malformed = deepcopy(request)
+    malformed['workers'][0]['evidence']['ports'] = None
     for raw in ('{"private-leaf":', 'null', '{"workers":[]}', '{"private-leaf":1,"private-leaf":2}',
-                '{"fabric":"wrong",' + json.dumps(request)[1:], '[]' * 200):
+                '{"fabric":"wrong",' + json.dumps(request)[1:], '[]' * 200, json.dumps(malformed)):
         result = subprocess.run(COMMAND, input=raw, capture_output=True, text=True, timeout=10)
         if result.returncode != 2 or result.stdout or result.stderr != 'invalid comparison input\n':
             raise RuntimeError('malformed input was accepted or leaked diagnostics')
+
+    # The leaf failure can be on the down worker itself or on a peer.
+    withheld = {'status': 'withheld', 'reason': 'no_verified_match'}
+    expired = deepcopy(b)
+    expired['evidence']['expiresAt'] = past
+    if compare('unknown', suggest=True, workers=[a, expired]) != {
+            'status': 'unknown', 'reason': 'invalid_window', 'trial': withheld}:
+        raise RuntimeError('expired leaves with active ports must not authorize a trial')
+    ib_port(expired)['state'] = '1: DOWN'
+    missing_expiry = deepcopy(down)
+    del missing_expiry['evidence']['expiresAt']
+    for pair, reason in [([malformed['workers'][0], down], 'invalid_evidence_join'),
+                         ([a, expired], 'invalid_window'), ([a, missing_expiry], 'invalid_window')]:
+        result = compare('ineligible', suggest=True, workers=pair)
+        if result != down_verdict | {'evidence': {'status': 'unknown', 'reason': reason}, 'trial': withheld}:
+            raise RuntimeError(f'{reason} changed a known down link or allowed a filter')
+
+    # A DOWN bit alone is not proof: both guest clocks and the port identity matter.
+    expired_map = deepcopy(down)
+    expired_map['pciMap']['expiresAt'] = past
+    bad_port = deepcopy(down)
+    ib_port(bad_port)['guid'] = '0' * 16
+    for peer in (down | {'observedAt': old}, expired_map, bad_port):
+        if compare('unknown', suggest=True, workers=[a, peer])['trial'] != withheld:
+            raise RuntimeError('unverified guest port allowed a filter')
     compare('unknown', requiredRails='r0')
     for field, value in [('layer', 'Ethernet'), ('number', True), ('guid', '0' * 16),
                          ('adapter', 'mlx5_ib6'), ('rail', 'r1')]:
@@ -357,6 +523,8 @@ def check_comparison(report, other_report, example):
         if compare('match', workers=[a, bad], suggest=True)['trial']['status'] != 'withheld':
             raise RuntimeError(f'grant guard failed for {field}')
     for flags in (['--worker-filter', 'candidate'], ['--suggest-hcas', '--worker-filter', 'control'],
+                  ['--placement-pairs', '--worker-plan', 'control'], ['--placement-pairs', '--suggest-hcas'],
+                  ['--placement-pairs', '--suggest-rail-ids'], ['--placement-pairs', '--compare-cross-nic'],
                   ['--require-reduction'], ['--suggest-hcas', '--suggest-rail-ids'],
                   ['--suggest-rail-ids', '--require-reduction']):
         invalid_mode = subprocess.run(COMMAND + flags, input=json.dumps(request),

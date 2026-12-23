@@ -1,9 +1,16 @@
-"""Shared, bounded UTF-8 JSON input for trial commands and private capture files."""
+"""Shared launcher identity and bounded UTF-8 JSON input for trial commands."""
 
 import json
+import os
 
 
 MAX_INPUT_BYTES = 16 * 1024 * 1024
+
+
+def worker_target():
+    """The caller must validate this identity against the current assignment."""
+    return dict(workload=os.getenv('AGCO_TRIAL_WORKLOAD'), instance=os.getenv('AGCO_TRIAL_INSTANCE'),
+                podUID=os.getenv('AGCO_TRIAL_POD_UID'))
 
 
 def _unique_object(items):

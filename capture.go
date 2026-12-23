@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/netip"
 	"os"
@@ -24,16 +26,17 @@ type pciObservation struct {
 }
 
 type ibPort struct {
-	Rail    string   `json:"rail,omitempty"`
-	TxBytes *uint64  `json:"txBytes,omitempty"`
-	RxBytes *uint64  `json:"rxBytes,omitempty"`
-	Adapter string   `json:"adapter"`
-	Number  int      `json:"number"`
-	GUID    string   `json:"guid,omitempty"`
-	Layer   string   `json:"layer"`
-	State   string   `json:"state"`
-	Rate    string   `json:"rate,omitempty"`
-	PKeys   []string `json:"pkeys,omitempty"`
+	Rail           string   `json:"rail,omitempty"`
+	TxBytes        *uint64  `json:"txBytes,omitempty"`
+	RxBytes        *uint64  `json:"rxBytes,omitempty"`
+	CountersAbsent bool     `json:"countersAbsent,omitempty"`
+	Adapter        string   `json:"adapter"`
+	Number         int      `json:"number"`
+	GUID           string   `json:"guid,omitempty"`
+	Layer          string   `json:"layer"`
+	State          string   `json:"state"`
+	Rate           string   `json:"rate,omitempty"`
+	PKeys          []string `json:"pkeys,omitempty"`
 }
 
 type deviceTree struct{ fs.FS }
@@ -55,22 +58,33 @@ func (s deviceTree) entries(name string) []string {
 	return result
 }
 
-// Linux IB data counters use four-octet units. Missing, malformed or
-// overflowing values are unknown, not zero.
-func (s deviceTree) portBytes(file string) *uint64 {
-	v, err := strconv.ParseUint(s.read(file), 10, 62)
+// Only a missing file qualifies for operator-side sampling. Errors reading
+// an existing counter and invalid four-octet values are not proof of absence.
+func (s deviceTree) portBytes(file string) (value *uint64, absent bool) {
+	f, err := s.Open(file)
 	if err != nil {
-		return nil
+		return nil, errors.Is(err, fs.ErrNotExist)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return nil, false
+	}
+	v, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 62)
+	if err != nil {
+		return nil, false
 	}
 	bytes := v * 4
-	return &bytes
+	return &bytes, false
 }
 
 func (s deviceTree) readPort(dir, adapter string, number int) ibPort {
 	p := ibPort{Adapter: adapter, Number: number, Layer: s.read(dir + "/link_layer"), State: s.read(dir + "/state"), Rate: s.read(dir + "/rate")}
 	if p.Layer == "InfiniBand" {
-		p.TxBytes = s.portBytes(dir + "/counters/port_xmit_data")
-		p.RxBytes = s.portBytes(dir + "/counters/port_rcv_data")
+		var txAbsent, rxAbsent bool
+		p.TxBytes, txAbsent = s.portBytes(dir + "/counters/port_xmit_data")
+		p.RxBytes, rxAbsent = s.portBytes(dir + "/counters/port_rcv_data")
+		p.CountersAbsent = txAbsent && rxAbsent
 	}
 	// For native IB use only the default link-local GID's interface ID. A
 	// node GUID, a RoCE address or an arbitrary GID is not a port identity.
