@@ -410,6 +410,62 @@ def check_rails(command, cohorts, env, swapped):
     print('PASS: operator grants and setup rails joined independently of worker order or local rank')
 
 
+def idle_grant_controls(comparison, matched, env):
+    def reject(overrides, reason):
+        with edited(overrides):
+            refusal = trial['withheld_pair'](comparison, env, reason)
+        if 'peerRails' in refusal or refusal['reasons'] != [reason]:
+            raise RuntimeError('expected isolated peer refusal: ' + reason)
+
+    # Keep both granted HCAs visible. Both matched peers now use the first
+    # port on each worker, with the entire timed payload on that port alone.
+    changes = {}
+    for worker in matched:
+        for log in worker.glob('rank-*/nccl.log'):
+            changes[log] = log.read_text().replace('NET/IB/1/', 'NET/IB/0/')
+        before, = worker.glob('rank-*/before.json')
+        view = json.loads(before.read_text())
+        for field in ('txBytes', 'rxBytes'):
+            view['devices']['0108:00:00.0']['ports'][0][field] += 671088640
+        changes[before.with_name('after.json')] = view
+    with edited(changes):
+        result = json.loads(call(comparison, env).stdout)
+        rails = result['peerRails']
+        expected = [dict(worker=w, railIndex=r, idle=idle, txBytes=size, rxBytes=size)
+                    for w in range(2) for r, idle, size in [(0, False, 671088640), (1, True, 0)]]
+        if (rails['rankRailIndexes'] != [0, 1, 0, 1] or rails['candidate']['ports'] != expected
+                or any(p['idle'] for p in rails['control']['ports'])
+                or result['candidateFindings'] != ['nonlocal_port'] or result['rows'][0]['timeChangePct'] != -20):
+            raise RuntimeError('idle grants changed the rank map, selected-port bytes or peer comparison')
+        directions = {(d['sender'], d['receiver'], d['sendRailIndex'], d['receiveRailIndex'])
+                      for d in rails['candidate']['directions']}
+        if directions != {(src, dst, 0, 0) for src, dst in enumerate(PEERS['matched'])}:
+            raise RuntimeError('peer setups must identify the selected rail, not the idle one')
+        # A missing direction cannot hide behind another pair's traffic.
+        logs = (matched[0] / 'rank-1/nccl.log', matched[1] / 'rank-3/nccl.log')
+        reject({f: ''.join(line for line in f.read_text().splitlines(True) if '1[6] -> 3[6]' not in line)
+                for f in logs}, 'unverified_network_peers')
+        after = matched[0] / 'rank-0/after.json'
+        missing = deepcopy(changes[after])
+        del missing['devices']['0107:00:00.0']
+        reject({after: missing}, 'missing_granted_device')
+        for pci, field, delta, reason in [
+            ('0107:00:00.0', 'txBytes', 1, 'unexplained_port_activity'),
+            ('0101:00:00.0', 'rxBytes', 1, 'unexplained_port_activity'),
+            ('0107:00:00.0', 'txBytes', -1, 'invalid_counter_interval'),
+            ('0107:00:00.0', 'rxBytes', None, 'invalid_counter_interval'),
+            ('0108:00:00.0', 'rxBytes', -1, 'insufficient_peer_volume'),
+        ]:
+            altered = deepcopy(changes[after])
+            port = altered['devices'][pci]['ports'][0]
+            if delta is None:
+                del port[field]
+            else:
+                port[field] += delta
+            reject({after: altered}, reason)
+    print('PASS: complete reciprocal setups can share one granted port while the other stays idle')
+
+
 def cohort_controls(command, cohorts, runs, env):
     later, earlier = cohorts['rotated'], cohorts['matched']
     options = ['--peer-cohorts', later, earlier]
@@ -418,9 +474,8 @@ def cohort_controls(command, cohorts, runs, env):
         with edited(changes):
             reply = call(argv or command + options, env, 1)
         result = json.loads(reply.stdout)
-        if (result.get('rows') or 'peerRails' in result or reason not in result['reasons'] or reply.stderr
-                or any(v in reply.stdout for v in ('private-', 'GPU-', 'worker-', 'mlx5', ':00:00.0'))):
-            raise RuntimeError('expected peer grant refusal: ' + reason)
+        if result != dict(status='incomplete', reasons=[reason]) or reply.stderr:
+            raise RuntimeError('expected only a private peer grant refusal: ' + reason)
 
     # Neither the physical wiring nor the grant can be inferred from rank order.
     current = json.loads(later.read_text())
@@ -446,6 +501,22 @@ def cohort_controls(command, cohorts, runs, env):
     host = partial['workers'][0]
     host['evidence']['ports'] = [p for p in host['evidence']['ports'] if p['rail'] != 'r0']
     withheld({later: partial}, 'unverified_peer_rails')
+    for state, reason in [('2: INIT', 'unverified_peer_rails'), ('1: DOWN', 'ineligible_peer_rails')]:
+        changed = deepcopy(current)
+        changed['workers'][0]['pciMap']['devices']['0108:00:00.0']['ports'][0]['state'] = state
+        withheld({later: changed}, reason)
+    withheld({earlier: old | {'fabric': 'private-other'}}, 'ineligible_peer_rails')
+    print('PASS: unknown rail evidence and known exclusions give distinct private, incomplete results')
+    # Identical bad values across both arms must fail on their own merits,
+    # not just because a change would break the cross-run comparison.
+    for leaf, files in [(None, (earlier, later)), ('Unknown', (earlier, later)),
+                        (['private-leaf'], (earlier,)), ('private/bad', (later,))]:
+        invalid = {path: json.loads(path.read_text()) for path in files}
+        for request in invalid.values():
+            for worker in request['workers']:
+                next(p for p in worker['evidence']['ports'] if p['rail'] == 'r0')['leaf'] = leaf
+        withheld(invalid, 'invalid_peer_leaf')
+    print('PASS: only an omitted leaf permits a rail-only join; invalid values fail in either arm')
     # Coherent but reversed across both arms: every local PCI pair is valid,
     # but the operator assertion contradicts the worker's observed GPU order.
     reversed_grants = {f: json.loads(f.read_text()) for f in (earlier, later)}
@@ -466,6 +537,7 @@ def cohort_controls(command, cohorts, runs, env):
     if 'peerRails' in json.loads(call(command, env).stdout):
         raise RuntimeError('ordinary peer timings invented an allocation or rail map')
     print('PASS: grant scope, actual devices, lifetime and unchanged operator evidence gate the entire pair')
+    idle_grant_controls(command + options, runs['matched'], env)
 
 
 def verify(root, agent, benchmark):

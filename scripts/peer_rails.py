@@ -4,7 +4,7 @@ from locality_plan import attested_nccl_settings, valid_grant
 from nccl_channels import NCCL_VERSION
 from placement_block import cohort_grants, participants
 from rail_evidence import check_grants, compare_at, current_pods, grants_in_scope, placement_id
-from trial_profile import require, timestamp
+from trial_profile import require, timestamp, valid_id
 from trial_worker import load
 
 
@@ -13,7 +13,11 @@ def verified_cohort(request, ranks, interval):
     workers, rails = request['workers'], request['requiredRails']
     require(len(workers) == 2 and len(rails) * 2 == len(ranks), 'wrong_peer_cohort')
     result = compare_at(request, start, allow_rail_only=True)
+    require(result['status'] != 'ineligible', 'ineligible_peer_rails')
     require(result['status'] in ('match', 'different', 'rail_only'), 'unverified_peer_rails')
+    # Only omission means the operator made no first-switch assertion.
+    require(all('leaf' not in port or valid_id(port['leaf'])
+                for worker in workers for port in worker['evidence']['ports']), 'invalid_peer_leaf')
     grants = [w['grant'] for w in workers]
     require(grants_in_scope(request, grants) and all(
         valid_grant(w['grant'], w['pciMap']['devices']) and len(w['grant']['nicPCI']) == len(rails)
@@ -23,9 +27,9 @@ def verified_cohort(request, ranks, interval):
             and end < timestamp(result['expiresAt']), 'unverified_peer_grant')
     require(all(attested_nccl_settings(g) == (NCCL_VERSION, 2) and g['nccl'].get('crossNicUnset') is True
                 and g['nccl'].get('pxnUnset') is True for g in grants), 'unverified_peer_runtime')
-    assignments = cohort_grants(request)
-    participants(assignments, request['workload'], ranks)
-    return assignments, placement_id(request), result['status']
+    by_instance = cohort_grants(request)
+    participants(by_instance, request['workload'], ranks)
+    return by_instance, placement_id(request), result['status']
 
 
 def assignments(files, rosters, intervals):
@@ -69,7 +73,8 @@ def endpoints(run):
         for p in worker['ports']:
             if p['railIndex'] is not None:
                 by_slot[p['slot']] = p['railIndex']
-                ports.append(dict(worker=index, railIndex=p['railIndex'], txBytes=p['txBytes'], rxBytes=p['rxBytes']))
+                ports.append(dict(worker=index, railIndex=p['railIndex'], idle=p['idle'],
+                                  txBytes=p['txBytes'], rxBytes=p['rxBytes']))
         for path in worker['paths']:
             paired[path['rank']] = by_slot[path['gpuSlot']]
     return ([paired[i] for i in range(len(paired))],

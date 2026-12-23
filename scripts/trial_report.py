@@ -295,7 +295,7 @@ def relay_setups(proxies, edges, ranks, logs, inventories):
     return rows
 
 
-def transport(ranks, logs, inventories, mode, reasons):
+def transport(ranks, logs, inventories, mode, reasons, *, peer_join):
     counts = {key: 0 for key in ('ib', 'socket', 'roce', 'other', 'gdr', 'proxy', 'crossRail', 'nonlocal')}
     edges, proxies = {}, {}
     paths = [[] for _ in inventories]
@@ -384,7 +384,8 @@ def transport(ranks, logs, inventories, mode, reasons):
                 reasons.add('missing_ib_channels')
             for port in rows:
                 used = sends(port) or port['receive']
-                if port['railIndex'] is not None and not port.get('heldOut') and not used:
+                # A peer grant permits a port; it does not prescribe its use.
+                if not peer_join and not used and port['railIndex'] is not None and not port.get('heldOut'):
                     reasons.add('unused_required_rail')
                 if port['txBytes'] is None or port['rxBytes'] is None:
                     reasons.add('invalid_counter_interval')
@@ -392,6 +393,8 @@ def transport(ranks, logs, inventories, mode, reasons):
                     reasons.add('idle_channel_port')
                 elif not used and (port['txBytes'] or port['rxBytes']):
                     reasons.add('unexplained_port_activity')
+                elif peer_join and port['railIndex'] is not None:
+                    port['idle'] = not used
         workers.append({'ports': rows, 'paths': paths[index]})
     if not complete or unknown_rails or counts['proxy']:
         counts['crossRail'] = None
@@ -462,8 +465,8 @@ def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_red
     if peer_grants is not None:
         require(pattern in ('matched', 'rotated') and placement_grants is None, 'invalid_peer_mode')
     grants = peer_grants if peer_grants is not None else placement_grants
-    host = any('counterSource' in r.record for r in ranks.values())
-    if host or window:
+    has_counter_source = any('counterSource' in r.record for r in ranks.values())
+    if has_counter_source or window:
         require(mode == 'baseline' and worker_count == 2 and 'xmlInput' in base and placement_grants is None
                 and all(r.record.get('counterSource') == 'host' for r in ranks.values()), 'wrong_host_counter_mode')
     if any('peerPattern' in r.record or peer_matrix.FILE in r.record['files'] for r in ranks.values()):
@@ -483,7 +486,7 @@ def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_red
     except (OSError, ValueError):
         raise Withheld('invalid_results') from None
     require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
-    if pattern or host:
+    if pattern or has_counter_source:
         for _, _, rec in ranks.values():
             require(timestamp(rec['sampleStart']) <= timestamp(rec['startedAt'])
                     and timestamp(rec['endedAt']) <= timestamp(rec['sampleEnd']), 'invalid_counter_window')
@@ -492,7 +495,7 @@ def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_red
                 all(type(r.record['childPid']) is int and r.record['childPid'] == processes[i].pid
                     for i, r in ranks.items()), 'wrong_rank_process')
     reasons = set()
-    if host and not window:
+    if has_counter_source and not window:
         reasons.add('host_samples_required')
     logs, inventories, seen = {}, [], set()
     activity, nvlink_samples = [], {}
@@ -586,7 +589,8 @@ def analyze_ranks(ranks, *, placement_grants=None, peer_grants=None, require_red
                 and all(r.record.get('launchId') == launch_id for r in ranks.values()), 'unmatched_pairing_plan')
     if not result['correct']:
         reasons.add('incorrect_result')
-    counts, workers, edges, relays = transport(ranks, logs, inventories, mode, reasons)
+    counts, workers, edges, relays = transport(ranks, logs, inventories, mode, reasons,
+                                               peer_join=peer_grants is not None)
     local_channels = {} if pattern == 'local' else None
     for index, (target, worker) in enumerate(zip(targets, workers, strict=True)):
         local = {rank: logs[rank] for rank, rec in ranks.items() if rec.worker == index}

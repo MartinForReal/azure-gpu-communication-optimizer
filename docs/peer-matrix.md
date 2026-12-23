@@ -146,12 +146,14 @@ python3 -B scripts/nccl-trial.py pair --peers \
   not the unsupported in-place column or the dense `busbw` formula.
 - Require separate counter sampling windows, not just separate child runs.
   If either run is incomplete or diagnostic only, do not use a time delta.
-  Check changed inputs, missing directions, non-IB paths and idle counters.
+  Check changed inputs, missing directions, non-IB paths and zero bytes on
+  a selected direction.
   A resolved local proxy is a valid outcome for this peer test only. Read
   `controlFindings` and `candidateFindings`: a nonlocal NIC or a missing
-  GDR flag on an observed connector can explain slower transfers. Traffic
-  on other ports is reported but not counted toward the floor. Repeat under
-  isolated load before drawing conclusions from such a timing.
+  GDR flag on an observed connector can explain slower transfers. With worker
+  counters alone, traffic on other ports is reported but not counted toward
+  the floor. With operator samples or grants it withholds the comparison.
+  Repeat under isolated load before drawing conclusions from a timing.
 - Repeat interleaved trials under the same load. If peer selection matters,
   test the [rank order](worker-access.md#which-cuda-ordinal-matches-each-rank)
   in the real job separately. Hold the application's peer relationships fixed.
@@ -186,8 +188,10 @@ a network filter, another claim or an operator file in a Pod.
   Require 2.32.7, `crossNic: 2`, `crossNicUnset: true` and `pxnUnset: true`
   in `grant.nccl`. Keep the worker and operator adapter names identical.
 - Supply independent PCI, port number and GUID evidence for every required
-  rail. An absent `leaf` leaves the first-switch comparison `unknown`. A
-  missing rail is not an unknown switch: it withholds this comparison.
+  rail, even if the port stays idle. If the first switch is unknown, omit
+  `leaf` for that port in both arms. The rail comparison can still proceed
+  with `leafStatus: unknown`. A supplied `leaf` must be a valid ID, not
+  `null` or a placeholder such as `"unknown"`.
 - Refresh guest inventories and assignments after the earlier attempt and
   before each new run. Hold the inventory generation, devices, rail layout
   and any observed leaves fixed. Each authorization must cover the full
@@ -211,12 +215,23 @@ On a complete comparison, read `peerRails`:
   setups with different endpoint rails **including** resolved proxies. This
   is distinct from the direct-only `crossRail` metric. Different rails are
   a finding, not a reason to drop an otherwise valid time.
-- `ports` gives the two byte deltas once per granted port. Worker 0 contains
-  global rank 0, regardless of directory order. `leafStatus` compares the
-  two workers on corresponding rails. It does not trace a packet or prove
-  that all ports transferred simultaneously.
+- `ports` gives `txBytes` and `rxBytes` once per granted port. Worker 0
+  contains global rank 0, regardless of directory order. `idle: true` means
+  no direct send, proxy send or receive selected that port **and** both
+  measured deltas were zero. Missing or reset counters never count as idle.
+- `leafStatus` compares the two workers on corresponding rails. It does not
+  trace a packet or prove that all ports transferred simultaneously.
 
-Invalid or stale assignments give no joined timings. Unexplained activity
-on other ports also withholds this stricter comparison. Keep `inspect` for
-independent observations. Without `--peer-cohorts`, `pair --peers` does not
-claim verified assignments or physical rail identity.
+The full grant must remain visible, but complete reciprocal setups can use
+fewer ports. For example, two ranks can share one port if it covers at least
+640 MiB each way and the other port stays idle. Missing directions, traffic
+on any unselected port, or an invalid assignment withhold joined timings.
+This does not relax the rail requirements for placement or AllReduce.
+
+For `status: incomplete`, check `reasons`. `unverified_peer_rails` means
+the rail evidence was insufficient, for example a missing port record.
+`ineligible_peer_rails` means a required link was down or a worker was
+outside the requested fabric. `invalid_peer_leaf` flags a malformed supplied
+leaf ID. None returns timing rows. Use `inspect` for independent observations.
+Without `--peer-cohorts`, `pair --peers` does not claim verified assignments
+or physical rail identity.
