@@ -33,6 +33,8 @@ def main():
                             help='require the baseline XML input on each rank before launching')
         worker.add_argument('--peer-pattern', action='append', choices=peer_matrix.PATTERNS,
                             help='guarded baseline only: run a fixed alltoallv peer exchange instead of AllReduce')
+        worker.add_argument('--peer-sha256', action='append',
+                            help='required only with --peer-pattern: approved alltoallv_perf SHA-256')
         worker.add_argument('--check-libs', action='store_true',
                             help='check the trusted MPI benchmark dependencies with the x86-64 glibc loader')
         worker.add_argument('--output', type=Path, required=True, help='private, fresh directory for this attempt')

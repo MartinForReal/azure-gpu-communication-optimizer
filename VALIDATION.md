@@ -116,10 +116,12 @@ destinations, **not** the launcher's rank-to-GPU assignment. The following
 checks establish three different things:
 
 1. **Wrapper and analysis.** CI runs `python3 -B test/verify-peer-matrix.py bin/agent`.
-   The synthetic worker verifies the exact CLI, complete matrix, unset
-   overrides and no preflight writes. A paired capture with changed bytes,
-   a replaced Pod, missing direction, ring-only setup, insufficient port
-   volume, error count or failed rank cannot yield a timing comparison.
+   The synthetic worker verifies the exact CLI, complete matrix, executable
+   digest, unset overrides and no preflight writes. A paired capture with
+   changed bytes, a replaced Pod, wrong child PID, interleaved rank blocks,
+   overlapping samples, a missing direction, ring-only setup, insufficient
+   port volume, an error count or a failed rank cannot yield a comparison.
+   Extra ring setup cannot substitute for or erase valid peer directions.
    This uses synthetic device and log records, not driver calls.
 2. **Real binary, no GPU.** Use the [benchmark builder](docs/nccl-trial.md#build-and-check-the-real-benchmark-before-allocating-gpus)
    with `--with-peers`. The optional local startup check on a CPU host

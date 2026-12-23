@@ -1,10 +1,12 @@
 """Run the peer trial CLI with synthetic ranks. Never use a live device."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 from tempfile import TemporaryDirectory
 
 
@@ -69,7 +71,7 @@ if (root / 'started').exists():
         port['rxBytes'] += 335544320
 print(json.dumps(view))
 ''')
-        binary = trial['executable'](path / 'alltoallv_perf', '''import os, sys, time
+        binary = trial['executable'](path / 'alltoallv_perf', r'''import os, re, sys, time
 from pathlib import Path
 root = Path(__file__).parent
 assert sys.argv[1:] == '-b 16M -e 16M -f 4 -d uint8 -a 3 -g 1 -t 1 -c 1 -w 5 -n 20'.split()
@@ -81,13 +83,16 @@ assert len(rows) == len(peers)
 for r, row in enumerate(rows):
     assert [int(v) for v in row.split()] == [16777216 if i == peers[r] else 0 for i in range(len(peers))]
 (root / 'started').touch()
-(root.parent / f'ready-{rank}').touch()
+(root.parent / f'ready-{rank}-{os.getpid()}').touch()
 for _ in range(500):
     if len(list(root.parent.glob('ready-*'))) == len(peers): break
     time.sleep(0.01)
 else: raise RuntimeError('fixture ranks did not overlap')
-Path(os.environ['NCCL_DEBUG_FILE']).write_bytes((root / f'log-{rank}').read_bytes())
-sys.stdout.buffer.write((root / f'out-{rank}').read_bytes())
+pids = {i: p for _, i, p in (path.name.split('-') for path in root.parent.glob('ready-*'))}
+log = re.sub(r':\d+:123 ', f':{os.getpid()}:123 ', (root / f'log-{rank}').read_text())
+Path(os.environ['NCCL_DEBUG_FILE']).write_text(log)
+stdout = (root / f'out-{rank}').read_text()
+sys.stdout.write(re.sub(r'(#\s+Rank\s+(\d+) Group\s+0 Pid)\s+\d+', lambda m: m[1] + ' ' + pids[m[2]], stdout))
 ''')
         for rank in (index * 2, index * 2 + 1):
             job = env | trial['rank_env'](worker, rank, world)
@@ -96,8 +101,11 @@ sys.stdout.buffer.write((root / f'out-{rank}').read_bytes())
             (path / f'log-{rank}').write_text(log)
             (path / f'out-{rank}').write_text(stdout)
             args = ['baseline', '--sku', worker['pciMap']['sku'], '--agent', agent,
-                    '--binary', binary, '--output', output, '--expect-xml', 'explicit', '--peer-pattern', pattern]
+                    '--binary', binary, '--output', output, '--peer-sha256', hashlib.sha256(binary.read_bytes()).hexdigest(),
+                    '--expect-xml', 'explicit', '--peer-pattern', pattern]
             call(TRIAL + ['check', *args], job)
+            if rank == 1:
+                call(TRIAL + ['check', *args[:-5], '0' * 64, *args[-4:]], job, 1)
             if rank == 0:
                 for key in ('NCCL_TESTS_ALLTOALLV_MATRIX_FILE', 'NCCL_TESTS_ALLTOALLV_MATRIX_SCALE',
                             'NCCL_TESTS_SPLIT', 'NCCL_IB_HCA', 'NCCL_PXN_DISABLE', 'NCCL_CROSS_NIC'):
@@ -138,6 +146,40 @@ def negative_controls(command, runs, env):
     with edited({matrix: (rotated[0] / 'rank-0/peers.txt').read_text()}):
         withhold(command, 'changed_peer_matrix')
     row = json.loads(record.read_text())
+    for field, value, reason in [('childPid', row['childPid'] + 1, 'wrong_rank_process'),
+                                 ('peerBinarySha256', 'f' * 64, 'unmatched_peer_build')]:
+        with edited({record: row | {field: value}}):
+            withhold(command, reason)
+    # Extend the earlier arm's sampling interval into the second run,
+    # without changing the nonoverlapping child lifetimes.
+    first = matched[0] / 'rank-0/record.json'
+    end = json.loads((rotated[0] / 'rank-0/record.json').read_text())['endedAt']
+    with edited({first: json.loads(first.read_text()) | {'sampleEnd': end}}):
+        withhold(command, 'invalid_run_order')
+    with edited({record: row | {'sampleEnd': row['startedAt']}}):
+        withhold(command, 'invalid_counter_window')
+    # The two local rank sets are both {0,1}, but ranks 1 and 3 are in
+    # the opposite worker directories. Never label this a block placement.
+    with TemporaryDirectory() as tmp:
+        crossed = [Path(tmp) / str(i) for i in (0, 1)]
+        for rank in range(4):
+            shutil.copytree(matched[rank // 2] / f'rank-{rank}', crossed[(rank in (1, 2))] / f'rank-{rank}')
+        withhold(TRIAL + ['pair', '--peers', '--control', *rotated, '--candidate', *crossed],
+                 'noncontiguous_workers')
+    changes = {}
+    for folder in (d for root in matched for d in root.glob('rank-*')):
+        path, trace = folder / 'record.json', folder / 'nccl.log'
+        meta = json.loads(path.read_text())
+        native = '/var/run/nvidia-topologyd/virtualTopology.xml'
+        changes[path] = meta | {'xmlInput': 'native', 'xmlPath': native}
+        changes[trace] = ''.join(line.replace(meta['xmlPath'], native) for line in trace.read_text().splitlines(True)
+                                 if 'NCCL_TOPO_FILE set by environment' not in line)
+    with edited(changes):
+        call(TRIAL + ['inspect', *matched], env)
+        withhold(command, 'unmatched_peer_patterns')
+    with edited({log: log.read_text() + log.read_text().split('NCCL INFO')[0] +
+                 'NCCL INFO NCCL_NET_GDR_READ set by environment to 0.\n'}):
+        withhold(command, 'invalid_rank_log')
     for root in matched:
         changed = {}
         for entry in root.glob('rank-*/record.json'):
@@ -182,6 +224,44 @@ def negative_controls(command, runs, env):
     print('PASS: switched matrices, missing directions, ring-only setup, failed checks and mixed inputs withheld')
 
 
+def path_controls(command, runs, env):
+    def compared():
+        result = json.loads(call(command, env).stdout)
+        if len(result['rows']) != 1 or result['rows'][0]['matchedTimeUs'] != 400:
+            raise RuntimeError('lost a complete out-of-place timing')
+        return result
+
+    local = runs['local'][0]
+    file = local / 'rank-0/nccl.log'
+    ring = next(line for line in file.read_text().splitlines(True) if ' via P2P/' in line).replace('00/1', '00/0')
+    with edited({file: file.read_text() + ring}):
+        call(TRIAL + ['inspect', local], env)
+
+    logs = {f: f.read_text() for root in runs['matched'] for f in root.glob('rank-*/nccl.log')}
+    extra = {f: text + ''.join(line.replace('00/1', '00/0').replace('/Shared', '')
+                               for line in text.splitlines(True) if 'via NET/' in line) for f, text in logs.items()}
+    with edited(extra):
+        if compared()['candidate']['ib'] != 8:
+            raise RuntimeError('auxiliary ring setup changed peer accounting')
+    with edited({f: text.replace('/GDRDMA', '').replace('/flush=None', '') for f, text in logs.items()}):
+        if compared()['candidateFindings'] != ['non_gdr_channel']:
+            raise RuntimeError('known host staging was not distinguished from missing evidence')
+    with edited({f: text.replace('NET/IB/1', 'NET/IB/tmp').replace('NET/IB/0', 'NET/IB/1')
+                 .replace('NET/IB/tmp', 'NET/IB/0') for f, text in logs.items()}):
+        if compared()['candidateFindings'] != ['nonlocal_port']:
+            raise RuntimeError('a measured nonlocal path disappeared')
+    path = runs['matched'][0] / 'rank-0/after.json'
+    extra_port = json.loads(path.read_text())
+    extra_port['devices']['0101:00:00.0']['ports'][0]['txBytes'] += 1
+    with edited({path: extra_port}):
+        if compared()['candidateFindings'] != ['unexplained_port_activity']:
+            raise RuntimeError('traffic on an unused port was hidden')
+    path = runs['matched'][0] / 'rank-0/stdout.txt'
+    with edited({path: path.read_text().replace('31.46 0 600 27.96 20.97 N/A', '0.00 0 0 0.00 0.00 N/A')}):
+        compared()
+    print('PASS: only peer setups count; known poor paths stay visible; ignored dense columns do not gate time')
+
+
 def verify(root, agent, benchmark):
     env = {'PATH': os.environ['PATH'], 'HOME': str(root)}
     example = trial['PYTHON'] + [trial['ROOT'] / 'test/verify-reporting.py', agent, '--example', '--aligned']
@@ -205,6 +285,7 @@ def verify(root, agent, benchmark):
         raise RuntimeError('expected fixed-GPU peer comparison, not AllReduce throughput')
     print('PASS: peer rotation isolated from rank, GPU and worker order')
     negative_controls(command, runs, env)
+    path_controls(command, runs, env)
     if benchmark:
         trial['check_native'](root / 'local/worker-0', workers[0], env, benchmark.resolve(strict=True), peer=True)
 

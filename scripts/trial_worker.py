@@ -9,7 +9,7 @@ import re
 import subprocess
 
 import peer_matrix
-from nccl_channels import GDR_OVERRIDES, PXN_OVERRIDES
+from nccl_channels import GDR_OVERRIDES, PEER_OVERRIDES, PXN_OVERRIDES
 from nccl_results import PEER_TEST
 from trial_input import MAX_INPUT_BYTES, read_input, worker_target
 from trial_profile import (MODES, PROFILE, check_plan, ordered_pairs, pairing_gpu,
@@ -110,10 +110,8 @@ def environment(folder, plan, *, guarded_xml, peers=False):
     policy = MODES[plan['mode']] if plan is not None else None
     if peers:
         # Test the peer mapping alone. Never replace a user's transport policy.
-        controls = GDR_OVERRIDES | PXN_OVERRIDES | {'NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE',
-                                                   'NCCL_NET', 'NCCL_RUNTIME_CONNECT'}
-        require(controls.isdisjoint(env), 'transport_override')
-        restricted.update(controls)
+        require(PEER_OVERRIDES.isdisjoint(env), 'transport_override')
+        restricted.update(PEER_OVERRIDES)
     if guarded_xml or (policy is not None and (policy.compare_cross_nic or policy.fixed_port)):
         # These tests need live search. Imports skip it and dump paths can
         # collide across ranks or trigger a second XML load.
@@ -212,6 +210,7 @@ def run(args):
     require((args.mode == 'baseline') == (args.plan is None), 'wrong_input_for_mode')
     require(not args.expect_xml or (len(args.expect_xml) == 1 and args.mode == 'baseline'), 'wrong_xml_mode')
     require(not args.peer_pattern or (len(args.peer_pattern) == 1 and args.expect_xml), 'wrong_peer_mode')
+    require(len(args.peer_sha256 or []) == int(bool(args.peer_pattern)), 'wrong_peer_build')
     require(policy.fixed_port == (args.access_probe is not None), 'wrong_probe_for_mode')
     require(len(args.launch_id or []) == int(policy.fixed_port), 'wrong_pairing_launch')
     plan = load(args.plan) if args.plan else None
@@ -227,7 +226,7 @@ def run(args):
     executable, arguments = 'all_reduce_perf', ARGS
     if args.peer_pattern:
         pattern, = args.peer_pattern
-        peer_matrix.check_rank(pattern, world, size, rank, local)
+        peer_matrix.check_rank(pattern, world_size=world, local_size=size, global_rank=rank, local_rank=local)
         payload = peer_matrix.matrix(pattern, world)
         executable, arguments = PEER_TEST, peer_matrix.ARGS
     folder = args.output.resolve() / f'rank-{rank}'
@@ -240,14 +239,20 @@ def run(args):
             and os.access(args.binary, os.X_OK), 'invalid_binary')
     identity = target(args.identity_dir)
     env, setup = environment(folder, plan, guarded_xml=bool(args.expect_xml), peers=bool(args.peer_pattern))
-    if args.check_libs:
-        check_libraries(args.binary, env)
+    binary_hash = hashlib.sha256() if args.peer_pattern else None
     with args.binary.open('rb') as f:
         while chunk := f.read(1024 * 1024):
             setup.update(chunk)
+            if binary_hash is not None:
+                binary_hash.update(chunk)
+    if binary_hash is not None:
+        require(binary_hash.hexdigest() == args.peer_sha256[0], 'wrong_peer_build')
+    if args.check_libs:
+        check_libraries(args.binary, env)
     xml_path, digest = xml_info(args.expect_xml[0] if args.expect_xml else None)
     require(plan is None or digest == PROFILE['sha256'], 'wrong_topology')
     agent = args.agent.resolve(strict=True)
+    sample_start = datetime.now(timezone.utc)
     before = capture(agent, sku)
     check_snapshot(before, sku, world == size)
     if plan is not None:
@@ -282,7 +287,8 @@ def run(args):
             require(start < timestamp(plan['expiresAt']), 'invalid_window')
         # nccl-tests uses the basename of argv[0] in both report markers.
         # Keep an absolute executable path without changing a symlink's name.
-        result = subprocess.run([args.binary.absolute(), *arguments], env=env, stdout=out, stderr=err)
+        with subprocess.Popen([args.binary.absolute(), *arguments], env=env, stdout=out, stderr=err) as result:
+            result.wait()
     end = datetime.now(timezone.utc)
     captured = True
     if args.nvlink_reader:
@@ -290,6 +296,7 @@ def run(args):
         (folder / 'nvlink.json').write_text(json.dumps(samples))
     if local == 0:
         (folder / 'after.json').write_text(json.dumps(capture(agent, sku)))
+    sample_end = datetime.now(timezone.utc)
     # Bind each file to the completed attempt. PIDs can repeat after a Pod
     # restart; file digests detect accidental substitutions, not forgery.
     files = {name: hashlib.sha256(evidence_bytes(folder / name)).hexdigest()
@@ -305,7 +312,8 @@ def run(args):
         record['xmlInput'] = args.expect_xml[0]
     if args.peer_pattern:
         require(evidence_bytes(path) == payload, 'changed_peer_matrix')
-        record['peerPattern'] = pattern
+        record.update(peerPattern=pattern, peerBinarySha256=binary_hash.hexdigest(), childPid=result.pid,
+                      sampleStart=sample_start.isoformat(), sampleEnd=sample_end.isoformat())
         files[peer_matrix.FILE] = hashlib.sha256(payload).hexdigest()
     (folder / 'record.json').write_text(json.dumps(record))
     return int(result.returncode != 0 or not captured)

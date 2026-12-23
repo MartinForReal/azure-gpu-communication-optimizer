@@ -182,7 +182,10 @@ socket, kubeconfig, peer service or host writes. Require an explicit SKU.
 - [Peer matrix trial](docs/peer-matrix.md): opt into the pinned MPI
   `alltoallv_perf` from a guarded baseline. Preserve GPU assignments and
   one communicator; exchange 16 MiB per rank with one reciprocal peer.
-  Validate each rank's matrix, contiguous worker groups and both directions.
+  Check one approved executable digest on every rank. Join the child PID,
+  matrix, contiguous worker groups and both directions. Include counter
+  sampling in nonoverlap checks. Ignore unrelated ring setup. Report known
+  suboptimal paths separately from incomplete evidence.
   Each worker's distinct selected IB ports must cover at least the timed
   out-of-place payload volume in both directions before comparing times.
   Compare only rotated versus matched on the same workers, devices, settings

@@ -30,8 +30,9 @@ def matrix(pattern, world):
     return ''.join(rows).encode('ascii')
 
 
-def check_rank(pattern, world, size, rank, local):
-    require(size == (world if pattern == 'local' else world // 2) and local == rank % size,
+def check_rank(pattern, *, world_size, local_size, global_rank, local_rank):
+    expected_size = world_size if pattern == 'local' else world_size // 2
+    require(local_size == expected_size and local_rank == global_rank % local_size,
             'unsupported_peer_layout')
 
 
@@ -81,4 +82,5 @@ def comparison(rotated, matched):
         rows.append(dict(bytes=PEER_BYTES, rotatedTimeUs=a, matchedTimeUs=b,
                          timeChangePct=round(100 * (b / a - 1), 3)))
     return dict(kind='peer_matrix_pair', status='diagnostic_only' if reasons else 'observed',
-                reasons=reasons, rows=rows, control=rotated['channels'], candidate=matched['channels'])
+                reasons=reasons, rows=rows, control=rotated['channels'], candidate=matched['channels'],
+                controlFindings=rotated['pathFindings'], candidateFindings=matched['pathFindings'])

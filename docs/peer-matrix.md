@@ -68,7 +68,10 @@ Stage the approved `alltoallv_perf` and its notices, AGCO binary, `scripts/`,
 worker must permit execution and already have Python 3.10+, compatible MPI,
 CUDA, NCCL 2.32.7 and verbs libraries. Do not change permissions or bind
 arbitrary host libraries to make a test pass. The node agent does not launch
-the benchmark.
+the benchmark. Retain the reviewed `SHA256SUMS` on the launcher. Supply
+one approved executable digest for all ranks, not a digest calculated by
+each worker. Regenerate and review the manifest if you strip local debug
+information before staging a binary.
 
 Use [independent worker identity files](nccl-trial.md#keep-identity-and-captures-private).
 Set a fresh common workload attempt ID for **each** run. Keep the instance
@@ -87,11 +90,13 @@ nodes=2                      # for local: one-host file, nodes=1, pattern=local
 per=2
 out=/private/trial/rotated-01 # separate storage per worker; change each attempt
 sku=Standard_ND96isr_H100_v5
+sha=$(awk '$2 == "alltoallv_perf" {print $1}' /private/approved/SHA256SUMS)
+[[ "$sha" =~ ^[0-9a-f]{64}$ ]]
 trial() {
   mpirun --hostfile "$hosts" -np "$((nodes * per))" --map-by "ppr:${per}:node" \
     --bind-to none --wdir / --timeout 120 \
     python3 -B /opt/agco/scripts/nccl-trial.py "$1" baseline --sku "$sku" \
-    --peer-pattern "$pattern" --expect-xml native --check-libs \
+    --peer-pattern "$pattern" --peer-sha256 "$sha" --expect-xml native --check-libs \
     --identity-dir /run/trial/id --output "$out" --agent /opt/agco/bin/agent \
     --binary /opt/agco/bin/benchmark/alltoallv_perf
 }
@@ -99,7 +104,8 @@ trial check
 trial run
 ```
 
-`check` does not create files, start the benchmark or coordinate peers.
+`check` verifies the executable on each rank. It does not create files,
+start the benchmark or coordinate peers.
 Only `run` writes an identical `peers.txt` in each private rank directory,
 sets `NCCL_TESTS_ALLTOALLV_MATRIX_FILE` for the child and launches the test.
 Keep the launcher's timeout. Stop the whole attempt on any rank failure.
@@ -130,9 +136,14 @@ python3 -B scripts/nccl-trial.py pair --peers \
   [Matrix mode](https://github.com/NVIDIA/nccl-tests/blob/826b3e67e00e479cba37196806a5e310bf1adb20/src/alltoallv.cu#L398-L476)
   prints `count=0` even when bytes move. Use the checked out-of-place time,
   not the unsupported in-place column or the dense `busbw` formula.
-- If either run is incomplete or diagnostic only, do not use a time delta.
+- Require separate counter sampling windows, not just separate child runs.
+  If either run is incomplete or diagnostic only, do not use a time delta.
   Check changed inputs, missing directions, non-IB paths and idle counters.
-  A resolved local proxy is a valid outcome for this peer test only.
+  A resolved local proxy is a valid outcome for this peer test only. Read
+  `controlFindings` and `candidateFindings`: a nonlocal NIC or a missing
+  GDR flag on an observed connector can explain slower transfers. Traffic
+  on other ports is reported but not counted toward the floor. Repeat under
+  isolated load before drawing conclusions from such a timing.
 - Repeat interleaved trials under the same load. If peer selection matters,
   test the [rank order](worker-access.md#which-cuda-ordinal-matches-each-rank)
   in the real job separately. Hold the application's peer relationships fixed.

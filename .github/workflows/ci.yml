@@ -59,6 +59,7 @@ jobs:
           python3 -B test/verify-pod-groups.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-leaf-group.py bin/release/v0.0.0-ci/agco-linux-amd64
           sh -n scripts/build-trial-benchmark.sh
+          sh -n scripts/check-nccl-tests.sh
           sh -n test/run-peer-dispatch.sh
           python3 -B test/verify-trial.py bin/release/v0.0.0-ci/agco-linux-amd64
           python3 -B test/verify-peer-matrix.py bin/release/v0.0.0-ci/agco-linux-amd64

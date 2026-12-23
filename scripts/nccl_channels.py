@@ -15,6 +15,8 @@ NCCL_VERSION = '2.32.7'
 GDR_OVERRIDES = frozenset({'NCCL_NET_GDR_LEVEL', 'NCCL_IB_GDR_LEVEL', 'NCCL_NET_GDR_READ', 'NCCL_NET_GDR_C2C'})
 PXN_OVERRIDES = frozenset({'NCCL_PXN_DISABLE', 'NCCL_P2P_PXN_LEVEL', 'NCCL_PXN_C2C',
                            'NCCL_P2P_DISABLE', 'NCCL_P2P_LEVEL', 'NCCL_NVB_DISABLE'})
+PEER_OVERRIDES = GDR_OVERRIDES | PXN_OVERRIDES | {'NCCL_IB_HCA', 'NCCL_CROSS_NIC', 'NCCL_IB_DISABLE',
+                                                 'NCCL_NET', 'NCCL_RUNTIME_CONNECT'}
 
 
 # src/debug.cc:358-393 samples the logging thread's CUDA device. Proxy threads
@@ -234,7 +236,7 @@ def _messages(text):
         yield process, cuda, message
 
 
-def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=False) -> dict:
+def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=False, peer_trial=False) -> dict:
     """Return one rank's identity, optional HCA setting and NET records in log order.
 
     A complete Init is required. Discovery and local channels alone are not
@@ -254,7 +256,10 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
             continue
         # A distance override is a different experiment even if the expected
         # HCA is still selected (src/graph/paths.cc:295,542).
-        if fixed_hca is not None and message.partition(' ')[0] in GDR_OVERRIDES:
+        key = message.partition(' ')[0]
+        if peer_trial and key in PEER_OVERRIDES:
+            raise ValueError('unexpected peer transport override')
+        if fixed_hca is not None and key in GDR_OVERRIDES:
             raise ValueError('unexpected GDR override')
         if ' - Init ' in message:
             match = _INIT.fullmatch(message)
@@ -299,6 +304,8 @@ def parse_rank(text: str, *, require_plain_ib=False, fixed_hca=None, routes=Fals
             match = _CHANNEL.fullmatch(message)
             if not match:
                 raise ValueError('malformed NET channel')
+            if peer_trial and match['connection'] != '1':
+                continue  # the matrix uses NCCL's peer connector, not a ring
             records.append(match)
 
     if not init:

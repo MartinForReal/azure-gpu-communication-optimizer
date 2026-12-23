@@ -126,7 +126,7 @@ def read_rank(folder, record, reasons, placement):
         raw = evidence(folder / 'nccl.log', record).decode('utf-8')
         network_peers = record.get('peerPattern') in ('matched', 'rotated')
         unfiltered = placement is not None or policy.pruning_control or network_peers
-        log = parse_rank(raw, require_plain_ib=unfiltered, routes=True,
+        log = parse_rank(raw, require_plain_ib=unfiltered, routes=True, peer_trial='peerPattern' in record,
                          fixed_hca=plan['hcaFilter'] if policy.fixed_port else None)
     except (OSError, ValueError):
         raise Withheld('invalid_rank_log') from None
@@ -420,9 +420,10 @@ def rail_traffic(ranks, edges, workers):
 
 
 def capture_interval(ranks):
-    """Bound a completed run by all ranks, not just their common overlap."""
-    start = min(timestamp(r.record['startedAt']) for r in ranks.values())
-    end = max(timestamp(r.record['endedAt']) for r in ranks.values())
+    """Include peer-counter sampling, not just the overlapping child lifetimes."""
+    peers = 'peerPattern' in ranks[0].record
+    start = min(timestamp(r.record['sampleStart' if peers else 'startedAt']) for r in ranks.values())
+    end = max(timestamp(r.record['sampleEnd' if peers else 'endedAt']) for r in ranks.values())
     require(end <= datetime.now(timezone.utc), 'invalid_run_order')
     return start, end
 
@@ -456,9 +457,14 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
         require(pattern in peer_matrix.PATTERNS and mode == 'baseline' and 'xmlInput' in base
                 and placement_grants is None, 'invalid_peer_mode')
         payload = peer_matrix.matrix(pattern, len(ranks))
+        require(re.fullmatch('[a-f0-9]{64}', base['peerBinarySha256']), 'unmatched_peer_build')
         for rank, (worker, folder, rec) in ranks.items():
-            peer_matrix.check_rank(pattern, len(ranks), rec['localSize'], rank, rec['localRank'])
+            peer_matrix.check_rank(pattern, world_size=len(ranks), local_size=rec['localSize'],
+                                   global_rank=rank, local_rank=rec['localRank'])
             require(worker == ranks[rank - rec['localRank']].worker, 'noncontiguous_workers')
+            require(rec.get('peerBinarySha256') == base['peerBinarySha256'], 'unmatched_peer_build')
+            require(timestamp(rec['sampleStart']) <= timestamp(rec['startedAt'])
+                    and timestamp(rec['endedAt']) <= timestamp(rec['sampleEnd']), 'invalid_counter_window')
             require(rec.get('peerPattern') == pattern and evidence(folder / peer_matrix.FILE, rec) == payload,
                     'changed_peer_matrix')
     try:
@@ -466,6 +472,11 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     except (OSError, ValueError):
         raise Withheld('invalid_results') from None
     require(result['nccl'] == NCCL_VERSION and result['gpus'].keys() == ranks.keys(), 'unsupported_results')
+    if pattern:
+        processes = result['processes']
+        require(len({(p.host.lower(), p.pid) for p in processes.values()}) == len(ranks) and
+                all(type(r.record['childPid']) is int and r.record['childPid'] == processes[i].pid
+                    for i, r in ranks.items()), 'wrong_rank_process')
     reasons = set()
     logs, inventories, seen = {}, [], set()
     activity, nvlink_samples = [], {}
@@ -527,7 +538,7 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
             require(re.fullmatch('[a-f0-9]{64}', record['setupSha256']), 'invalid_setup')
             selection = (log['filter'], log['ibPorts'])
             if pattern:
-                selection += (target['podUID'], log['nvml'], log['netDevices'])
+                selection += (target['podUID'], record['peerBinarySha256'], log['nvml'], log['netDevices'])
             if 'xmlInput' in record:
                 # Changing the requested policy is a different experiment.
                 # The graph's winning path, in contrast, is an outcome.
@@ -573,6 +584,10 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     if pattern:
         peers = peer_matrix.peer_ranks(pattern, len(ranks))
         peer_matrix.check_setup(pattern, peers, workers, edges, relays, reasons)
+        # A slower route is a possible outcome, not missing evidence. Keep
+        # incidental activity visible but never count it toward the floor.
+        findings = reasons & {'non_gdr_channel', 'nonlocal_port', 'unexplained_port_activity'}
+        reasons -= findings
     report = dict(
         kind='nccl_trial_capture', mode=mode, ranks=len(ranks), nccl=result['nccl'],
         scope='one_worker' if worker_count == 1 else 'two_workers',
@@ -587,7 +602,8 @@ def analyze_ranks(ranks, *, placement_grants=None, require_reduction=False):
     if 'xmlInput' in base:
         report['xmlInput'] = base['xmlInput']
     if pattern:
-        report.update(kind='peer_matrix_capture', peerPattern=pattern, peerRanks=peers)
+        report.update(kind='peer_matrix_capture', peerPattern=pattern, peerRanks=peers,
+                      pathFindings=sorted(findings))
     return Analysis(report, base['target']['workload'], int(logs[0]['comm'], 16), inputs, link_rates,
                     edges, groups, nvlink_samples)
 

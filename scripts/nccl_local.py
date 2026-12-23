@@ -64,13 +64,13 @@ def local_setup(messages, nvml_by_rank, *, peers_only=False):
             record = (_P2P if is_p2p else _SHM).fullmatch(payload)
             if not record or int(record['channel']) >= 64:
                 return _summary('unknown', reason='malformed_local_setup')
+            if peers_only and is_p2p and record['connection'] != '1':
+                continue  # auxiliary collective setup is not a peer direction
             sender, receiver = int(record['sender']), int(record['receiver'])
             if (sender != owner or receiver == sender or int(record['src']) != nvml_by_rank[owner]
                     or nvml_by_rank.get(receiver) != int(record['dst'])):
                 return _summary('unknown', reason='contradictory_local_setup')
             if is_p2p:
-                if peers_only and record['connection'] != '1':
-                    return _summary('unknown', reason='unexpected_local_connection')
                 if record['pointer']:
                     return _summary('unknown', reason='unsupported_direct_pointer')
                 key = (sender, receiver, record['channel'], record['connection'])

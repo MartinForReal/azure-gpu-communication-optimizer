@@ -3,11 +3,9 @@
 set -eu
 [ "$#" = 1 ] || { echo "usage: sh $0 NCCL_TESTS_CHECKOUT" >&2; exit 2; }
 src=$(realpath -e "$1")
-[ "$(git -C "$src" rev-parse --show-toplevel)" = "$src" ]
-[ "$(git -C "$src" rev-parse HEAD)" = 826b3e67e00e479cba37196806a5e310bf1adb20 ]
-changes=$(git -C "$src" status --porcelain --ignored --untracked-files=all)
-[ -z "$changes" ] || { echo 'Use a clean, pinned nccl-tests checkout.' >&2; exit 1; }
+sh "$(dirname "$0")/../scripts/check-nccl-tests.sh" "$src" >/dev/null
 : "${NCCL_HOME:?}" "${CUDA_HOME:?}" "${MPI_HOME:?}"
+grep -Eq '^#define NCCL_VERSION_CODE +23207$' "$NCCL_HOME/include/nccl.h"
 MPI_INCLUDE=${MPI_INCLUDE:-$MPI_HOME/include}
 work=$(mktemp -d /tmp/agco-peer.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT

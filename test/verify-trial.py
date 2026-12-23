@@ -277,7 +277,8 @@ def check_native(root, worker, env, binary, *, peer=False):
     output = root / 'native'
     options = [*baseline_args(root, worker, output, binary), '--check-libs']
     if peer:
-        options.extend(['--peer-pattern', 'local', '--expect-xml', 'absent'])
+        options.extend(['--peer-pattern', 'local', '--expect-xml', 'absent',
+                        '--peer-sha256', hashlib.sha256(binary.read_bytes()).hexdigest()])
     command = LOCAL_MPI + ['-x', 'CUDA_VISIBLE_DEVICES', *TRIAL]
     def start(phase):
         try:
